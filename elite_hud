@@ -26,7 +26,7 @@ local IMAGE_SOURCE = 'apps/lua/mkelite_hud/'
 -- here, e.g. 'https://raw.githubusercontent.com/YOU/REPO/main/sounds/'  (ending in /).
 -- mp3 or wav. Leave a line as '' to play nothing for that streak.
 ---------------------------------------------------------------------------
-local SOUND_SOURCE = 'apps/lua/mkelite_hud/sounds/'
+local SOUND_SOURCE = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/sounds/'
 local STREAK_SOUNDS = {
   [2]  = 'streak_2.wav',    -- 2 perfect shifts in a row
   [3]  = 'streak_3.wav',
