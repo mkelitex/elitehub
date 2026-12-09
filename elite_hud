@@ -95,33 +95,32 @@ for _, t in ipairs(THEMES) do THEME_BY_ID[t.id] = t end
 -- Drag timer rows
 ---------------------------------------------------------------------------
 local ROWS = {
-  { id = '0-60',    key = 'r0_60',    label = '0-60 mph',     kind = 'speed', hi = 60 * MPH_KMH, on = true },
-  { id = '0-100',   key = 'r0_100',   label = '0-100 km/h',   kind = 'speed', hi = 100 },
-  { id = '60-130',  key = 'r60_130',  label = '60-130 mph',   kind = 'roll',  lo = 60 * MPH_KMH, hi = 130 * MPH_KMH, on = true },
-  { id = '100-200', key = 'r100_200', label = '100-200 km/h', kind = 'roll',  lo = 100, hi = 200 },
-  { id = '60ft',    key = 'r60ft',    label = '60 ft',        kind = 'dist',  d = 60 * FT },
-  { id = '1/8',     key = 'r1_8',     label = '1/8 mile',     kind = 'dist',  d = MILE_M / 8, trap = true },
-  { id = '1/4',     key = 'r1_4',     label = '1/4 mile',     kind = 'dist',  d = MILE_M / 4, trap = true, on = true },
-  { id = '1/2',     key = 'r1_2',     label = '1/2 mile',     kind = 'dist',  d = MILE_M / 2, trap = true },
+  { id = '0-60', tag = '0-60',    key = 'r0_60',    label = '0-60 mph',     kind = 'speed', hi = 60 * MPH_KMH, on = true },
+  { id = '0-100', tag = '0-100K',   key = 'r0_100',   label = '0-100 km/h',   kind = 'speed', hi = 100 },
+  { id = '60-130', tag = '60-130',  key = 'r60_130',  label = '60-130 mph',   kind = 'roll',  lo = 60 * MPH_KMH, hi = 130 * MPH_KMH, on = true },
+  { id = '100-200', tag = '100-200K', key = 'r100_200', label = '100-200 km/h', kind = 'roll',  lo = 100, hi = 200 },
+  { id = '60ft', tag = '60 FT',    key = 'r60ft',    label = '60 ft',        kind = 'dist',  d = 60 * FT },
+  { id = '1/8', tag = '1/8 MI',     key = 'r1_8',     label = '1/8 mile',     kind = 'dist',  d = MILE_M / 8, trap = true },
+  { id = '1/4', tag = '1/4 MI',     key = 'r1_4',     label = '1/4 mile',     kind = 'dist',  d = MILE_M / 4, trap = true, on = true },
+  { id = '1/2', tag = '1/2 MI',     key = 'r1_2',     label = '1/2 mile',     kind = 'dist',  d = MILE_M / 2, trap = true },
 }
 
 ---------------------------------------------------------------------------
 -- Modules (sizes are in pixels at 1080p, scale 1.0)
 ---------------------------------------------------------------------------
-local DT = { W = 340, HEADER = 34, LIVE = 70, ROW = 27, FOOTER = 32, PAD = 14, GEAR_R = 7 }
 
 local MODULES = {
   { id = 'rpm',    name = 'RPM gauge',          w = 270, h = 520, x = 0.007,  y = 0.035, s = 1.92 },
   { id = 'boost',  name = 'Boost gauge',        w = 200, h = 440, x = 0.885,  y = 0.540, s = 1.0 },
   { id = 'shift',  name = 'Shift light',        w = 90,  h = 90,  x = 0.477,  y = 0.140, s = 1.0 },
-  { id = 'speed',  name = 'Speed',              w = 280, h = 80,  x = 0.800,  y = 0.170, s = 1.0 },
-  { id = 'draft',  name = 'Drafting',           w = 280, h = 50,  x = 0.800,  y = 0.265, s = 1.0 },
+  { id = 'speed',  name = 'Speed',              w = 280, h = 80,  x = 0.800,  y = 0.300, s = 1.0 },
+  { id = 'draft',  name = 'Drafting',           w = 280, h = 50,  x = 0.800,  y = 0.374, s = 1.0 },
   { id = 'rating', name = 'Shift text (Perfect / Over Rev / Streak)', w = 360, h = 100,  x = 0.4068, y = 0.231, s = 1.0 },
-  { id = 'drag',   name = 'Drag timer',         w = DT.W, h = 0,  x = 0.700,  y = 0.330, s = 1.0 },
+  { id = 'drag',   name = 'Drag timer',         w = 280, h = 0,   x = 0.800,  y = 0.015, s = 1.0 },
   { id = 'race',   name = 'Drag strip (tree + results)', w = 260, h = 250, x = 0.285, y = 0.030, s = 1.0 },
 }
 
-local LAYOUT_VERSION = 4
+local LAYOUT_VERSION = 5
 
 local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer = 0,
   opacity = 1.0,          -- fixed HUD opacity
@@ -168,6 +167,11 @@ local S = ac.storage(defaults)
 if (S.layoutVer or 0) < 2 then
   S.x_rpm, S.y_rpm, S.s_rpm = 0.007, 0.035, 1.92
   S.perfect = 0.95
+end
+if (S.layoutVer or 0) < 5 then                 -- drag timer became speedo-style plates stacked above the speed plate
+  S.x_drag, S.y_drag, S.s_drag = 0.800, 0.015, 1.0
+  S.x_speed, S.y_speed = 0.800, 0.300
+  S.x_draft, S.y_draft = 0.800, 0.374
 end
 if (S.layoutVer or 0) < 4 then                 -- drag strip box moved up next to the RPM gauge, countdown off
   S.x_race, S.y_race = 0.285, 0.030
@@ -1153,24 +1157,9 @@ local function dragRowsShown()
   for _, row in ipairs(ROWS) do if S['dts_' .. row.key] then n = n + 1 end end
   return n
 end
-local function dragHeight() return DT.HEADER + DT.LIVE + dragRowsShown() * DT.ROW + DT.FOOTER end
+local DRAG_PLATE = 76   -- each drag timer plate is a speedo-sized plate (80 px) overlapping by 4
+local function dragHeight() return (1 + dragRowsShown()) * DRAG_PLATE + 4 end
 
-local function dtText(str, bold, size, x, y, color)
-  ui.pushDWriteFont(bold and DT_FONT_BOLD or DT_FONT)
-  ui.dwriteDrawText(str, size, vec2(x, y), A(color))
-  ui.popDWriteFont()
-end
-local function dtTextRight(str, bold, size, xr, y, color)
-  ui.pushDWriteFont(bold and DT_FONT_BOLD or DT_FONT)
-  local w = ui.measureDWriteText(str, size).x
-  ui.dwriteDrawText(str, size, vec2(xr - w, y), A(color))
-  ui.popDWriteFont()
-  return w
-end
-local function speedText(kmh)
-  if TRAP_UNIT == 'kmh' then return string.format('%.1f km/h', kmh) end
-  return string.format('%.1f mph', kmh / MPH_KMH)
-end
 
 function draw.race(o, k, _, editing)
   local th = theme()
@@ -1242,92 +1231,65 @@ function draw.race(o, k, _, editing)
   end
 end
 
+-- Drag timer drawn as plates in the speedo's style, stacked top to bottom:
+-- a status plate, then one plate per shown row. Big italic number like the speed,
+-- small tag where the speedo shows "MPH", trap speed / personal best under the tag.
+local function dragPlate(o, k, y)
+  local p1 = vec2(o.x, o.y + y * k)
+  if not tryImage('speed_plate.png', p1, vec2(o.x + 280 * k, o.y + (y + 80) * k)) then
+    local th = theme()
+    D.quad(vec2(o.x + 26 * k, o.y + (y + 6) * k), vec2(o.x + 280 * k, o.y + (y + 6) * k),
+           vec2(o.x + 280 * k, o.y + (y + 74) * k), vec2(o.x + 8 * k, o.y + (y + 74) * k), th.plate)
+  end
+end
+
 function draw.drag(o, k, car, editing)
   local th = theme()
-  local TEXT, DIM, FAINT = th.text, fade(th.text, 0.5), fade(th.text, 0.22)
-  local pad, x, y = DT.PAD * k, o.x, o.y
-  local right = x + DT.W * k
-  local hh = DT.HEADER * k
+  local dim = fade(th.text, 0.35)
+  local y = 0
 
-  D.rectF(vec2(x, y), vec2(right, y + dragHeight() * k), th.panel, 10 * k)
-  D.rectF(vec2(x, y), vec2(right, y + hh), th.panelHead, 10 * k)
-  D.rectF(vec2(x + pad, y + hh - 2 * k), vec2(x + pad + 34 * k, y + hh), th.accent, 1)
-  dtText(DT_TITLE, true, 14 * k, x + pad, y + 8 * k, TEXT)
-
-  local stateLabel, stateColor = 'STOP TO ARM', DIM
-  if T.state == 'ready' then stateLabel, stateColor = 'READY', th.accent
-  elseif T.state == 'running' then stateLabel, stateColor = 'TIMING', COL.run end
-  local gr = DT.GEAR_R * k
-  local gx, gy = right - pad - gr, y + hh * 0.5
-  dtTextRight(stateLabel, true, 11 * k, gx - gr - 10 * k, y + 11 * k, stateColor)
-  -- gear icon: opens the settings window
-  local gc = settingsOpen and th.accent or DIM
-  for i = 0, 7 do
-    local a = i * math.pi / 4
-    D.circleF(vec2(gx + math.cos(a) * gr * 0.9, gy + math.sin(a) * gr * 0.9), gr * 0.32, gc, 10)
-  end
-  D.circleF(vec2(gx, gy), gr * 0.75, gc, 20)
-  D.circleF(vec2(gx, gy), gr * 0.32, th.panelHead, 16)
-  if not editing and clicked and mouse.x >= gx - gr - 4 * k and mouse.x <= right
-     and mouse.y >= y and mouse.y <= y + hh then
-    settingsOpen = not settingsOpen
-    if not settingsOpen then editMode = false end
-  end
-
-  -- live readout: elapsed time during a standing run, otherwise speed
-  local ly = y + hh
-  local speed = car.speedKmh
+  -- status plate
+  dragPlate(o, k, y)
+  local big, bigCol, bigSize
   if T.state == 'running' and T.run then
-    dtText(string.format('%.2f', T.clock - (T.run.tZero or T.clock)), true, 38 * k, x + pad, ly + 8 * k, TEXT)
-    dtTextRight('s', false, 16 * k, right - pad, ly + 34 * k, DIM)
-    dtTextRight(speedText(speed), false, 13 * k, right - pad, ly + 12 * k, DIM)
+    big, bigCol, bigSize = string.format('%.2f', T.clock - (T.run.tZero or T.clock)), COL.run, 62
+  elseif T.state == 'ready' then
+    big, bigCol, bigSize = 'READY', th.accent, 40
   else
-    local shown = TRAP_UNIT == 'kmh' and speed or speed / MPH_KMH
-    dtText(string.format('%.0f', shown), true, 38 * k, x + pad, ly + 8 * k, TEXT)
-    dtTextRight(TRAP_UNIT == 'kmh' and 'km/h' or 'mph', false, 16 * k, right - pad, ly + 34 * k, DIM)
+    big, bigCol, bigSize = 'STOP TO ARM', dim, 26
   end
-  local line = fade(th.text, 0.08)
-  D.line(vec2(x + pad, ly + DT.LIVE * k), vec2(right - pad, ly + DT.LIVE * k), line, 1)
-
-  -- rows: dot | label | personal best | this run
-  local ry = ly + DT.LIVE * k
-  local rh = DT.ROW * k
-  for _, row in ipairs(ROWS) do
-    if S['dts_' .. row.key] then
-      local res = T.results[row.id]
-      local tracker = T.roll[row.id]
-      local dot = FAINT
-      if res then dot = res.valid and COL.valid or COL.invalid end
-      D.circleF(vec2(x + pad + 4 * k, ry + rh * 0.5), 4 * k, dot, 16)
-      dtText(row.label, false, 14 * k, x + pad + 16 * k, ry + 4 * k, res and TEXT or DIM)
-
-      local w
-      if res then
-        local value = string.format('%.2f s', res.time)
-        if res.trap then value = value .. ' @ ' .. speedText(res.trap) end
-        w = dtTextRight(value, true, 14 * k, right - pad, ry + 4 * k, res.newPB and th.accent or TEXT)
-      elseif tracker and tracker.active then
-        w = dtTextRight(string.format('%.1f s', T.clock - tracker.t), false, 14 * k, right - pad, ry + 4 * k, th.accent)
-      else
-        w = dtTextRight('--', false, 14 * k, right - pad, ry + 4 * k, FAINT)
-      end
-      local best = pbTime(row)
-      if best then
-        dtTextRight(string.format('PB %.2f', best), false, 11 * k, right - pad - w - 10 * k, ry + 7 * k, DIM)
-      end
-      ry = ry + rh
-    end
-  end
-
-  -- footer: slope + validity of the newest result
-  D.line(vec2(x + pad, ry), vec2(right - pad, ry), line, 1)
+  text(big, bigSize * k, vec2(o.x + 196 * k, o.y + (y + 40) * k), bigCol, 1, th.glow and fade(bigCol, 0.8))
+  text('DRAG', 18 * k, vec2(o.x + 206 * k, o.y + (y + 32) * k), th.unit, 0)
   local last = T.lastId and T.results[T.lastId]
   if last then
-    dtText(string.format('Slope %+.2f%%', last.slope), false, 13 * k, x + pad, ry + 8 * k, DIM)
-    dtTextRight(last.valid and 'VALID' or 'INVALID', true, 13 * k, right - pad, ry + 8 * k,
-      last.valid and COL.valid or COL.invalid)
-  else
-    dtText('Slope --', false, 13 * k, x + pad, ry + 8 * k, FAINT)
+    text(last.valid and 'VALID' or 'INVALID', 14 * k, vec2(o.x + 206 * k, o.y + (y + 54) * k), last.valid and COL.valid or COL.invalid, 0)
+  end
+  y = y + DRAG_PLATE
+
+  -- one plate per shown row
+  for _, row in ipairs(ROWS) do
+    if S['dts_' .. row.key] then
+      dragPlate(o, k, y)
+      local res = T.results[row.id]
+      local tracker = T.roll[row.id]
+      local val, col = '--.--', dim
+      if res then
+        val = string.format('%.2f', res.time)
+        col = not res.valid and COL.invalid or (res.newPB and COL.green or th.text)
+      elseif tracker and tracker.active then
+        val, col = string.format('%.1f', T.clock - tracker.t), th.accent
+      end
+      text(val, 62 * k, vec2(o.x + 196 * k, o.y + (y + 40) * k), col, 1, res and th.glow and fade(col, 0.8) or nil)
+      text(row.tag, 18 * k, vec2(o.x + 206 * k, o.y + (y + 32) * k), th.unit, 0)
+      local sub
+      if res and res.trap then sub = string.format('%.0f %s', TRAP_UNIT == 'kmh' and res.trap or res.trap / MPH_KMH, TRAP_UNIT == 'kmh' and 'KM/H' or 'MPH')
+      else
+        local best = pbTime(row)
+        if best then sub = string.format('PB %.2f', best) end
+      end
+      if sub then text(sub, 14 * k, vec2(o.x + 206 * k, o.y + (y + 54) * k), fade(th.text, 0.6), 0) end
+      y = y + DRAG_PLATE
+    end
   end
 end
 
