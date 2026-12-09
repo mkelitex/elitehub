@@ -23,10 +23,10 @@ local IMAGE_SOURCE = 'apps/lua/mkelite_hud/'
 -- PERFECT-SHIFT STREAK SOUNDS  (off by default; players switch them on in settings)
 -- IMPORTANT: images load from the player's PC, but sound files there stay silent for
 -- server-delivered (online) scripts (confirmed in game). Host the sounds on the web, next to this .lua, and put the folder URL
--- here, e.g. 'https://raw.githubusercontent.com/YOU/REPO/main/sounds/'  (ending in /).
+-- here, e.g. 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/sounds/'  (ending in /).
 -- mp3 or wav. Leave a line as '' to play nothing for that streak.
 ---------------------------------------------------------------------------
-local SOUND_SOURCE = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/sounds/'
+local SOUND_SOURCE = 'apps/lua/mkelite_hud/sounds/'
 local STREAK_SOUNDS = {
   [2]  = 'streak_2.wav',    -- 2 perfect shifts in a row
   [3]  = 'streak_3.wav',
@@ -40,6 +40,9 @@ local STREAK_SOUNDS = {
 }
 local STREAK_RESET_TIME = 3.0    -- streak resets after this many seconds off the throttle
 local STREAK_OFF_GAS    = 0.10   -- throttle below this counts as "not accelerating"
+local STREAK_STOP_KMH   = 5      -- car this slow ...
+local STREAK_STOP_TIME  = 1.0    -- ... for this long = stopped driving, streak resets
+-- also: any upshift that isn't perfect (blue, too early, over-rev) resets the streak
 
 ---------------------------------------------------------------------------
 -- Tuning constants
@@ -417,6 +420,8 @@ local function updateShift(car, dt)
       rating.t = PERFECT_SHOW              -- upshift made on green
       streak.count = streak.count + 1
       playStreak(streak.count)
+    elseif car.gear > rating.lastGear and rating.lastGear >= 1 then
+      streak.count = 0                     -- upshift that wasn't perfect (blue, early, over-rev, slow): streak broken
     end
     if car.gear >= 1 then
       rating.lastGear, rating.lastState = 0, 'idle'
@@ -1281,6 +1286,12 @@ function script.update(dt)
     if streak.offGas > STREAK_RESET_TIME then streak.count = 0 end
   else
     streak.offGas = 0
+  end
+  if car.speedKmh < STREAK_STOP_KMH then
+    streak.stopped = (streak.stopped or 0) + dt
+    if streak.stopped > STREAK_STOP_TIME then streak.count = 0 end
+  else
+    streak.stopped = 0
   end
   if not welcome.shown and car.speedKmh > WELCOME_KMH then welcome.shown, welcome.t = true, WELCOME_TIME end
   welcome.t = math.max(0, welcome.t - dt)
