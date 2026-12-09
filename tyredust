@@ -120,6 +120,18 @@ local function writeGrain(vb, i, x, y, z, nx, ny, nz, r, yaw, var)
   end
 end
 
+-- two invisible anchor points per mesh, ~6 km apart: the mesh's bounds then always cover the
+-- whole map, so the game never skips drawing it from some camera angles
+local ANCHORS = { { -6000, -500, -6000 }, { 6000, 800, 6000 } }
+local function writeAnchor(vb, i, a)
+  local base = (i - 1) * PEB_VERTS
+  for k = 1, PEB_VERTS do
+    tmpV.pos:set(a[1], a[2], a[3])
+    tmpV.normal:set(0, 1, 0)
+    vb:set(base + k, tmpV)
+  end
+end
+
 local function parkGrain(vb, i, slotForSpread)
   local px, py, pz = parkedPoint(slotForSpread)
   local base = (i - 1) * PEB_VERTS
@@ -142,14 +154,19 @@ local function buildMeshes()
   local function make(name, grains, slotOffset)
     -- two separate buffers: createMesh takes ownership of the first, the second is the one we
     -- keep editing and hand to alterVertices (VertexBuffer has no clone())
-    local vb = ac.VertexBuffer(grains * PEB_VERTS)
-    local live = ac.VertexBuffer(grains * PEB_VERTS)
+    local total = grains + #ANCHORS
+    local vb = ac.VertexBuffer(total * PEB_VERTS)
+    local live = ac.VertexBuffer(total * PEB_VERTS)
     -- faces in both windings so pebbles never vanish to back-face culling
     local per = #PEB_IDX * 2
-    local ib = ac.IndicesBuffer(grains * per)
-    for i = 1, grains do
-      parkGrain(vb, i, slotOffset + i)
-      parkGrain(live, i, slotOffset + i)
+    local ib = ac.IndicesBuffer(total * per)
+    for i = 1, total do
+      if i > grains then
+        writeAnchor(vb, i, ANCHORS[i - grains]); writeAnchor(live, i, ANCHORS[i - grains])
+      else
+        parkGrain(vb, i, slotOffset + i)
+        parkGrain(live, i, slotOffset + i)
+      end
       local v, o = (i - 1) * PEB_VERTS, (i - 1) * per
       for t = 1, #PEB_IDX, 3 do
         local a1, b1, c1 = PEB_IDX[t], PEB_IDX[t + 1], PEB_IDX[t + 2]
@@ -235,10 +252,21 @@ end
 local hitPt, hitN, DOWN = vec3(), vec3(), vec3(0, -1, 0)
 local rayFrom = vec3()
 
-local function wheelScrub(w)
-  local sa = math.abs(tonumber(w.slipAngle) or 0) / 10     -- ~1 at 10 degrees of slip angle
-  local sr = math.abs(tonumber(w.slipRatio) or 0) / 0.25   -- ~1 at 25% wheelspin / lock-up
-  return clamp(sa + sr, 0, 2)
+-- How hard a tyre is really working. Slip numbers alone are noisy at low speed (a parked car
+-- in gear can report slip), so each kind of scrub needs a real cause:
+--   wheelspin -> throttle pressed;  lock-up -> braking above 10 km/h;  slide -> above 15 km/h
+local function wheelScrub(w, car, speed)
+  local gas, brake = car.gas or 0, car.brake or 0
+  local sr = math.abs(tonumber(w.slipRatio) or 0)
+  local sa = math.abs(tonumber(w.slipAngle) or 0)
+  local long = 0
+  if sr > 0.08 then
+    if gas > 0.25 then long = (sr / 0.25) * gas                   -- launch / burnout / wheelspin
+    elseif brake > 0.3 and speed > 10 then long = sr / 0.25 end   -- lock-up
+  end
+  local lat = 0
+  if speed > 15 then lat = math.max(0, sa - 4) / 8 end           -- beyond normal cornering slip: sliding
+  return clamp(long + lat, 0, 2)
 end
 
 local function emitFromCar(ci, car, dt, camPos)
@@ -253,7 +281,8 @@ local function emitFromCar(ci, car, dt, camPos)
   if not wheels then noteError('wheel data', 'car.wheels is missing'); return end
   -- the faster you go, the less each tyre throws; launches and burnouts throw the most
   local falloff = 1 - 0.75 * clamp((speed - FALLOFF_START) / (FALLOFF_END - FALLOFF_START), 0, 1)
-  local rolling = speed >= MIN_SPEED_KMH and math.min(1, speed / 40) or 0
+  local gas = car.gas or 0
+  local rolling = speed >= MIN_SPEED_KMH and math.min(1, speed / 40) * gas or 0   -- only under power
   local vx, vy, vz = car.velocity and car.velocity.x or 0, car.velocity and car.velocity.y or 0, car.velocity and car.velocity.z or 0
   local lx, lz = car.look and car.look.x or 0, car.look and car.look.z or 0
   for wi = 0, 3 do
@@ -261,7 +290,7 @@ local function emitFromCar(ci, car, dt, camPos)
     if not ok then noteError('wheel data', w) end
     if ok and w and not w.contactPoint then noteError('wheel data', 'wheel has no contactPoint') end
     if ok and w and w.contactPoint then
-      local scrub = wheelScrub(w)
+      local scrub = wheelScrub(w, car, speed)
       local rate = (BASE_RATE * rolling + SLIP_RATE * scrub) * falloff * S.density
       local key = ci * 4 + wi
       local acc = (emitAcc[key] or 0) + rate * dt
