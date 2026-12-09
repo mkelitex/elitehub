@@ -128,7 +128,7 @@ local defaults = { hidden = false, hideKey = 0x48, dragKey = 0x4B, perfect = 0.9
   opacity = 1.0,          -- fixed HUD opacity
   speedKmh = false,       -- speed module in MPH by default
   streakSounds = false,   -- perfect-shift streak sounds
-  streakVolume = 0.20,    -- default streak sound volume
+  streakVolume = 0.25,    -- default streak sound volume
   boostFx = true,         -- boost gauge shake + heat + flames near max boost
   raceTree = false,       -- drag strip: tree countdown once staged (off by default: the real tree is in view)
   raceResults = true,     -- drag strip: RT / ET / win-loss card
