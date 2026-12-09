@@ -248,7 +248,7 @@ local gasSmooth = 0
 
 -- welcome card: shown once per connection, when the player first drives off
 local WELCOME_TITLE = 'Welcome to MkElite StreetLegends Server!'
-local WELCOME_TIME  = 12      -- seconds on screen
+local WELCOME_TIME  = 6       -- seconds on screen
 local WELCOME_KMH   = 10      -- speed that counts as "driving off"
 local welcome = { shown = false, t = 0 }
 local PERFECT_SHOW = 1.5      -- seconds the "Perfect SHIFT!" text stays up
