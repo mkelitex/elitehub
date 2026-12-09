@@ -127,7 +127,7 @@ local defaults = { hidden = false, hideKey = 0x48, dragKey = 0x4B, perfect = 0.9
   opacity = 1.0,          -- fixed HUD opacity
   speedKmh = false,       -- speed module in MPH by default
   streakSounds = false,   -- perfect-shift streak sounds
-  streakVolume = 0.7,
+  streakVolume = 0.25,    -- default streak sound volume
   throttleFade = false,   -- opacity follows the throttle instead
   fadeMin = 0.30,         -- opacity with no throttle
   fadeMax = 0.80 }        -- opacity at 100% throttle
