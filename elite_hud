@@ -118,6 +118,7 @@ local MODULES = {
   { id = 'draft',  name = 'Drafting',           w = 280, h = 50,  x = 0.800,  y = 0.265, s = 1.0 },
   { id = 'rating', name = 'Shift text (Perfect / Over Rev / Streak)', w = 360, h = 100,  x = 0.4068, y = 0.231, s = 1.0 },
   { id = 'drag',   name = 'Drag timer',         w = DT.W, h = 0,  x = 0.700,  y = 0.330, s = 1.0 },
+  { id = 'race',   name = 'Drag strip (tree + results)', w = 260, h = 250, x = 0.285, y = 0.300, s = 1.0 },
 }
 
 local SETTINGS_KEY = 0x4A   -- J opens/closes the settings window
@@ -129,6 +130,10 @@ local defaults = { hidden = false, hideKey = 0x48, dragKey = 0x4B, perfect = 0.9
   streakSounds = false,   -- perfect-shift streak sounds
   streakVolume = 0.25,    -- default streak sound volume
   boostFx = true,         -- boost gauge shake + heat + flames near max boost
+  raceTree = true,        -- drag strip: tree countdown (only on tracks running the drag tree script)
+  raceResults = true,     -- drag strip: RT / ET / win-loss card
+  raceLaunch = true,      -- drag strip: "Perfect Launch!" pop-up
+  raceWinSounds = false,  -- drag strip: win-streak sounds (uses the STREAK_SOUNDS files)
   throttleFade = false,   -- opacity follows the throttle instead
   fadeMin = 0.30,         -- opacity with no throttle
   fadeMax = 0.80 }        -- opacity at 100% throttle
@@ -751,6 +756,106 @@ end
 ---------------------------------------------------------------------------
 -- Module drawing (o = top-left in px, k = pixel scale)
 ---------------------------------------------------------------------------
+---------------------------------------------------------------------------
+-- Drag strip: reads the drag-tree script's ac.store() values (zmax). On tracks without it
+-- every value reads as nil and nothing is shown.
+---------------------------------------------------------------------------
+local RACE_LANES = { 'P1L', 'P1R', 'P2L', 'P2R' }
+local RACE_LANE_NO = { P1L = 1, P1R = 2, P2L = 3, P2R = 4 }
+local TREE_DUR = { [1] = 2000, [2] = 2000, [3] = 200, [4] = 200, [5] = 200 }   -- zmax pre-green timings (ms)
+local PERFECT_LAUNCH_RT = 0.050
+local LAUNCH_SHOW = 1.5
+local RESULT_SHOW = 8.0
+
+local race = {
+  available = false, lane = nil, tree = 0, toGo = nil, staged = false, fs = false, occupied = false,
+  result = nil,          -- { kind = 'win'|'loss'|'red'|'solo', margin, rt, et, t, cycle }
+  launchT = 0, winStreak = 0, doneCycle = nil, launchCycle = nil,
+}
+
+local function L(key)
+  local ok, v = pcall(ac.load, key)
+  if ok and type(v) == 'number' then return v end
+  return nil
+end
+
+local function laneVal(lane, name) return L('lane_' .. lane .. '_' .. name) end
+
+local function updateRace(dt)
+  race.launchT = math.max(0, race.launchT - dt)
+  if race.result then
+    race.result.t = race.result.t - dt
+    if race.result.t <= 0 then race.result = nil end
+  end
+
+  race.available = L('race_data_available') == 1
+  race.lane = nil
+  if not race.available then return end
+
+  for _, lane in ipairs(RACE_LANES) do
+    if laneVal(lane, 'owner') == 0 then race.lane = lane; break end   -- car 0 = this player
+  end
+  race.tree = L('race_tree_state') or 0
+  local cycle = L('race_cycle')
+  local lane = race.lane
+
+  -- countdown to green
+  race.toGo = nil
+  if race.tree >= 1 and race.tree <= 5 then
+    local remain = math.max(0, (L('race_tree_state_duration_ms') or 0) - (L('race_tree_state_elapsed_ms') or 0))
+    for st = race.tree + 1, 5 do remain = remain + TREE_DUR[st] end
+    race.toGo = remain / 1000
+  end
+
+  if not lane then return end
+  race.staged = laneVal(lane, 'staged') == 1
+  race.fs = laneVal(lane, 'false_start') == 1
+  race.occupied = true
+
+  -- Perfect Launch
+  local rt = laneVal(lane, 'rt')
+  if laneVal(lane, 'rt_captured') == 1 and rt and rt >= 0 and rt < PERFECT_LAUNCH_RT and not race.fs
+     and race.launchCycle ~= cycle then
+    race.launchCycle = cycle
+    if S.raceLaunch then race.launchT = LAUNCH_SHOW end
+  end
+
+  -- result: once per race cycle, when this player finishes or red-lights after green
+  local goTime = L('race_go_time_ms') or -1
+  local finished = laneVal(lane, 'finished') == 1
+  if race.doneCycle ~= cycle and goTime >= 0 and (finished or race.fs) then
+    race.doneCycle = cycle
+    local parts = L('race_participant_count') or 0
+    local et = laneVal(lane, 'true_et') or -1
+    if et <= 0 then et = laneVal(lane, 'et') or -1 end
+    local res = { rt = (rt and rt >= 0) and rt or nil, et = et > 0 and et or nil, t = RESULT_SHOW, cycle = cycle }
+    if race.fs then
+      res.kind = 'red'
+    elseif parts < 2 then
+      res.kind = 'solo'
+    elseif L('race_winner_index') == 0 then
+      res.kind = 'win'
+    else
+      res.kind = 'loss'
+      local mine, best = laneVal(lane, 'finish_time_ms'), L('race_winner_finish_ms')
+      if mine and best and best >= 0 then res.margin = (mine - best) / 1000 end
+    end
+    if res.kind == 'win' then
+      race.winStreak = race.winStreak + 1
+      if S.raceWinSounds and race.winStreak >= 2 then playTier(math.min(race.winStreak, 10)) end
+    elseif res.kind == 'loss' or res.kind == 'red' then
+      race.winStreak = 0
+    end
+    res.streak = race.winStreak
+    race.result = res
+  end
+  -- winning margin arrives when the second car finishes
+  if race.result and race.result.kind == 'win' and race.result.cycle == cycle then
+    local m = L('race_margin_ms')
+    if m and m >= 0 then race.result.margin = m / 1000 end
+  end
+end
+
 local draw = {}
 
 local function shiftColor()
@@ -977,6 +1082,17 @@ function draw.rating(o, k, _, editing)
     text('Over Rev!', size, c, fade(COL.red, a), 0.5, glow)
     return
   end
+  if rating.t <= 0 and race.launchT > 0 then             -- drag strip: "Perfect Launch!"
+    local lt = race.launchT
+    local la = clamp(lt / 0.4, 0, 1)
+    local lage = LAUNCH_SHOW - lt
+    local lpop = lage < 0.15 and lerp(1.25, 1, lage / 0.15) or 1
+    local lsize = 40 * k * lpop
+    local lglow = theme().glow and fade(COL.green, la)
+    text('Perfect Launch!', lsize, vec2(c.x + 2 * k, c.y + 2 * k), rgbm(0, 0, 0, 0.6 * la), 0.5)
+    text('Perfect Launch!', lsize, c, fade(COL.green, la), 0.5, lglow)
+    return
+  end
   local t = rating.t
   local a = clamp(t / 0.4, 0, 1)                         -- fade out over the last 0.4 s
   if editing then a = math.max(a, 0.5) end
@@ -1026,6 +1142,64 @@ end
 local function speedText(kmh)
   if TRAP_UNIT == 'kmh' then return string.format('%.1f km/h', kmh) end
   return string.format('%.1f mph', kmh / MPH_KMH)
+end
+
+function draw.race(o, k, _, editing)
+  local th = theme()
+  local showTree = S.raceTree and race.available and race.lane and race.tree >= 1 and race.tree <= 6
+  local res = S.raceResults and race.result or nil
+  if editing and not showTree and not res then
+    text('DRAG STRIP', 22 * k, vec2(o.x + 130 * k, o.y + 125 * k), fade(th.text, 0.5), 0.5)
+    return
+  end
+  if not showTree and not res then return end
+
+  if showTree and not res then             -- a fresh result takes priority over the tree
+    -- mini tree
+    D.rectF(vec2(o.x + 6 * k, o.y + 6 * k), vec2(o.x + 66 * k, o.y + 244 * k), th.plate, 10 * k)
+    local cx = o.x + 36 * k
+    local function bulb(y, r, on, col)
+      local base = vec2(cx, o.y + y * k)
+      if on then D.circleF(base, (r + 6) * k, rgbm(col.r, col.g, col.b, 0.25), 20) end
+      D.circleF(base, r * k, on and col or rgbm(0.15, 0.15, 0.17, 0.85), 20)
+    end
+    local white, amber, green, red = rgbm(1, 1, 1, 1), rgbm(1, 0.62, 0.1, 1), rgbm(0.24, 0.92, 0.36, 1), rgbm(1, 0.2, 0.16, 1)
+    bulb(24, 8, race.occupied, white)                      -- pre-stage: you're in the lane
+    bulb(48, 8, race.staged, white)                        -- stage: you're staged
+    bulb(84, 13, race.tree == 3, amber)
+    bulb(118, 13, race.tree == 4, amber)
+    bulb(152, 13, race.tree == 5, amber)
+    bulb(188, 13, race.tree == 6 and not race.fs, green)
+    bulb(222, 13, race.fs, red)
+
+    local tx = o.x + 84 * k
+    text('LANE ' .. (RACE_LANE_NO[race.lane] or '?'), 18 * k, vec2(tx, o.y + 28 * k), fade(th.text, 0.7), 0)
+    local big, col
+    if race.fs then big, col = 'RED LIGHT', red
+    elseif race.tree == 6 then big, col = 'GO!', green
+    elseif race.toGo then big, col = string.format('%.1f', race.toGo), th.text end
+    if big then text(big, (race.fs and 34 or 52) * k, vec2(tx, o.y + 92 * k), col, 0, th.glow) end
+    local status = race.fs and 'false start' or (race.tree == 6 and '' or (race.staged and 'STAGED' or 'roll in to stage'))
+    text(status, 18 * k, vec2(tx, o.y + 142 * k), fade(th.text, 0.75), 0)
+    return
+  end
+
+  -- result card
+  local a = clamp(res.t / 0.6, 0, 1)
+  D.rectF(vec2(o.x + 6 * k, o.y + 40 * k), vec2(o.x + 254 * k, o.y + 210 * k), fade(th.plate, a), 12 * k)
+  local cx = o.x + 130 * k
+  local head, col
+  if res.kind == 'win' then head, col = res.margin and string.format('WIN by %.3f', res.margin) or 'WIN', COL.green
+  elseif res.kind == 'loss' then head, col = res.margin and string.format('LOSS by %.3f', res.margin) or 'LOSS', COL.red
+  elseif res.kind == 'red' then head, col = 'RED LIGHT', COL.red
+  else head, col = 'RUN COMPLETE', th.text end
+  text(head, 34 * k, vec2(cx, o.y + 82 * k), fade(col, a), 0.5, th.glow and fade(col, a))
+  local rtS = res.rt and string.format('RT %.3f', res.rt) or 'RT ---'
+  local etS = res.et and string.format('ET %.3f', res.et) or 'ET ---'
+  text(rtS .. '     ' .. etS, 22 * k, vec2(cx, o.y + 130 * k), fade(th.text, a), 0.5)
+  if (res.streak or 0) >= 2 and res.kind == 'win' then
+    text('Win streak x' .. res.streak, 22 * k, vec2(cx, o.y + 172 * k), fade(th.text, a), 0.5, th.glow and fade(th.glow, a))
+  end
 end
 
 function draw.drag(o, k, car, editing)
@@ -1226,6 +1400,15 @@ local function settingsUI()
   drawSoundLog()
   ui.separator()
 
+  ui.text('Drag strip (tracks with the drag tree only)')
+  if ui.checkbox('Tree countdown', S.raceTree) then S.raceTree = not S.raceTree end
+  ui.sameLine(210)
+  if ui.checkbox('Race results (RT / ET / win)', S.raceResults) then S.raceResults = not S.raceResults end
+  if ui.checkbox('Perfect Launch! pop-up', S.raceLaunch) then S.raceLaunch = not S.raceLaunch end
+  ui.sameLine(210)
+  if ui.checkbox('Win-streak sounds', S.raceWinSounds) then S.raceWinSounds = not S.raceWinSounds end
+  ui.separator()
+
   ui.text('Opacity')
   if ui.checkbox('Fade with throttle', S.throttleFade) then S.throttleFade = not S.throttleFade end
   if S.throttleFade then
@@ -1385,6 +1568,7 @@ function script.update(dt)
   if not car then return end
   updateShift(car, dt)
   updateBoostFx(car, dt)
+  pcall(updateRace, dt)
   gasSmooth = gasSmooth + ((car.gas or 0) - gasSmooth) * math.min(1, dt * 10)   -- ~0.1 s smoothing
   if (car.gas or 0) < STREAK_OFF_GAS then
     streak.offGas = streak.offGas + dt
@@ -1454,6 +1638,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.welcome = welcome
   H.streak = streak
   H.boostFx = boostFx
+  H.race = race
   H.defaults = defaults
   H.soundStatus = function () return table.concat(soundLog, ' | ') end
 end
