@@ -118,11 +118,11 @@ local MODULES = {
   { id = 'draft',  name = 'Drafting',           w = 280, h = 50,  x = 0.800,  y = 0.265, s = 1.0 },
   { id = 'rating', name = 'Shift text (Perfect / Over Rev / Streak)', w = 360, h = 100,  x = 0.4068, y = 0.231, s = 1.0 },
   { id = 'drag',   name = 'Drag timer',         w = DT.W, h = 0,  x = 0.700,  y = 0.330, s = 1.0 },
-  { id = 'race',   name = 'Drag strip (tree + results)', w = 260, h = 250, x = 0.285, y = 0.300, s = 1.0 },
+  { id = 'race',   name = 'Drag strip (tree + results)', w = 260, h = 250, x = 0.285, y = 0.030, s = 1.0 },
 }
 
 local SETTINGS_KEY = 0x4A   -- J opens/closes the settings window
-local LAYOUT_VERSION = 3
+local LAYOUT_VERSION = 4
 
 local defaults = { hidden = false, hideKey = 0x48, dragKey = 0x4B, perfect = 0.95, theme = 'street', layoutVer = 0,  -- H, K
   opacity = 1.0,          -- fixed HUD opacity
@@ -130,7 +130,7 @@ local defaults = { hidden = false, hideKey = 0x48, dragKey = 0x4B, perfect = 0.9
   streakSounds = false,   -- perfect-shift streak sounds
   streakVolume = 0.25,    -- default streak sound volume
   boostFx = true,         -- boost gauge shake + heat + flames near max boost
-  raceTree = true,        -- drag strip: tree countdown (only on tracks running the drag tree script)
+  raceTree = false,       -- drag strip: tree countdown once staged (off by default: the real tree is in view)
   raceResults = true,     -- drag strip: RT / ET / win-loss card
   raceLaunch = true,      -- drag strip: "Perfect Launch!" pop-up
   raceWinSounds = false,  -- drag strip: win-streak sounds (uses the STREAK_SOUNDS files)
@@ -154,6 +154,10 @@ local S = ac.storage(defaults)
 if (S.layoutVer or 0) < 2 then
   S.x_rpm, S.y_rpm, S.s_rpm = 0.007, 0.035, 1.92
   S.perfect = 0.95
+end
+if (S.layoutVer or 0) < 4 then                 -- drag strip box moved up next to the RPM gauge, countdown off
+  S.x_race, S.y_race = 0.285, 0.030
+  S.raceTree = false
 end
 if (S.layoutVer or 0) < 3 then                 -- new drag timer row defaults
   for _, row in ipairs(ROWS) do S['dts_' .. row.key] = row.on == true end
@@ -1146,7 +1150,8 @@ end
 
 function draw.race(o, k, _, editing)
   local th = theme()
-  local showTree = S.raceTree and race.available and race.lane and race.tree >= 1 and race.tree <= 6
+  -- countdown only once this player is staged (pointless while still rolling up)
+  local showTree = S.raceTree and race.available and race.lane and race.staged and race.tree >= 1 and race.tree <= 6
   local res = S.raceResults and race.result or nil
   if editing and not showTree and not res then
     text('DRAG STRIP', 22 * k, vec2(o.x + 130 * k, o.y + 125 * k), fade(th.text, 0.5), 0.5)
@@ -1184,21 +1189,32 @@ function draw.race(o, k, _, editing)
     return
   end
 
-  -- result card
+  -- result card: sized to its text so nothing spills out
   local a = clamp(res.t / 0.6, 0, 1)
-  D.rectF(vec2(o.x + 6 * k, o.y + 40 * k), vec2(o.x + 254 * k, o.y + 210 * k), fade(th.plate, a), 12 * k)
-  local cx = o.x + 130 * k
   local head, col
   if res.kind == 'win' then head, col = res.margin and string.format('WIN by %.3f', res.margin) or 'WIN', COL.green
   elseif res.kind == 'loss' then head, col = res.margin and string.format('LOSS by %.3f', res.margin) or 'LOSS', COL.red
   elseif res.kind == 'red' then head, col = 'RED LIGHT', COL.red
   else head, col = 'RUN COMPLETE', th.text end
-  text(head, 34 * k, vec2(cx, o.y + 82 * k), fade(col, a), 0.5, th.glow and fade(col, a))
   local rtS = res.rt and string.format('RT %.3f', res.rt) or 'RT ---'
   local etS = res.et and string.format('ET %.3f', res.et) or 'ET ---'
-  text(rtS .. '     ' .. etS, 22 * k, vec2(cx, o.y + 130 * k), fade(th.text, a), 0.5)
-  if (res.streak or 0) >= 2 and res.kind == 'win' then
-    text('Win streak x' .. res.streak, 22 * k, vec2(cx, o.y + 172 * k), fade(th.text, a), 0.5, th.glow and fade(th.glow, a))
+  local lines = { { head, 32, col, true }, { rtS .. '     ' .. etS, 22, th.text } }
+  if (res.streak or 0) >= 2 and res.kind == 'win' then lines[#lines + 1] = { 'Win streak x' .. res.streak, 22, th.text, true } end
+
+  local widest = 0
+  ui.pushDWriteFont(FONT)
+  for _, l in ipairs(lines) do widest = math.max(widest, ui.measureDWriteText(l[1], l[2] * k).x) end
+  ui.popDWriteFont()
+  local cx = o.x + 130 * k
+  local pad = 22 * k
+  local hgt = (#lines == 3 and 132 or 94) * k
+  local top = o.y + 10 * k
+  D.rectF(vec2(cx - widest * 0.5 - pad, top), vec2(cx + widest * 0.5 + pad, top + hgt), fade(th.plate, a), 12 * k)
+  local y = top + 30 * k
+  for i, l in ipairs(lines) do
+    local c2 = fade(l[3], a)
+    text(l[1], l[2] * k, vec2(cx, y), c2, 0.5, l[4] and th.glow and fade(i == 1 and l[3] or th.glow, a) or nil)
+    y = y + (i == 1 and 42 or 36) * k
   end
 end
 
