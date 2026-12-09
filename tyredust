@@ -45,6 +45,14 @@ local settledCount = 0
 local flying = {}        -- { x, y, z, vx, vy, vz, gy, r, age, yaw, spin }
 local emitAcc = {}       -- carIndex*4 + wheel -> fractional grains carried to next frame
 local stats = { emitted = 0, settledNow = 0, expired = 0 }
+local status = 'Starting...'
+local lastError = nil
+local function noteError(where, err)
+  if not lastError then
+    lastError = where .. ': ' .. tostring(err):gsub('^.-:%d+: ', '')
+    ac.log('MkElite Tyre Dust: ' .. lastError)
+  end
+end
 
 local meshesOk = false
 local chunks = {}        -- { mesh, vb, first, count, dirty }
@@ -103,19 +111,22 @@ end
 
 local function buildMeshes()
   local root = ac.findNodes('staticRoot:yes')
-  if not root then return false end
+  if not root then error('staticRoot not found') end
   local function make(name, grains, slotOffset)
+    -- two separate buffers: createMesh takes ownership of the first, the second is the one we
+    -- keep editing and hand to alterVertices (VertexBuffer has no clone())
     local vb = ac.VertexBuffer(grains * 3)
+    local live = ac.VertexBuffer(grains * 3)
     local ib = ac.IndicesBuffer(grains * 3)
     for i = 1, grains do
       parkGrain(vb, i, slotOffset + i)
+      parkGrain(live, i, slotOffset + i)
       ib:set((i - 1) * 3 + 1, (i - 1) * 3)
       ib:set((i - 1) * 3 + 2, (i - 1) * 3 + 1)
       ib:set((i - 1) * 3 + 3, (i - 1) * 3 + 2)
     end
-    local live = vb:clone()                               -- createMesh takes ownership of the first buffer
     local m = root:createMesh(name, name .. '_mat', vb, ib, false)
-    if not m then return nil end
+    if not m then error('createMesh returned nothing for ' .. name) end
     applyDustMaterial(m)
     return m, live
   end
@@ -204,11 +215,13 @@ local function emitFromCar(ci, car, dt, camPos)
     if d:lengthSquared() > EMIT_RANGE_M * EMIT_RANGE_M then return end
   end
   local wheels = car.wheels
-  if not wheels then return end
+  if not wheels then noteError('wheel data', 'car.wheels is missing'); return end
   local speedK = clamp(speed / 150, 0, 1)
   local vx, vy, vz = car.velocity and car.velocity.x or 0, car.velocity and car.velocity.y or 0, car.velocity and car.velocity.z or 0
   for wi = 0, 3 do
     local ok, w = pcall(function () return wheels[wi] end)
+    if not ok then noteError('wheel data', w) end
+    if ok and w and not w.contactPoint then noteError('wheel data', 'wheel has no contactPoint') end
     if ok and w and w.contactPoint then
       local rate = (BASE_RATE * speedK + SLIP_RATE * wheelScrub(w) * speedK) * S.density
       local key = ci * 4 + wi
@@ -288,6 +301,9 @@ ui.registerOnlineExtra(ui.Icons.Settings, 'Tyre Dust', nil, function ()
   if ui.checkbox('Other cars throw dust too', S.otherCars) then S.otherCars = not S.otherCars end
   if ui.button('Clear dust') then clearAll() end
   ui.text(string.format('On track: %d grains (gone after ~2 min)', settledCount))
+  ui.text(string.format('Thrown: %d   In the air: %d', stats.emitted, #flying))
+  ui.text('Status: ' .. status)
+  if lastError then ui.text('Last error: ' .. lastError) end
 end, nil, ui.OnlineExtraFlags.Tool)
 
 ---------------------------------------------------------------------------
@@ -302,7 +318,11 @@ function script.update(dt)
     initTried = true
     local ok, res = pcall(buildMeshes)
     meshesOk = ok and res == true
-    if not meshesOk then ac.log('MkElite Tyre Dust: could not create meshes: ' .. tostring(res)) end
+    if meshesOk then status = 'Running'
+    else
+      status = 'Could not create grain meshes: ' .. tostring(res):gsub('^.-:%d+: ', '')
+      ac.log('MkElite Tyre Dust: ' .. status)
+    end
   end
   if not meshesOk then return end
 
@@ -312,7 +332,10 @@ function script.update(dt)
     if not sim.isPaused and not sim.isReplayActive then
       local camPos = sim.cameraPosition
       local last = S.otherCars and (sim.carsCount - 1) or 0
-      for ci = 0, last do pcall(emitFromCar, ci, ac.getCar(ci), dt, camPos) end
+      for ci = 0, last do
+        local okE, errE = pcall(emitFromCar, ci, ac.getCar(ci), dt, camPos)
+        if not okE then noteError('emit', errE) end
+      end
       updateFlying(dt)
     end
   end
@@ -328,4 +351,6 @@ if rawget(_G, '__TYREDUST_TEST') then
   H.chunks = chunks
   H.meshesOk = function () return meshesOk end
   H.clearAll = clearAll
+  H.status = function () return status end
+  H.lastError = function () return lastError end
 end
