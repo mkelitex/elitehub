@@ -128,6 +128,7 @@ local defaults = { hidden = false, hideKey = 0x48, dragKey = 0x4B, perfect = 0.9
   speedKmh = false,       -- speed module in MPH by default
   streakSounds = false,   -- perfect-shift streak sounds
   streakVolume = 0.25,    -- default streak sound volume
+  boostFx = true,         -- boost gauge shake + heat + flames near max boost
   throttleFade = false,   -- opacity follows the throttle instead
   fadeMin = 0.30,         -- opacity with no throttle
   fadeMax = 0.80 }        -- opacity at 100% throttle
@@ -804,7 +805,61 @@ end
 -- Boost: mirror of the RPM arc, centre to the left, psi from -10 to +40
 local BOOST = { cx = -80, cy = 220, R = 250, a0 = math.rad(55), a1 = math.rad(-55), lo = -10, hi = 40 }
 
+-- Boost heat effect: shake, glow and flames as boost nears this car's max ------
+local BOOST_FX_START = 0.80   -- effect starts at 80% of the car's peak boost
+local BOOST_FX_MINPSI = 10    -- peak is treated as at least this much (first pull of a session)
+local boostFx = { peak = 0, intensity = 0, t = 0, parts = {}, spawn = 0 }
+local function boostAng(v) return lerp(BOOST.a0, BOOST.a1, clamp((v - BOOST.lo) / (BOOST.hi - BOOST.lo), 0, 1)) end
+
+local function updateBoostFx(car, dt)
+  local fx = boostFx
+  fx.t = fx.t + dt
+  local psi = (car.turboBoost or 0) * 14.5038
+  fx.peak = math.max(fx.peak, psi)
+  local P = math.max(fx.peak, BOOST_FX_MINPSI)
+  local target = S.boostFx and clamp((psi - BOOST_FX_START * P) / ((1 - BOOST_FX_START) * P), 0, 1) or 0
+  fx.intensity = fx.intensity + (target - fx.intensity) * math.min(1, dt * 8)
+  if fx.intensity < 0.005 then fx.intensity = 0 end
+
+  -- flames: spawn at the needle tip, rate grows with intensity (module-local units, 1080p scale)
+  if fx.intensity > 0.15 then
+    fx.spawn = fx.spawn + dt * 70 * fx.intensity ^ 1.5
+    local a0 = boostAng(psi)
+    while fx.spawn >= 1 and #fx.parts < 120 do
+      fx.spawn = fx.spawn - 1
+      local a = a0 + (math.random() - 0.5) * 0.12
+      local rr = BOOST.R + math.random() * 12
+      local out = 25 + math.random() * 35
+      local life = 0.35 + math.random() * 0.35
+      fx.parts[#fx.parts + 1] = {
+        x = BOOST.cx + math.cos(a) * rr, y = BOOST.cy + math.sin(a) * rr,
+        vx = math.cos(a) * out + (math.random() - 0.5) * 20, vy = math.sin(a) * out - (40 + math.random() * 50),
+        life = life, max = life, size = 5 + math.random() * 6,
+      }
+    end
+  else
+    fx.spawn = 0
+  end
+  for i = #fx.parts, 1, -1 do
+    local q = fx.parts[i]
+    q.life = q.life - dt
+    if q.life <= 0 then table.remove(fx.parts, i) else
+      q.x, q.y = q.x + q.vx * dt, q.y + q.vy * dt
+      q.vy = q.vy - 60 * dt            -- flames accelerate upward
+      q.vx = q.vx * (1 - dt * 1.5)
+    end
+  end
+end
+
 function draw.boost(o, k, car)
+  -- shake: smooth jitter that grows with the square of the intensity
+  local fx = boostFx
+  if fx.intensity > 0 then
+    local amp = fx.intensity * fx.intensity * 5 * k
+    local t = fx.t
+    o = vec2(o.x + (math.sin(t * 53) + 0.6 * math.sin(t * 31.7)) * amp,
+             o.y + (math.sin(t * 47.3) + 0.6 * math.cos(t * 29.1)) * amp)
+  end
   local th = theme()
   local c = vec2(o.x + BOOST.cx * k, o.y + BOOST.cy * k)
   local R = BOOST.R * k
@@ -831,10 +886,42 @@ function draw.boost(o, k, car)
 
   local psi = (car.turboBoost or 0) * 14.5038
   local a = ang(psi)
+
+  -- heat glow on the band behind the needle + flames
+  if fx.intensity > 0 then
+    local I = fx.intensity
+    local pulse = 0.75 + 0.25 * math.sin(fx.t * 18)
+    -- glow runs along the band from half the peak up to the needle, hottest near the needle
+    local from = ang(0.5 * math.max(fx.peak, BOOST_FX_MINPSI))
+    local steps = 8
+    for j = 0, steps - 1 do
+      local s0 = lerp(from, a, j / steps)
+      local s1 = lerp(from, a, (j + 1) / steps)
+      local heat = ((j + 1) / steps) ^ 1.6                       -- fades out toward the cool end
+      for i = 3, 1, -1 do
+        arc(c, R, math.min(s0, s1), math.max(s0, s1), rgbm(1, 0.30 + 0.1 * i, 0.05, 0.10 * I * pulse * heat), 26 * k + i * 7 * k)
+      end
+      arc(c, R, math.min(s0, s1), math.max(s0, s1), rgbm(1, 0.6, 0.18, 0.40 * I * pulse * heat), 20 * k)
+    end
+    for _, q in ipairs(fx.parts) do
+      local f = q.life / q.max                     -- 1 = just born, 0 = gone
+      local col = f > 0.6 and rgbm(1, 0.92, 0.45, 1) or (f > 0.3 and rgbm(1, 0.55, 0.12, 1) or rgbm(0.9, 0.22, 0.05, 1))
+      local p = vec2(o.x + q.x * k, o.y + q.y * k)
+      local sz = q.size * (0.4 + 0.6 * f) * k
+      D.circleF(p, sz * 1.9, rgbm(col.r, col.g, col.b, 0.18 * f), 12)
+      D.circleF(p, sz, rgbm(col.r, col.g, col.b, 0.85 * f), 12)
+    end
+  end
   local p1, p2 = polar(c, R - 58 * k, a), polar(c, R + 10 * k, a)
   if th.glow then D.line(p1, p2, fade(th.glow, 0.6), 18 * k) end
   D.line(p1, p2, COL.dark, 11 * k)
-  D.line(p1, p2, th.needle, 7 * k)
+  local nc = th.needle
+  if fx.intensity > 0 then
+    local I = fx.intensity
+    nc = rgbm(lerp(nc.r, 1, I), lerp(nc.g, 0.75, I), lerp(nc.b, 0.35, I), nc.mult)   -- needle heats to orange-white
+    D.line(p1, p2, rgbm(1, 0.5, 0.1, 0.35 * I), 20 * k)
+  end
+  D.line(p1, p2, nc, 7 * k)
 end
 
 function draw.shift(o, k, _, editing)
@@ -1088,6 +1175,7 @@ end
 ---------------------------------------------------------------------------
 -- Settings (J window and chat extras menu)
 ---------------------------------------------------------------------------
+local resetArmedUntil = nil
 local function settingsUI()
   ui.text('Modules')
   for i, m in ipairs(MODULES) do
@@ -1172,9 +1260,24 @@ local function settingsUI()
   ui.separator()
 
   if ui.checkbox('Edit layout (drag to move, corner/mouse wheel to resize)', editMode) then editMode = not editMode end
+  if ui.checkbox('Boost gauge shake + flames near max boost', S.boostFx) then S.boostFx = not S.boostFx end
   if ui.button('Reset layout') then
     for _, m in ipairs(MODULES) do
       S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = m.x, m.y, m.s
+    end
+  end
+  ui.sameLine()
+  local armed = resetArmedUntil and resetArmedUntil > boostFx.t
+  if ui.button(armed and 'Click again to reset EVERYTHING##resetall' or 'Reset ALL settings##resetall') then
+    if armed then
+      -- every setting back to default; personal bests are kept (they have their own reset button)
+      for key, v in pairs(defaults) do
+        if not key:find('^dtpb_') then S[key] = v end
+      end
+      S.layoutVer = LAYOUT_VERSION
+      editMode, capture, resetArmedUntil = false, nil, nil
+    else
+      resetArmedUntil = boostFx.t + 4
     end
   end
 end
@@ -1281,6 +1384,7 @@ function script.update(dt)
   local car = ac.getCar(0)
   if not car then return end
   updateShift(car, dt)
+  updateBoostFx(car, dt)
   gasSmooth = gasSmooth + ((car.gas or 0) - gasSmooth) * math.min(1, dt * 10)   -- ~0.1 s smoothing
   if (car.gas or 0) < STREAK_OFF_GAS then
     streak.offGas = streak.offGas + dt
@@ -1349,5 +1453,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.imgPath = imgPath
   H.welcome = welcome
   H.streak = streak
+  H.boostFx = boostFx
+  H.defaults = defaults
   H.soundStatus = function () return table.concat(soundLog, ' | ') end
 end
