@@ -1832,10 +1832,15 @@ local WALK_OK, WALK = pcall(function ()
   local ACCEL, DECEL = 6, 9   -- how quickly you speed up / slow down
   local STEP_UP      = 0.55   -- m, highest step you can walk up
   local FOV_MIN, FOV_MAX = 20, 100
+  local EDGE_ZONE    = 0.04   -- outer 4% of the screen: the view keeps turning while the cursor is there
+  local EDGE_SPEED   = 2.4    -- rad/s at the very edge (scaled by mouse sensitivity)
+  local LOCK_ANGLE   = math.rad(12)   -- a car must be within this angle of screen centre to lock on
+  local LOCK_RANGE   = 400    -- m
+  local function wrapAngle(a) return (a + math.pi) % (2 * math.pi) - math.pi end
 
   local st = { active = false, x = 0, y = 0, z = 0, yaw = 0, pitch = 0, vx = 0, vz = 0,
                phase = 0, t = 0, fov = 70, fovTarget = 70, holdF = 0, msg = nil, msgT = 0,
-               lastMouse = nil, rollWarned = false, speed = 0 }
+               lastMouse = nil, rollWarned = false, speed = 0, lockIdx = nil, lockName = nil, rmbWas = false }
   local cam = nil
   local DOWN = vec3(0, -1, 0)
   local rayFrom, rayDir, hitP, hitN = vec3(), vec3(), vec3(), vec3()
@@ -1918,6 +1923,46 @@ local WALK_OK, WALK = pcall(function ()
     if sim.isPaused then return end
     st.t = st.t + dt
 
+    -- lock-on: hold right mouse button while a car is near the centre of the screen
+    local okR, rmb = pcall(function () return ac.getUI().isMouseRightKeyDown end)
+    rmb = okR and rmb == true
+    if rmb and not st.rmbWas and not typing then
+      local best, bestA = nil, LOCK_ANGLE
+      local lookX, lookY, lookZ = math.sin(st.yaw) * math.cos(st.pitch), math.sin(st.pitch), math.cos(st.yaw) * math.cos(st.pitch)
+      local eyeY = st.y + W.eye
+      for i = 0, sim.carsCount - 1 do
+        local c = ac.getCar(i)
+        if c and c.isConnected ~= false and c.position then
+          local dx, dy, dz = c.position.x - st.x, c.position.y + 0.8 - eyeY, c.position.z - st.z
+          local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+          if d > 1 and d < LOCK_RANGE then
+            local cosA = (dx * lookX + dy * lookY + dz * lookZ) / d
+            local ang = math.acos(math.max(-1, math.min(1, cosA)))
+            if ang < bestA then best, bestA = i, ang end
+          end
+        end
+      end
+      if best then
+        st.lockIdx = best
+        local okN, name = pcall(ac.getDriverName, best)
+        st.lockName = okN and name or ('car ' .. best)
+      end
+    end
+    if not rmb then st.lockIdx = nil end
+    st.rmbWas = rmb
+    if st.lockIdx then
+      local c = ac.getCar(st.lockIdx)
+      if not c or c.isConnected == false then st.lockIdx = nil
+      else
+        local dx, dy, dz = c.position.x - st.x, c.position.y + 0.8 - (st.y + W.eye), c.position.z - st.z
+        local yawT = math.atan2(dx, dz)
+        local pitchT = math.atan2(dy, math.sqrt(dx * dx + dz * dz))
+        local k2 = math.min(1, dt * 8)
+        st.yaw = st.yaw + wrapAngle(yawT - st.yaw) * k2
+        st.pitch = st.pitch + (pitchT - st.pitch) * k2
+      end
+    end
+
     -- movement input
     local f = (BTN.fwd:down() and 1 or 0) - (BTN.back:down() and 1 or 0)
     local sd = (BTN.right:down() and 1 or 0) - (BTN.left:down() and 1 or 0)
@@ -1926,7 +1971,7 @@ local WALK_OK, WALK = pcall(function ()
     local target = W.speed
     if BTN.sprint:down() then target = W.sprintSpeed elseif BTN.run:down() then target = W.runSpeed end
     local fx, fz = math.sin(st.yaw), math.cos(st.yaw)
-    local rx, rz = fz, -fx
+    local rx, rz = -fz, fx
     local wx, wz = fx * f + rx * sd, fz * f + rz * sd
     local wl = math.sqrt(wx * wx + wz * wz)
     if wl > 0 then wx, wz = wx / wl * target, wz / wl * target end
@@ -1984,21 +2029,38 @@ local WALK_OK, WALK = pcall(function ()
     end
     if not settingsVisible then
       local dx, dy = 0, 0
+      local m = ui.mousePos()
       local ok, d = pcall(ui.mouseDelta)
       if ok and d then dx, dy = d.x, d.y
       else
-        local m = ui.mousePos()
         if st.lastMouse then dx, dy = m.x - st.lastMouse.x, m.y - st.lastMouse.y end
-        st.lastMouse = m
       end
+      st.lastMouse = m
       local sens = 0.0022 * W.sens * (st.fov / 70)     -- slower when zoomed in
-      st.yaw = st.yaw + dx * sens * (W.invertX and -1 or 1)
-      st.pitch = clampv(st.pitch - dy * sens * (W.invertY and -1 or 1), math.rad(-85), math.rad(85))
+      local sx, sy = (W.invertX and 1 or -1), (W.invertY and -1 or 1)
+      -- the cursor can't be re-centred from a server script, so at a screen edge the view keeps
+      -- turning that way (faster the deeper into the edge): no limit to how far you can look
+      local dtUI = 1 / 60
+      pcall(function () dtUI = ac.getUI().dt or dtUI end)
+      local ex, ey = 0, 0
+      local zx, zy = screen.x * EDGE_ZONE, screen.y * EDGE_ZONE
+      if m.x <= zx then ex = -(1 - m.x / zx) elseif m.x >= screen.x - zx then ex = 1 - (screen.x - m.x) / zx end
+      if m.y <= zy then ey = -(1 - m.y / zy) elseif m.y >= screen.y - zy then ey = 1 - (screen.y - m.y) / zy end
+      local edgeRate = EDGE_SPEED * W.sens * (st.fov / 70) * dtUI
+      if not st.lockIdx then
+        st.yaw = st.yaw + (dx * sens + ex * edgeRate) * sx
+        st.pitch = clampv(st.pitch - (dy * sens + ey * edgeRate) * sy, math.rad(-85), math.rad(85))
+      end
       local wheel = ui.mouseWheel()
       if wheel ~= 0 then st.fovTarget = clampv(st.fovTarget - wheel * 5, FOV_MIN, FOV_MAX) end
       pcall(function () ui.setMouseCursor(ui.MouseCursor.None) end)
     end
-    local hint = string.format('WALKING  ·  %s get in (near car)  ·  hold %s run  ·  scroll zoom',
+    if st.lockIdx then
+      text('LOCKED: ' .. tostring(st.lockName), 22, vec2(screen.x * 0.5, screen.y * 0.56), rgbm(1, 1, 1, 0.85), 0.5)
+    else
+      ui.drawCircle(vec2(screen.x * 0.5, screen.y * 0.5), 3, rgbm(1, 1, 1, 0.35), 12, 1.2)   -- small centre dot for aiming
+    end
+    local hint = string.format('WALKING  ·  %s get in (near car)  ·  hold %s run  ·  scroll zoom  ·  hold right mouse on a car to lock on',
       btnName(BTN.walk, 'F'), btnName(BTN.run, 'Shift'))
     text(hint, 18, vec2(screen.x * 0.5, screen.y * 0.94), rgbm(1, 1, 1, 0.55), 0.5)
     if st.msgT > 0 and st.msg then text(st.msg, 22, vec2(screen.x * 0.5, screen.y * 0.82), rgbm(1, 1, 1, math.min(1, st.msgT)), 0.5) end
