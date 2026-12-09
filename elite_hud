@@ -1,0 +1,1341 @@
+--[[
+  MkElite Street HUD — server-delivered CSP online script for Assetto Corsa
+  ---------------------------------------------------------------------------
+  Modules:  RPM gauge (+gear) · Boost gauge · Shift light · Speed · DRAFTING
+            Perfect shift text · Drag timer
+  - Every module can be switched on/off, dragged and resized (settings window)
+  - H hides/unhides the HUD (changeable in settings), J opens/closes the settings window
+  - Settings: press J, the gear icon on the drag timer, or the chat "extras" menu
+  - 10 themes, picked in settings
+
+  IMAGE SKINS
+  Images are read from the player's PC:  <AC folder>/apps/lua/mkelite_hud/<theme id>/
+  File names (any missing file falls back to vector drawing, so the HUD works without them):
+    rpm_band.png  boost_gauge.png  shift_blue.png  shift_green.png  shift_red.png  speed_plate.png
+  Theme ids: street neon midnight ember toxic ice carbon gold sunset stealth
+  IMAGE_SOURCE can also be a URL folder, e.g. 'https://yourhost.com/hud/'
+]]
+
+-- Theme PNGs load fine from the player's PC (confirmed in game). A web URL folder also works.
+local IMAGE_SOURCE = 'apps/lua/mkelite_hud/'
+
+---------------------------------------------------------------------------
+-- PERFECT-SHIFT STREAK SOUNDS  (off by default; players switch them on in settings)
+-- IMPORTANT: images load from the player's PC, but sound files there stay silent for
+-- server-delivered (online) scripts (confirmed in game). Host the sounds on the web, next to this .lua, and put the folder URL
+-- here, e.g. 'https://raw.githubusercontent.com/YOU/REPO/main/sounds/'  (ending in /).
+-- mp3 or wav. Leave a line as '' to play nothing for that streak.
+---------------------------------------------------------------------------
+local SOUND_SOURCE = 'apps/lua/mkelite_hud/sounds/'
+local STREAK_SOUNDS = {
+  [2]  = 'streak_2.wav',    -- 2 perfect shifts in a row
+  [3]  = 'streak_3.wav',
+  [4]  = 'streak_4.wav',
+  [5]  = 'streak_5.wav',
+  [6]  = 'streak_6.wav',
+  [7]  = 'streak_7.wav',
+  [8]  = 'streak_8.wav',
+  [9]  = 'streak_9.wav',
+  [10] = 'streak_10.wav',   -- 10 or more
+}
+local STREAK_RESET_TIME = 3.0    -- streak resets after this many seconds off the throttle
+local STREAK_OFF_GAS    = 0.10   -- throttle below this counts as "not accelerating"
+
+---------------------------------------------------------------------------
+-- Tuning constants
+---------------------------------------------------------------------------
+local BLUE_WINDOW     = 0.175  -- blue shows for the last 17.5% of the limiter before the perfect zone
+local OVERREV_RATIO   = 0.97   -- "at max RPM" = within 3% of the limiter (limiter bounce)
+local OVERREV_RESET   = 0.94   -- drop below this to clear the over-rev timer
+local OVERREV_TIME    = 0.10   -- seconds held at max RPM in the same gear -> red
+local SHIFT_BLACKOUT  = 0.75   -- shift light hidden this long after any gear change
+
+local DRAFT_MIN_FT    = 3      -- bumper-to-bumper gap window
+local DRAFT_MAX_FT    = 30
+local DRAFT_SPEED_TOL = 15     -- km/h: other car must be within this of your speed
+local DRAFT_LATERAL_M = 1.6    -- how far off-centre the car ahead can be (metres)
+local DRAFT_MIN_KMH   = 30     -- no drafting below this speed
+local CAR_LENGTH_M    = 4.5    -- centre-to-centre minus this = bumper gap
+
+-- drag timer
+local DT_TITLE         = 'DRAG TIMER'
+local ROLLOUT_FT       = 1       -- 1 = one-foot rollout on standing starts, 0 = off
+local TRAP_UNIT        = 'mph'   -- 'mph' or 'kmh' (trap speed + live speed)
+local MAX_DOWNHILL_PCT = 2.0     -- result is INVALID at this much downhill (%) or more
+
+local FT = 0.3048
+local MPH_KMH = 1.609344
+local MILE_M  = 1609.344
+
+---------------------------------------------------------------------------
+-- Themes (generated from themes.py — keep in sync with the PNG skins)
+---------------------------------------------------------------------------
+-- BEGIN THEMES
+local THEMES = {
+  { id = 'street', name = 'Street', band = rgbm(0.07, 0.07, 0.09, 0.55), edgeIn = rgbm(0.80, 0.80, 0.85, 0.35), edgeOut = rgbm(0.00, 0.00, 0.00, 0.45), red = rgbm(0.92, 0.36, 0.36, 0.80), tick = rgbm(0.95, 0.95, 0.95, 0.90), label = rgbm(0.92, 0.92, 0.92, 0.95), plate = rgbm(0.06, 0.06, 0.08, 0.55), text = rgbm(0.93, 0.93, 0.93, 1.00), unit = rgbm(0.88, 0.88, 0.88, 1.00), draft = rgbm(0.84, 0.90, 0.60, 1.00), needle = rgbm(0.85, 0.85, 0.88, 1.00), accent = rgbm(0.00, 0.83, 0.86, 1.00), panel = rgbm(0.07, 0.08, 0.09, 0.90), panelHead = rgbm(0.11, 0.12, 0.14, 0.96), glow = nil },
+  { id = 'neon', name = 'Neon Glow', band = rgbm(0.03, 0.02, 0.08, 0.60), edgeIn = rgbm(0.20, 0.95, 1.00, 0.85), edgeOut = rgbm(1.00, 0.20, 0.85, 0.65), red = rgbm(1.00, 0.15, 0.60, 0.90), tick = rgbm(0.55, 1.00, 1.00, 1.00), label = rgbm(0.70, 1.00, 1.00, 1.00), plate = rgbm(0.05, 0.02, 0.10, 0.60), text = rgbm(0.85, 1.00, 1.00, 1.00), unit = rgbm(1.00, 0.40, 0.90, 1.00), draft = rgbm(1.00, 0.35, 0.90, 1.00), needle = rgbm(0.40, 1.00, 1.00, 1.00), accent = rgbm(0.10, 0.95, 1.00, 1.00), panel = rgbm(0.04, 0.02, 0.09, 0.90), panelHead = rgbm(0.08, 0.04, 0.16, 0.96), glow = rgbm(0.10, 0.90, 1.00, 0.55) },
+  { id = 'midnight', name = 'Midnight Purple', band = rgbm(0.12, 0.05, 0.22, 0.60), edgeIn = rgbm(0.70, 0.50, 1.00, 0.55), edgeOut = rgbm(0.00, 0.00, 0.00, 0.50), red = rgbm(1.00, 0.30, 0.50, 0.85), tick = rgbm(0.90, 0.85, 1.00, 0.95), label = rgbm(0.85, 0.78, 1.00, 1.00), plate = rgbm(0.10, 0.04, 0.18, 0.60), text = rgbm(0.95, 0.90, 1.00, 1.00), unit = rgbm(0.75, 0.60, 1.00, 1.00), draft = rgbm(0.80, 0.65, 1.00, 1.00), needle = rgbm(0.90, 0.85, 1.00, 1.00), accent = rgbm(0.70, 0.45, 1.00, 1.00), panel = rgbm(0.08, 0.03, 0.14, 0.90), panelHead = rgbm(0.14, 0.06, 0.24, 0.96), glow = rgbm(0.60, 0.30, 1.00, 0.35) },
+  { id = 'ember', name = 'Ember', band = rgbm(0.12, 0.04, 0.02, 0.60), edgeIn = rgbm(1.00, 0.55, 0.20, 0.60), edgeOut = rgbm(0.00, 0.00, 0.00, 0.50), red = rgbm(1.00, 0.15, 0.05, 0.90), tick = rgbm(1.00, 0.75, 0.40, 1.00), label = rgbm(1.00, 0.70, 0.35, 1.00), plate = rgbm(0.12, 0.04, 0.02, 0.60), text = rgbm(1.00, 0.90, 0.75, 1.00), unit = rgbm(1.00, 0.60, 0.25, 1.00), draft = rgbm(1.00, 0.60, 0.20, 1.00), needle = rgbm(1.00, 0.80, 0.50, 1.00), accent = rgbm(1.00, 0.50, 0.10, 1.00), panel = rgbm(0.09, 0.04, 0.02, 0.90), panelHead = rgbm(0.16, 0.07, 0.03, 0.96), glow = rgbm(1.00, 0.40, 0.05, 0.40) },
+  { id = 'toxic', name = 'Toxic', band = rgbm(0.02, 0.06, 0.02, 0.65), edgeIn = rgbm(0.60, 1.00, 0.10, 0.60), edgeOut = rgbm(0.00, 0.00, 0.00, 0.50), red = rgbm(1.00, 0.25, 0.10, 0.90), tick = rgbm(0.75, 1.00, 0.20, 1.00), label = rgbm(0.70, 1.00, 0.25, 1.00), plate = rgbm(0.02, 0.06, 0.02, 0.60), text = rgbm(0.85, 1.00, 0.60, 1.00), unit = rgbm(0.60, 1.00, 0.20, 1.00), draft = rgbm(0.70, 1.00, 0.20, 1.00), needle = rgbm(0.80, 1.00, 0.40, 1.00), accent = rgbm(0.60, 1.00, 0.10, 1.00), panel = rgbm(0.02, 0.05, 0.02, 0.90), panelHead = rgbm(0.04, 0.10, 0.04, 0.96), glow = rgbm(0.50, 1.00, 0.00, 0.45) },
+  { id = 'ice', name = 'Ice', band = rgbm(0.85, 0.93, 1.00, 0.22), edgeIn = rgbm(1.00, 1.00, 1.00, 0.70), edgeOut = rgbm(0.40, 0.70, 1.00, 0.60), red = rgbm(1.00, 0.35, 0.45, 0.85), tick = rgbm(1.00, 1.00, 1.00, 1.00), label = rgbm(0.90, 0.97, 1.00, 1.00), plate = rgbm(0.80, 0.90, 1.00, 0.20), text = rgbm(1.00, 1.00, 1.00, 1.00), unit = rgbm(0.70, 0.90, 1.00, 1.00), draft = rgbm(0.75, 0.92, 1.00, 1.00), needle = rgbm(1.00, 1.00, 1.00, 1.00), accent = rgbm(0.55, 0.85, 1.00, 1.00), panel = rgbm(0.10, 0.16, 0.24, 0.85), panelHead = rgbm(0.16, 0.24, 0.34, 0.92), glow = rgbm(0.60, 0.85, 1.00, 0.30) },
+  { id = 'carbon', name = 'Carbon', band = rgbm(0.03, 0.03, 0.03, 0.80), edgeIn = rgbm(0.50, 0.50, 0.50, 0.40), edgeOut = rgbm(0.00, 0.00, 0.00, 0.70), red = rgbm(0.90, 0.10, 0.10, 0.95), tick = rgbm(1.00, 1.00, 1.00, 1.00), label = rgbm(1.00, 1.00, 1.00, 1.00), plate = rgbm(0.03, 0.03, 0.03, 0.80), text = rgbm(1.00, 1.00, 1.00, 1.00), unit = rgbm(0.90, 0.10, 0.10, 1.00), draft = rgbm(1.00, 1.00, 1.00, 1.00), needle = rgbm(0.95, 0.10, 0.10, 1.00), accent = rgbm(0.90, 0.12, 0.12, 1.00), panel = rgbm(0.04, 0.04, 0.04, 0.92), panelHead = rgbm(0.09, 0.09, 0.09, 0.97), glow = nil },
+  { id = 'gold', name = 'Gold Rush', band = rgbm(0.05, 0.04, 0.02, 0.65), edgeIn = rgbm(1.00, 0.82, 0.40, 0.60), edgeOut = rgbm(0.00, 0.00, 0.00, 0.60), red = rgbm(0.85, 0.20, 0.15, 0.90), tick = rgbm(1.00, 0.85, 0.45, 1.00), label = rgbm(1.00, 0.83, 0.40, 1.00), plate = rgbm(0.06, 0.05, 0.02, 0.65), text = rgbm(1.00, 0.92, 0.70, 1.00), unit = rgbm(1.00, 0.80, 0.35, 1.00), draft = rgbm(1.00, 0.82, 0.40, 1.00), needle = rgbm(1.00, 0.90, 0.60, 1.00), accent = rgbm(1.00, 0.78, 0.30, 1.00), panel = rgbm(0.06, 0.05, 0.02, 0.90), panelHead = rgbm(0.12, 0.10, 0.04, 0.96), glow = rgbm(1.00, 0.75, 0.20, 0.30) },
+  { id = 'sunset', name = 'Sunset', band = rgbm(0.18, 0.04, 0.12, 0.60), edgeIn = rgbm(1.00, 0.55, 0.35, 0.60), edgeOut = rgbm(0.50, 0.10, 0.40, 0.50), red = rgbm(1.00, 0.20, 0.30, 0.90), tick = rgbm(1.00, 0.80, 0.60, 1.00), label = rgbm(1.00, 0.70, 0.55, 1.00), plate = rgbm(0.18, 0.04, 0.12, 0.60), text = rgbm(1.00, 0.88, 0.75, 1.00), unit = rgbm(1.00, 0.45, 0.60, 1.00), draft = rgbm(1.00, 0.60, 0.45, 1.00), needle = rgbm(1.00, 0.85, 0.70, 1.00), accent = rgbm(1.00, 0.45, 0.55, 1.00), panel = rgbm(0.12, 0.03, 0.08, 0.90), panelHead = rgbm(0.22, 0.06, 0.14, 0.96), glow = rgbm(1.00, 0.35, 0.45, 0.35) },
+  { id = 'stealth', name = 'Stealth', band = rgbm(0.00, 0.00, 0.00, 0.30), edgeIn = rgbm(1.00, 1.00, 1.00, 0.15), edgeOut = rgbm(0.00, 0.00, 0.00, 0.20), red = rgbm(0.80, 0.30, 0.30, 0.60), tick = rgbm(1.00, 1.00, 1.00, 0.60), label = rgbm(1.00, 1.00, 1.00, 0.55), plate = rgbm(0.00, 0.00, 0.00, 0.30), text = rgbm(1.00, 1.00, 1.00, 0.80), unit = rgbm(1.00, 1.00, 1.00, 0.50), draft = rgbm(1.00, 1.00, 1.00, 0.75), needle = rgbm(1.00, 1.00, 1.00, 0.85), accent = rgbm(0.70, 0.70, 0.70, 1.00), panel = rgbm(0.00, 0.00, 0.00, 0.55), panelHead = rgbm(0.00, 0.00, 0.00, 0.70), glow = nil },
+}
+-- END THEMES
+local THEME_BY_ID = {}
+for _, t in ipairs(THEMES) do THEME_BY_ID[t.id] = t end
+
+---------------------------------------------------------------------------
+-- Drag timer rows
+---------------------------------------------------------------------------
+local ROWS = {
+  { id = '0-60',    key = 'r0_60',    label = '0-60 mph',     kind = 'speed', hi = 60 * MPH_KMH, on = true },
+  { id = '0-100',   key = 'r0_100',   label = '0-100 km/h',   kind = 'speed', hi = 100 },
+  { id = '60-130',  key = 'r60_130',  label = '60-130 mph',   kind = 'roll',  lo = 60 * MPH_KMH, hi = 130 * MPH_KMH, on = true },
+  { id = '100-200', key = 'r100_200', label = '100-200 km/h', kind = 'roll',  lo = 100, hi = 200 },
+  { id = '60ft',    key = 'r60ft',    label = '60 ft',        kind = 'dist',  d = 60 * FT },
+  { id = '1/8',     key = 'r1_8',     label = '1/8 mile',     kind = 'dist',  d = MILE_M / 8, trap = true },
+  { id = '1/4',     key = 'r1_4',     label = '1/4 mile',     kind = 'dist',  d = MILE_M / 4, trap = true, on = true },
+  { id = '1/2',     key = 'r1_2',     label = '1/2 mile',     kind = 'dist',  d = MILE_M / 2, trap = true },
+}
+
+---------------------------------------------------------------------------
+-- Modules (sizes are in pixels at 1080p, scale 1.0)
+---------------------------------------------------------------------------
+local DT = { W = 340, HEADER = 34, LIVE = 70, ROW = 27, FOOTER = 32, PAD = 14, GEAR_R = 7 }
+
+local MODULES = {
+  { id = 'rpm',    name = 'RPM gauge',          w = 270, h = 520, x = 0.007,  y = 0.035, s = 1.92 },
+  { id = 'boost',  name = 'Boost gauge',        w = 200, h = 440, x = 0.885,  y = 0.540, s = 1.0 },
+  { id = 'shift',  name = 'Shift light',        w = 90,  h = 90,  x = 0.477,  y = 0.140, s = 1.0 },
+  { id = 'speed',  name = 'Speed',              w = 280, h = 80,  x = 0.800,  y = 0.170, s = 1.0 },
+  { id = 'draft',  name = 'Drafting',           w = 280, h = 50,  x = 0.800,  y = 0.265, s = 1.0 },
+  { id = 'rating', name = 'Shift text (Perfect / Over Rev / Streak)', w = 360, h = 100,  x = 0.4068, y = 0.231, s = 1.0 },
+  { id = 'drag',   name = 'Drag timer',         w = DT.W, h = 0,  x = 0.700,  y = 0.330, s = 1.0 },
+}
+
+local SETTINGS_KEY = 0x4A   -- J opens/closes the settings window
+local LAYOUT_VERSION = 3
+
+local defaults = { hidden = false, hideKey = 0x48, dragKey = 0x4B, perfect = 0.95, theme = 'street', layoutVer = 0,  -- H, K
+  opacity = 1.0,          -- fixed HUD opacity
+  speedKmh = false,       -- speed module in MPH by default
+  streakSounds = false,   -- perfect-shift streak sounds
+  streakVolume = 0.7,
+  throttleFade = false,   -- opacity follows the throttle instead
+  fadeMin = 0.30,         -- opacity with no throttle
+  fadeMax = 0.80 }        -- opacity at 100% throttle
+for _, m in ipairs(MODULES) do
+  defaults['on_' .. m.id] = true
+  defaults['x_' .. m.id]  = m.x
+  defaults['y_' .. m.id]  = m.y
+  defaults['s_' .. m.id]  = m.s
+end
+for _, row in ipairs(ROWS) do
+  defaults['dts_' .. row.key] = row.on == true  -- shown by default: 0-60, 60-130, 1/4 mile
+  defaults['dtpb_' .. row.key .. '_t'] = -1   -- personal best time, -1 = none
+  defaults['dtpb_' .. row.key .. '_v'] = -1   -- personal best trap speed
+end
+local S = ac.storage(defaults)
+
+-- players who joined before this version get the new RPM size and shorter perfect zone
+if (S.layoutVer or 0) < 2 then
+  S.x_rpm, S.y_rpm, S.s_rpm = 0.007, 0.035, 1.92
+  S.perfect = 0.95
+end
+if (S.layoutVer or 0) < 3 then                 -- new drag timer row defaults
+  for _, row in ipairs(ROWS) do S['dts_' .. row.key] = row.on == true end
+end
+S.layoutVer = LAYOUT_VERSION
+
+local function theme() return THEME_BY_ID[S.theme] or THEMES[1] end
+local STREAK_PRELOAD_PENDING = S.streakSounds
+
+---------------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------------
+local function clamp(v, a, b) return v < a and a or (v > b and b or v) end
+local function lerp(a, b, t) return a + (b - a) * t end
+local function fade(c, a) return rgbm(c.r, c.g, c.b, c.mult * a) end
+
+local FONT = 'Segoe UI'
+pcall(function()
+  FONT = ui.DWriteFont('Segoe UI'):weight(ui.DWriteFont.Weight.Bold):style(ui.DWriteFont.Style.Italic)
+end)
+local DT_FONT      = 'Segoe UI'
+local DT_FONT_BOLD = 'Segoe UI;Weight=Bold'
+
+-- align: 0 = left, 0.5 = centre, 1 = right; pos.y is the vertical centre
+-- glow: optional rgbm halo drawn behind the text
+-- HUD-wide opacity applied to every module draw call (set each frame in script.drawUI)
+local HUD_A = 1
+local function A(c) if HUD_A >= 0.999 then return c end return rgbm(c.r, c.g, c.b, c.mult * HUD_A) end
+local D = {
+  line    = function(a, b, c, t) ui.drawLine(a, b, A(c), t) end,
+  circleF = function(p, r, c, n) ui.drawCircleFilled(p, r, A(c), n) end,
+  circle  = function(p, r, c, n, t) ui.drawCircle(p, r, A(c), n, t) end,
+  quad    = function(a, b, c2, d, c) ui.drawQuadFilled(a, b, c2, d, A(c)) end,
+  rectF   = function(a, b, c, r) ui.drawRectFilled(a, b, A(c), r) end,
+}
+
+local function text(s, size, pos, color, align, glow)
+  ui.pushDWriteFont(FONT)
+  local sz = ui.measureDWriteText(s, size)
+  local p = vec2(pos.x - sz.x * (align or 0), pos.y - sz.y * 0.5)
+  if glow then
+    local r = math.max(1.5, size * 0.06)
+    local gc = rgbm(glow.r, glow.g, glow.b, glow.mult * 0.35)
+    for i = 0, 7 do
+      local a = i * math.pi / 4
+      ui.dwriteDrawText(s, size, vec2(p.x + math.cos(a) * r, p.y + math.sin(a) * r), A(gc))
+    end
+  end
+  ui.dwriteDrawText(s, size, p, A(color))
+  ui.popDWriteFont()
+end
+
+local function imgPath(name)
+  if IMAGE_SOURCE == '' then return nil end
+  local rel = IMAGE_SOURCE .. theme().id .. '/' .. name
+  if IMAGE_SOURCE:match('^https?://') then return rel end
+  return ac.getFolder(ac.FolderID.Root) .. '/' .. rel
+end
+
+-- draws the image if it is available; returns false so callers fall back to vectors
+local function tryImage(name, p1, p2, color)
+  local path = imgPath(name)
+  if not path or not ui.isImageReady(path) then return false end
+  ui.drawImage(path, p1, p2, A(color or rgbm(1, 1, 1, 1)))
+  return true
+end
+
+local function arc(center, r, a0, a1, color, thick)
+  ui.pathClear()
+  ui.pathArcTo(center, r, a0, a1, 48)
+  ui.pathStroke(A(color), false, thick)
+end
+
+local function glowArc(center, r, a0, a1, thick, k)
+  local g = theme().glow
+  if not g then return end
+  for i = 3, 1, -1 do arc(center, r, a0, a1, rgbm(g.r, g.g, g.b, g.mult * 0.22), thick + i * 9 * k) end
+end
+
+local function polar(center, r, a) return vec2(center.x + math.cos(a) * r, center.y + math.sin(a) * r) end
+
+local COL = {
+  blue    = rgbm(0.16, 0.55, 1.00, 1),
+  green   = rgbm(0.24, 0.92, 0.36, 1),
+  red     = rgbm(1.00, 0.20, 0.16, 1),
+  dark    = rgbm(0.04, 0.04, 0.06, 0.85),
+  valid   = rgbm(0.22, 0.85, 0.35, 1),
+  invalid = rgbm(0.95, 0.26, 0.24, 1),
+  run     = rgbm(1.00, 0.72, 0.10, 1),
+}
+
+---------------------------------------------------------------------------
+-- Shift light / perfect shift / drafting state
+---------------------------------------------------------------------------
+local shift = { state = 'idle', intensity = 0, timer = 0, gear = nil, maxSeen = 0, limiter = 7000, blackout = 0 }
+local draft = { active = false, hold = 0, alpha = 0 }
+local gasSmooth = 0
+
+-- welcome card: shown once per connection, when the player first drives off
+local WELCOME_TITLE = 'Welcome to MkElite StreetLegends Server!'
+local WELCOME_TIME  = 12      -- seconds on screen
+local WELCOME_KMH   = 10      -- speed that counts as "driving off"
+local welcome = { shown = false, t = 0 }
+local PERFECT_SHOW = 1.5      -- seconds the "Perfect SHIFT!" text stays up
+local NEUTRAL_GRACE = 1.0     -- H-pattern: max time in neutral between gears
+local rating = { t = 0, lastGear = 0, lastState = 'idle', neutralTime = 0, over = 0 }
+local OVER_FADE = 0.4         -- "Over Rev!" fades out this long after the red light ends
+local streak = { count = 0, offGas = 0 }
+local lastEvent = nil          -- current streak sound (ac.AudioEvent)
+local fallbackPlayers = {}     -- ui.MediaPlayer fallback, one per path
+local soundLog = { 'No streak sound played yet' }   -- shown in settings, one entry per line
+local pendingCheck = nil       -- { t = seconds left, ev = audio event } to report if it is really playing
+
+local function logSound(lines)
+  soundLog = lines
+  for _, l in ipairs(lines) do ac.log('MkElite HUD sound: ' .. l) end
+end
+
+local function absPath(file)
+  if SOUND_SOURCE:match('^https?://') then return SOUND_SOURCE .. file end
+  return ac.getFolder(ac.FolderID.Root) .. '/' .. SOUND_SOURCE .. file
+end
+
+-- CSP's own sound-effect path: FMOD, plain 2D, one-shot, full volume in every camera view
+local function startEvent(path)
+  if lastEvent then pcall(function () lastEvent:stop(); lastEvent:dispose() end); lastEvent = nil end
+  local ev = ac.AudioEvent.fromFile({ filename = path, use3D = false, loop = false }, false)
+  ev.cameraInteriorMultiplier = 1      -- default would be 25% in cockpit view
+  ev.cameraExteriorMultiplier = 1
+  ev.cameraTrackMultiplier = 1
+  ev.volume = S.streakVolume
+  ev:start()
+  lastEvent = ev
+  return ev
+end
+
+local function startMediaPlayer(path)
+  local pl = fallbackPlayers[path]
+  if pl then pl:setVolume(S.streakVolume); pl:setCurrentTime(0); pl:play(); return pl end
+  if not pl then
+    pl = ui.MediaPlayer(path)
+    pl:setAutoPlay(false)
+    pl:setLooping(false)
+    fallbackPlayers[path] = pl
+  end
+  pl:setVolume(S.streakVolume)
+  pl:setCurrentTime(0)
+  pl:play()
+  return pl
+end
+
+local function shortErr(e) return (tostring(e):gsub('^.-:%d+: ', '')) end
+local function isURL(s) return s:match('^https?://') ~= nil end
+
+-- tries each way of loading the file, stops at the first that starts; every step is reported
+local function playTier(tier)
+  local file = STREAK_SOUNDS[tier]
+  if not file or file == '' then logSound({ 'No file set for streak ' .. tier }); return end
+  local lines = { 'Sound: ' .. file }
+  local okP, full = pcall(absPath, file)
+  if not okP then full = nil; lines[#lines + 1] = 'Full path failed: ' .. shortErr(full) else lines[#lines + 1] = 'Path: ' .. full end
+  local web = full and isURL(full)
+  if full and not web and io and type(io.fileExists) == 'function' then
+    local okE, exists = pcall(io.fileExists, full)
+    if okE then lines[#lines + 1] = 'File exists: ' .. (exists and 'yes' or 'NO - check the folder and name') end
+  end
+  local tries = {}
+  if web then
+    tries[#tries + 1] = { 'Media player, web URL', function () return startMediaPlayer(full) end }
+    tries[#tries + 1] = { 'Audio event, web URL', function () return startEvent(full) end }
+  else
+    if full then tries[#tries + 1] = { 'Audio event, full path', function () return startEvent(full) end } end
+    tries[#tries + 1] = { 'Audio event, relative path', function () return startEvent(SOUND_SOURCE .. file) end }
+    if full then tries[#tries + 1] = { 'Media player, full path', function () return startMediaPlayer(full) end } end
+  end
+  for _, t in ipairs(tries) do
+    local ok, res = pcall(t[2])
+    if ok then
+      lines[#lines + 1] = t[1] .. ': started'
+      if type(res) ~= 'nil' and type(res) ~= 'boolean' then pendingCheck = { t = 0.5, ev = res, label = t[1], web = web } end
+      logSound(lines)
+      return
+    end
+    lines[#lines + 1] = t[1] .. ': ' .. shortErr(res)
+  end
+  logSound(lines)
+end
+
+-- half a second after starting, report whether FMOD actually loaded and is playing it
+local function updateSoundCheck(dt)
+  if not pendingCheck then return end
+  pendingCheck.t = pendingCheck.t - dt
+  if pendingCheck.t > 0 then return end
+  local ev, label = pendingCheck.ev, pendingCheck.label
+  local pc = pendingCheck
+  pendingCheck = nil
+  local l = soundLog
+  if label:find('Media player', 1, true) then
+    local ok, playing = pcall(function () return ev:playing() end)
+    local ok3, dur = pcall(function () return ev:duration() end)
+    l[#l + 1] = label .. ' after 0.5 s: ' .. (ok and (playing and 'PLAYING' or 'not playing') or 'unknown')
+      .. (ok3 and type(dur) == 'number' and dur > 0 and string.format(', file length %.1f s (downloaded)', dur) or ', file not loaded yet')
+  else
+    local ok, valid = pcall(function () return ev:isValid() end)
+    local ok2, playing = pcall(function () return ev:isPlaying() end)
+    l[#l + 1] = label .. ' after 0.5 s: ' .. (ok2 and (playing and 'PLAYING' or 'not playing') or 'unknown')
+      .. ', ' .. (ok and (valid and 'loaded' or 'not loaded / finished') or 'unknown')
+    if ok and not valid and not label:find('web', 1, true) then
+      l[#l + 1] = 'Online scripts cannot read files on your PC. Put the sounds on the web'
+      l[#l + 1] = 'and set SOUND_SOURCE at the top of the .lua to that URL.'
+    end
+  end
+  ac.log('MkElite HUD sound: ' .. l[#l])
+end
+
+-- word-wrapped status lines for the settings window
+local function drawSoundLog()
+  for _, line in ipairs(soundLog) do
+    local rest = line
+    while #rest > 60 do
+      local cut = rest:sub(1, 60):match('^.*()[ /\\]') or 60
+      ui.text(rest:sub(1, cut))
+      rest = '   ' .. rest:sub(cut + 1)
+    end
+    ui.text(rest)
+  end
+end
+
+-- web sounds: create one media player per file up front so they download before the first streak
+local function preloadStreakSounds()
+  if not isURL(SOUND_SOURCE) then return end
+  for tier = 2, 10 do
+    local file = STREAK_SOUNDS[tier]
+    if file and file ~= '' and not fallbackPlayers[SOUND_SOURCE .. file] then
+      pcall(function ()
+        local pl = ui.MediaPlayer(SOUND_SOURCE .. file)
+        pl:setAutoPlay(false)
+        pl:setLooping(false)
+        fallbackPlayers[SOUND_SOURCE .. file] = pl
+      end)
+    end
+  end
+end
+
+local function playStreak(count)
+  if not S.streakSounds or count < 2 then return end
+  playTier(math.min(count, 10))
+end
+
+-- number of forward gears; nil if CSP doesn't report it (then nothing is suppressed)
+local function topGear(car)
+  local ok, n = pcall(function () return car.gearCount end)
+  if ok and type(n) == 'number' and n >= 1 then return n end
+  return nil
+end
+
+local function updateShift(car, dt)
+  shift.maxSeen = math.max(shift.maxSeen, car.rpm)
+  local lim = car.rpmLimiter
+  if not lim or lim < 1000 then lim = math.max(6000, shift.maxSeen) end
+  shift.limiter = lim
+  shift.blackout = math.max(0, shift.blackout - dt)
+
+  if car.gear ~= shift.gear then          -- new gear: over-rev timer starts over
+    local prev = shift.gear or 0
+    if prev >= 1 then                      -- leaving a gear: remember how it was left
+      rating.lastGear, rating.lastState, rating.neutralTime = prev, shift.state, 0
+    end
+    if car.gear > rating.lastGear and rating.lastGear >= 1 and rating.lastState == 'green'
+      and rating.neutralTime <= NEUTRAL_GRACE then
+      rating.t = PERFECT_SHOW              -- upshift made on green
+      streak.count = streak.count + 1
+      playStreak(streak.count)
+    end
+    if car.gear >= 1 then
+      rating.lastGear, rating.lastState = 0, 'idle'
+      if shift.gear ~= nil then shift.blackout = SHIFT_BLACKOUT end  -- RPM is falling into the new gear
+    end
+    shift.gear = car.gear
+    shift.timer = 0
+  end
+
+  if car.gear == 0 then rating.neutralTime = rating.neutralTime + dt end
+  rating.t = math.max(0, rating.t - dt)
+
+  local blueStart = S.perfect - BLUE_WINDOW
+  local ratio = car.rpm / lim
+  if ratio >= OVERREV_RATIO then
+    shift.timer = shift.timer + dt
+  elseif ratio < OVERREV_RESET then
+    shift.timer = 0
+  end                                      -- in between: keep timer (limiter bounce)
+
+  local top = topGear(car)
+  if car.gear <= 0 then                    -- neutral / reverse: no shift cue
+    shift.state, shift.intensity = 'idle', 0
+  elseif top and car.gear >= top then      -- top gear: nothing to shift into
+    shift.state, shift.intensity = 'idle', 0
+    shift.timer = 0
+  elseif shift.timer > OVERREV_TIME then
+    shift.state, shift.intensity = 'red', 1
+  elseif ratio >= S.perfect then
+    shift.state, shift.intensity = 'green', 1
+  elseif ratio >= blueStart then
+    shift.state = 'blue'
+    shift.intensity = clamp((ratio - blueStart) / BLUE_WINDOW, 0, 1)
+  else
+    shift.state, shift.intensity = 'idle', 0
+  end
+
+  if shift.state == 'red' then rating.over = OVER_FADE else rating.over = math.max(0, rating.over - dt) end
+end
+
+local function detectDraft(me)
+  if me.speedKmh < DRAFT_MIN_KMH then return false end
+  local sim = ac.getSim()
+  for i = 1, sim.carsCount - 1 do
+    local c = ac.getCar(i)
+    if c and c.isConnected then
+      local rel = c.position - me.position
+      local fwd = rel:dot(me.look)
+      local gap = fwd - CAR_LENGTH_M
+      if gap >= DRAFT_MIN_FT * FT and gap <= DRAFT_MAX_FT * FT then
+        local up = rel:dot(me.up)
+        local lat2 = rel:lengthSquared() - fwd * fwd - up * up
+        if lat2 < DRAFT_LATERAL_M * DRAFT_LATERAL_M
+          and c.look:dot(me.look) > 0.9
+          and math.abs(c.speedKmh - me.speedKmh) <= DRAFT_SPEED_TOL then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+---------------------------------------------------------------------------
+-- Drag timer core (numbers in, results out)
+---------------------------------------------------------------------------
+local function pbTime(row) local t = S['dtpb_' .. row.key .. '_t']; return t >= 0 and t or nil end
+
+local T = {
+  clock = 0, state = 'idle', stillTime = 0,
+  restT = 0, restV = 0, restX = 0, restY = 0, restZ = 0,
+  prev = nil, run = nil, roll = {}, results = {}, pull = 0, lastId = nil,
+}
+
+local function clamp01(x) if x < 0 then return 0 elseif x > 1 then return 1 end return x end
+
+-- share of the frame's distance covered after time fraction f (constant acceleration)
+local function distShare(v0, v1, f)
+  local sum = v0 + v1
+  if sum < 1e-6 then return f end
+  return (v0 * f + 0.5 * (v1 - v0) * f * f) / (0.5 * sum)
+end
+
+-- time fraction of the frame at which a share r of its distance is covered
+local function timeFraction(v0, v1, r)
+  r = clamp01(r)
+  local a = v1 - v0
+  if math.abs(a) < 1e-6 or (v0 + v1) < 1e-6 then return r end
+  local disc = v0 * v0 + a * r * (v0 + v1)
+  if disc < 0 then return r end
+  return clamp01((math.sqrt(disc) - v0) / a)
+end
+
+local function setResult(row, time, trapKmh, slopePct)
+  for id, res in pairs(T.results) do
+    if res.pull ~= T.pull then T.results[id] = nil end
+  end
+  local valid = slopePct > -MAX_DOWNHILL_PCT + 1e-4   -- exactly 2% downhill counts as invalid
+  local res = { time = time, trap = trapKmh, slope = slopePct, valid = valid, pull = T.pull, newPB = false }
+  if valid then
+    local best = pbTime(row)
+    if not best or time < best then
+      S['dtpb_' .. row.key .. '_t'] = time
+      S['dtpb_' .. row.key .. '_v'] = trapKmh or -1
+      res.newPB = true
+    end
+  end
+  T.results[row.id] = res
+  T.lastId = row.id
+end
+
+local function anyRollActive()
+  for _, r in pairs(T.roll) do if r.active then return true end end
+  return false
+end
+
+local function cancelAll()
+  T.run = nil
+  T.state = 'idle'
+  T.stillTime = 0
+  for _, r in pairs(T.roll) do r.active = false end
+end
+
+-- one step per rendered frame. speed in km/h, position in metres
+local function dtStep(dt, speed, x, y, z)
+  if dt <= 0 then return end
+  T.clock = T.clock + dt
+  local now = T.clock
+
+  local p = T.prev
+  if not p then
+    T.prev = { t = now, v = speed, x = x, y = y, z = z }
+    T.restX, T.restY, T.restZ = x, y, z
+    return
+  end
+
+  local t0, v0, y0 = p.t, p.v, p.y
+  local dx, dy, dz = x - p.x, y - p.y, z - p.z
+  local moved = math.sqrt(dx * dx + dy * dy + dz * dz)
+  p.t, p.v, p.x, p.y, p.z = now, speed, x, y, z
+  local v1 = speed
+
+  -- teleport / reset to pits: position jumped further than the car could drive
+  if moved > math.max(5, math.max(v0, v1) / 3.6 * dt * 3 + 1) then
+    cancelAll()
+    T.restT, T.restV = now, v1
+    T.restX, T.restY, T.restZ = x, y, z
+    return
+  end
+
+  if v1 < 0.3 then
+    T.restT, T.restV = now, v1
+    T.restX, T.restY, T.restZ = x, y, z
+  end
+
+  if T.state ~= 'running' then
+    if v1 < 1.0 then
+      T.stillTime = T.stillTime + dt
+      if T.stillTime >= 0.3 then T.state = 'ready' end
+    elseif T.state == 'ready' then
+      -- speed extrapolated back to zero to find the true launch moment
+      local sinceRest = dt
+      if v1 - T.restV > 1e-6 then sinceRest = v1 * (now - T.restT) / (v1 - T.restV) end
+      if sinceRest > 0.5 then sinceRest = 0.5 end
+      -- distance since the car was last truly at rest (covers creep under 1 km/h)
+      local rx, ry, rz = x - T.restX, y - T.restY, z - T.restZ
+      local d = math.sqrt(rx * rx + ry * ry + rz * rz)
+      T.pull = T.pull + 1
+      T.results = {}
+      T.lastId = nil
+      T.state = 'running'
+      T.stillTime = 0
+      T.run = {
+        tLaunch = now - sinceRest,
+        tZero   = (ROLLOUT_FT <= 0) and (now - sinceRest) or nil,
+        d = d, yStart = T.restY, peak = v1, done = {}, left = 0,
+      }
+      for _, row in ipairs(ROWS) do
+        if row.kind ~= 'roll' then T.run.left = T.run.left + 1 end
+      end
+      local rollout = ROLLOUT_FT * FT
+      if not T.run.tZero and d >= rollout and d > 0 then
+        T.run.tZero = T.run.tLaunch + sinceRest * math.sqrt(rollout / d)
+      end
+    else
+      T.stillTime = 0
+    end
+  else
+    local run = T.run
+    local d0 = run.d
+    local d1 = d0 + moved
+
+    if not run.tZero then
+      local rollout = ROLLOUT_FT * FT
+      if d1 >= rollout and moved > 0 then
+        run.tZero = t0 + timeFraction(v0, v1, (rollout - d0) / moved) * dt
+      end
+    end
+
+    if run.tZero then
+      for _, row in ipairs(ROWS) do
+        if not run.done[row.id] then
+          local f = nil
+          if row.kind == 'speed' and v0 < row.hi and v1 >= row.hi then
+            f = (row.hi - v0) / (v1 - v0)
+          elseif row.kind == 'dist' and d1 >= row.d and moved > 0 then
+            f = timeFraction(v0, v1, (row.d - d0) / moved)
+          end
+          if f then
+            local dAt = d0 + moved * distShare(v0, v1, f)
+            local yAt = y0 + dy * f
+            local slope = dAt > 0.5 and (yAt - run.yStart) / dAt * 100 or 0
+            local trap = row.trap and (v0 + (v1 - v0) * f) or nil
+            setResult(row, t0 + f * dt - run.tZero, trap, slope)
+            run.done[row.id] = true
+            run.left = run.left - 1
+          end
+        end
+      end
+    end
+
+    run.d = d1
+    if v1 > run.peak then run.peak = v1 end
+    if run.left <= 0 or v1 < run.peak - 10 or v1 < 1.0 then   -- done, lifted or stopped
+      T.run = nil
+      T.state = 'idle'
+      T.stillTime = 0
+    end
+  end
+
+  -- rolling windows (always live)
+  for _, row in ipairs(ROWS) do
+    if row.kind == 'roll' then
+      local r = T.roll[row.id]
+      if not r then r = { active = false }; T.roll[row.id] = r end
+      if r.active then
+        if v1 < row.lo - 0.5 then
+          r.active = false
+        elseif v0 < row.hi and v1 >= row.hi then
+          local f = (row.hi - v0) / (v1 - v0)
+          local dAt = r.d + moved * distShare(v0, v1, f)
+          local yAt = y0 + dy * f
+          local slope = dAt > 0.5 and (yAt - r.y) / dAt * 100 or 0
+          setResult(row, t0 + f * dt - r.t, nil, slope)
+          r.active = false
+        else
+          r.d = r.d + moved
+        end
+      elseif v0 < row.lo and v1 >= row.lo then
+        local f = (row.lo - v0) / (v1 - v0)
+        if T.state ~= 'running' and not anyRollActive() then T.pull = T.pull + 1 end
+        r.active = true
+        r.t = t0 + f * dt
+        r.y = y0 + dy * f
+        r.d = moved * (1 - distShare(v0, v1, f))
+      end
+    end
+  end
+end
+
+---------------------------------------------------------------------------
+-- Hotkeys
+---------------------------------------------------------------------------
+local keyWasDown = false
+local dragKeyWasDown = false
+local capture = nil      -- keys already held when capture started; capture.target = storage key to set
+local settingsOpen = false
+local editMode = false
+local settingsKeyWasDown = false
+
+local function keyName(k)
+  if k == 0 then return 'None' end
+  if (k >= 0x30 and k <= 0x39) or (k >= 0x41 and k <= 0x5A) then return string.char(k) end
+  if k >= 0x70 and k <= 0x87 then return 'F' .. (k - 0x6F) end
+  if k >= 0x60 and k <= 0x69 then return 'Num ' .. (k - 0x60) end
+  local names = { [0x2D]='Insert', [0x2E]='Delete', [0x24]='Home', [0x23]='End', [0x21]='Page Up',
+    [0x22]='Page Down', [0x13]='Pause', [0x91]='Scroll Lock', [0x14]='Caps Lock', [0x09]='Tab',
+    [0x20]='Space', [0xC0]='`', [0xDC]='\\', [0xBA]=';', [0xDE]="'", [0xDB]='[', [0xDD]=']' }
+  return names[k] or string.format('Key 0x%02X', k)
+end
+
+-- don't react to H/J while the player is typing (chat box etc.)
+local function isTyping()
+  for _, name in ipairs({ 'wantCaptureKeyboard', 'anyItemFocused', 'anyItemActive' }) do
+    local fn = ui[name]
+    if type(fn) == 'function' then
+      local ok, res = pcall(fn)
+      if ok and res then return true end
+    end
+  end
+  return false
+end
+
+local function updateKeys()
+  if capture then
+    for k = 0x08, 0xFE do
+      local down = ac.isKeyDown(k)
+      if down and not capture.held[k] then
+        if k ~= 0x1B then S[capture.target] = k end   -- Esc cancels
+        capture = nil
+        keyWasDown, dragKeyWasDown = true, true        -- don't toggle on the same press
+        return
+      end
+      capture.held[k] = down
+    end
+    return
+  end
+  local typing = isTyping()
+  local down = S.hideKey ~= 0 and ac.isKeyDown(S.hideKey)
+  if down and not keyWasDown and not typing then S.hidden = not S.hidden end
+  keyWasDown = down
+
+  local ddown = S.dragKey ~= 0 and ac.isKeyDown(S.dragKey)
+  if ddown and not dragKeyWasDown and not typing then S.on_drag = not S.on_drag end
+  dragKeyWasDown = ddown
+
+  local sdown = ac.isKeyDown(SETTINGS_KEY)
+  if sdown and not settingsKeyWasDown and not typing then
+    settingsOpen = not settingsOpen
+    if not settingsOpen then editMode = false end
+  end
+  settingsKeyWasDown = sdown
+end
+
+---------------------------------------------------------------------------
+-- Module drawing (o = top-left in px, k = pixel scale)
+---------------------------------------------------------------------------
+local draw = {}
+
+local function shiftColor()
+  if shift.state == 'red' then return COL.red end
+  if shift.state == 'green' then return COL.green end
+  return COL.blue
+end
+
+-- RPM: arc on a big circle whose centre sits to the right of the module
+local RPM = { cx = 300, cy = 260, R = 280, a0 = math.rad(125), a1 = math.rad(235) }
+
+function draw.rpm(o, k, car)
+  local th = theme()
+  local lim = shift.limiter
+  local maxScale = math.ceil((lim + 250) / 1000) * 1000
+  local c = vec2(o.x + RPM.cx * k, o.y + RPM.cy * k)
+  local R = RPM.R * k
+  local function ang(v) return lerp(RPM.a0, RPM.a1, clamp(v / maxScale, 0, 1)) end
+
+  if not tryImage('rpm_band.png', o, vec2(o.x + 270 * k, o.y + 520 * k)) then
+    glowArc(c, R, RPM.a0, RPM.a1, 30 * k, k)
+    arc(c, R, RPM.a0, RPM.a1, th.band, 30 * k)
+    arc(c, R - 15 * k, RPM.a0, RPM.a1, th.edgeIn, 2 * k)
+    arc(c, R + 15 * k, RPM.a0, RPM.a1, th.edgeOut, 2 * k)
+  end
+  arc(c, R + 6 * k, ang(lim * 0.95), RPM.a1, th.red, 16 * k)
+
+  for v = 0, maxScale, 500 do
+    local a = ang(v)
+    local major = v % 1000 == 0
+    local len = (major and 20 or 11) * k
+    D.line(polar(c, R + 13 * k, a), polar(c, R + 13 * k - len, a), th.tick, (major and 4 or 3) * k)
+    if major then text(tostring(math.floor(v / 1000)), 26 * k, polar(c, R - 40 * k, a), th.label, 0.5, th.glow) end
+  end
+
+  -- gear plate
+  local g = car.gear
+  local gs = g < 0 and 'R' or (g == 0 and 'N' or tostring(g))
+  D.quad(vec2(o.x + 196 * k, o.y + 6 * k), vec2(o.x + 268 * k, o.y + 6 * k),
+                    vec2(o.x + 256 * k, o.y + 78 * k), vec2(o.x + 184 * k, o.y + 78 * k), th.plate)
+  text(gs, 60 * k, vec2(o.x + 226 * k, o.y + 42 * k), th.text, 0.5, th.glow)
+
+  -- needle (short blade across the band), coloured by the shift state
+  local a = ang(car.rpm)
+  local p1, p2 = polar(c, R - 62 * k, a), polar(c, R + 14 * k, a)
+  local nc = shiftColor()
+  if th.glow then D.line(p1, p2, rgbm(nc.r, nc.g, nc.b, 0.3), 20 * k) end
+  D.line(p1, p2, COL.dark, 13 * k)
+  D.line(p1, p2, nc, 9 * k)
+end
+
+-- Boost: mirror of the RPM arc, centre to the left, psi from -10 to +40
+local BOOST = { cx = -80, cy = 220, R = 250, a0 = math.rad(55), a1 = math.rad(-55), lo = -10, hi = 40 }
+
+function draw.boost(o, k, car)
+  local th = theme()
+  local c = vec2(o.x + BOOST.cx * k, o.y + BOOST.cy * k)
+  local R = BOOST.R * k
+  local function ang(v) return lerp(BOOST.a0, BOOST.a1, clamp((v - BOOST.lo) / (BOOST.hi - BOOST.lo), 0, 1)) end
+
+  if not tryImage('boost_gauge.png', o, vec2(o.x + 200 * k, o.y + 440 * k)) then
+    glowArc(c, R, BOOST.a1, BOOST.a0, 26 * k, k)
+    arc(c, R, BOOST.a1, BOOST.a0, th.band, 26 * k)
+    arc(c, R - 13 * k, BOOST.a1, BOOST.a0, th.edgeIn, 2 * k)
+    arc(c, R + 13 * k, BOOST.a1, BOOST.a0, th.edgeOut, 2 * k)
+    arc(c, R + 5 * k, ang(34), ang(40), th.red, 14 * k)
+    arc(c, R + 5 * k, ang(-6), ang(-10), th.red, 14 * k)
+    for v = BOOST.lo, BOOST.hi, 5 do
+      local a = ang(v)
+      local major = v % 10 == 0
+      local len = (major and 18 or 10) * k
+      D.line(polar(c, R + 11 * k, a), polar(c, R + 11 * k - len, a), th.tick, (major and 4 or 3) * k)
+      if major then
+        local lbl = v == BOOST.lo and '−' or (v == BOOST.hi and '+' or tostring(v))
+        text(lbl, 24 * k, polar(c, R - 38 * k, a), th.label, 0.5, th.glow)
+      end
+    end
+  end
+
+  local psi = (car.turboBoost or 0) * 14.5038
+  local a = ang(psi)
+  local p1, p2 = polar(c, R - 58 * k, a), polar(c, R + 10 * k, a)
+  if th.glow then D.line(p1, p2, fade(th.glow, 0.6), 18 * k) end
+  D.line(p1, p2, COL.dark, 11 * k)
+  D.line(p1, p2, th.needle, 7 * k)
+end
+
+function draw.shift(o, k, _, editing)
+  local state = shift.state
+  if not editing and (state == 'idle' or shift.blackout > 0) then return end  -- only when it's time to shift
+  if state == 'idle' then state = 'blue' end   -- placeholder so it can be placed in edit mode
+  local c = vec2(o.x + 45 * k, o.y + 45 * k)
+  local names = { blue = 'shift_blue.png', green = 'shift_green.png', red = 'shift_red.png' }
+  local alpha = state == 'blue' and lerp(0.35, 1, shift.state == 'idle' and 0.5 or shift.intensity) or 1
+  if tryImage(names[state], o, vec2(o.x + 90 * k, o.y + 90 * k), rgbm(1, 1, 1, alpha)) then return end
+
+  local th = theme()
+  local col = state == 'red' and COL.red or (state == 'green' and COL.green or COL.blue)
+  for i = 4, 1, -1 do   -- soft glow
+    D.circleF(c, (30 + i * 4) * k, rgbm(col.r, col.g, col.b, 0.07 * alpha * (5 - i)), 40)
+  end
+  D.circleF(c, 34 * k, rgbm(COL.dark.r, COL.dark.g, COL.dark.b, COL.dark.mult * alpha), 40)
+  D.circleF(c, 27 * k, rgbm(col.r, col.g, col.b, alpha), 40)
+  D.circle(c, 27 * k, fade(th.edgeIn, alpha), 40, 1.5 * k)
+  -- up chevron
+  local w = rgbm(1, 1, 1, 0.95 * alpha)
+  D.line(vec2(c.x - 11 * k, c.y + 6 * k), vec2(c.x, c.y - 7 * k), w, 5 * k)
+  D.line(vec2(c.x, c.y - 7 * k), vec2(c.x + 11 * k, c.y + 6 * k), w, 5 * k)
+end
+
+function draw.speed(o, k, car)
+  local th = theme()
+  if not tryImage('speed_plate.png', o, vec2(o.x + 280 * k, o.y + 80 * k)) then
+    D.quad(vec2(o.x + 26 * k, o.y + 6 * k), vec2(o.x + 280 * k, o.y + 6 * k),
+                      vec2(o.x + 280 * k, o.y + 74 * k), vec2(o.x + 8 * k, o.y + 74 * k), th.plate)
+  end
+  local kmh = S.speedKmh
+  local v = kmh and car.speedKmh or car.speedKmh / MPH_KMH
+  text(string.format('%d', math.floor(v + 0.5)), 62 * k, vec2(o.x + 196 * k, o.y + 40 * k), th.text, 1, th.glow)
+  text(kmh and 'KM/H' or 'MPH', 22 * k, vec2(o.x + 206 * k, o.y + 46 * k), th.unit, 0)
+end
+
+function draw.draft(o, k, _, editing)
+  local a = editing and math.max(draft.alpha, 0.5) or draft.alpha
+  if a <= 0.01 then return end
+  local th = theme()
+  text('DRAFTING', 38 * k, vec2(o.x + 272 * k, o.y + 25 * k), fade(th.draft, a), 1, th.glow and fade(th.glow, a))
+end
+
+function draw.rating(o, k, _, editing)
+  local c = vec2(o.x + 180 * k, o.y + 30 * k)
+  if rating.over > 0 and rating.t <= 0 then        -- red shift light: "Over Rev!"
+    local a = clamp(rating.over / OVER_FADE, 0, 1)
+    if shift.state == 'red' then a = 1 end
+    local size = 40 * k
+    local glow = theme().glow and fade(COL.red, a)
+    text('Over Rev!', size, vec2(c.x + 2 * k, c.y + 2 * k), rgbm(0, 0, 0, 0.6 * a), 0.5)
+    text('Over Rev!', size, c, fade(COL.red, a), 0.5, glow)
+    return
+  end
+  local t = rating.t
+  local a = clamp(t / 0.4, 0, 1)                         -- fade out over the last 0.4 s
+  if editing then a = math.max(a, 0.5) end
+  if a <= 0.01 then return end
+  local age = PERFECT_SHOW - t
+  local pop = (not editing and age < 0.15) and lerp(1.25, 1, age / 0.15) or 1   -- quick pop-in
+  local size = 40 * k * pop
+  local glow = theme().glow and fade(COL.green, a)
+  text('Perfect SHIFT!', size, vec2(c.x + 2 * k, c.y + 2 * k), rgbm(0, 0, 0, 0.6 * a), 0.5)
+  text('Perfect SHIFT!', size, c, fade(COL.green, a), 0.5, glow)
+
+  -- streak counter right below, from 2 perfect shifts in a row
+  local n = editing and math.max(streak.count, 3) or streak.count
+  if n >= 2 then
+    local th = theme()
+    local sp = vec2(c.x, c.y + 42 * k)
+    local ssize = 28 * k * pop
+    local label = 'Streak x' .. n
+    text(label, ssize, vec2(sp.x + 2 * k, sp.y + 2 * k), rgbm(0, 0, 0, 0.6 * a), 0.5)
+    text(label, ssize, sp, fade(th.text, a), 0.5, th.glow and fade(th.glow, a))
+  end
+end
+
+-- Drag timer panel ----------------------------------------------------------
+local mouse = vec2(0, 0)
+local clicked = false
+
+local function dragRowsShown()
+  local n = 0
+  for _, row in ipairs(ROWS) do if S['dts_' .. row.key] then n = n + 1 end end
+  return n
+end
+local function dragHeight() return DT.HEADER + DT.LIVE + dragRowsShown() * DT.ROW + DT.FOOTER end
+
+local function dtText(str, bold, size, x, y, color)
+  ui.pushDWriteFont(bold and DT_FONT_BOLD or DT_FONT)
+  ui.dwriteDrawText(str, size, vec2(x, y), A(color))
+  ui.popDWriteFont()
+end
+local function dtTextRight(str, bold, size, xr, y, color)
+  ui.pushDWriteFont(bold and DT_FONT_BOLD or DT_FONT)
+  local w = ui.measureDWriteText(str, size).x
+  ui.dwriteDrawText(str, size, vec2(xr - w, y), A(color))
+  ui.popDWriteFont()
+  return w
+end
+local function speedText(kmh)
+  if TRAP_UNIT == 'kmh' then return string.format('%.1f km/h', kmh) end
+  return string.format('%.1f mph', kmh / MPH_KMH)
+end
+
+function draw.drag(o, k, car, editing)
+  local th = theme()
+  local TEXT, DIM, FAINT = th.text, fade(th.text, 0.5), fade(th.text, 0.22)
+  local pad, x, y = DT.PAD * k, o.x, o.y
+  local right = x + DT.W * k
+  local hh = DT.HEADER * k
+
+  D.rectF(vec2(x, y), vec2(right, y + dragHeight() * k), th.panel, 10 * k)
+  D.rectF(vec2(x, y), vec2(right, y + hh), th.panelHead, 10 * k)
+  D.rectF(vec2(x + pad, y + hh - 2 * k), vec2(x + pad + 34 * k, y + hh), th.accent, 1)
+  dtText(DT_TITLE, true, 14 * k, x + pad, y + 8 * k, TEXT)
+
+  local stateLabel, stateColor = 'STOP TO ARM', DIM
+  if T.state == 'ready' then stateLabel, stateColor = 'READY', th.accent
+  elseif T.state == 'running' then stateLabel, stateColor = 'TIMING', COL.run end
+  local gr = DT.GEAR_R * k
+  local gx, gy = right - pad - gr, y + hh * 0.5
+  dtTextRight(stateLabel, true, 11 * k, gx - gr - 10 * k, y + 11 * k, stateColor)
+  -- gear icon: opens the settings window
+  local gc = settingsOpen and th.accent or DIM
+  for i = 0, 7 do
+    local a = i * math.pi / 4
+    D.circleF(vec2(gx + math.cos(a) * gr * 0.9, gy + math.sin(a) * gr * 0.9), gr * 0.32, gc, 10)
+  end
+  D.circleF(vec2(gx, gy), gr * 0.75, gc, 20)
+  D.circleF(vec2(gx, gy), gr * 0.32, th.panelHead, 16)
+  if not editing and clicked and mouse.x >= gx - gr - 4 * k and mouse.x <= right
+     and mouse.y >= y and mouse.y <= y + hh then
+    settingsOpen = not settingsOpen
+    if not settingsOpen then editMode = false end
+  end
+
+  -- live readout: elapsed time during a standing run, otherwise speed
+  local ly = y + hh
+  local speed = car.speedKmh
+  if T.state == 'running' and T.run then
+    dtText(string.format('%.2f', T.clock - (T.run.tZero or T.clock)), true, 38 * k, x + pad, ly + 8 * k, TEXT)
+    dtTextRight('s', false, 16 * k, right - pad, ly + 34 * k, DIM)
+    dtTextRight(speedText(speed), false, 13 * k, right - pad, ly + 12 * k, DIM)
+  else
+    local shown = TRAP_UNIT == 'kmh' and speed or speed / MPH_KMH
+    dtText(string.format('%.0f', shown), true, 38 * k, x + pad, ly + 8 * k, TEXT)
+    dtTextRight(TRAP_UNIT == 'kmh' and 'km/h' or 'mph', false, 16 * k, right - pad, ly + 34 * k, DIM)
+  end
+  local line = fade(th.text, 0.08)
+  D.line(vec2(x + pad, ly + DT.LIVE * k), vec2(right - pad, ly + DT.LIVE * k), line, 1)
+
+  -- rows: dot | label | personal best | this run
+  local ry = ly + DT.LIVE * k
+  local rh = DT.ROW * k
+  for _, row in ipairs(ROWS) do
+    if S['dts_' .. row.key] then
+      local res = T.results[row.id]
+      local tracker = T.roll[row.id]
+      local dot = FAINT
+      if res then dot = res.valid and COL.valid or COL.invalid end
+      D.circleF(vec2(x + pad + 4 * k, ry + rh * 0.5), 4 * k, dot, 16)
+      dtText(row.label, false, 14 * k, x + pad + 16 * k, ry + 4 * k, res and TEXT or DIM)
+
+      local w
+      if res then
+        local value = string.format('%.2f s', res.time)
+        if res.trap then value = value .. ' @ ' .. speedText(res.trap) end
+        w = dtTextRight(value, true, 14 * k, right - pad, ry + 4 * k, res.newPB and th.accent or TEXT)
+      elseif tracker and tracker.active then
+        w = dtTextRight(string.format('%.1f s', T.clock - tracker.t), false, 14 * k, right - pad, ry + 4 * k, th.accent)
+      else
+        w = dtTextRight('--', false, 14 * k, right - pad, ry + 4 * k, FAINT)
+      end
+      local best = pbTime(row)
+      if best then
+        dtTextRight(string.format('PB %.2f', best), false, 11 * k, right - pad - w - 10 * k, ry + 7 * k, DIM)
+      end
+      ry = ry + rh
+    end
+  end
+
+  -- footer: slope + validity of the newest result
+  D.line(vec2(x + pad, ry), vec2(right - pad, ry), line, 1)
+  local last = T.lastId and T.results[T.lastId]
+  if last then
+    dtText(string.format('Slope %+.2f%%', last.slope), false, 13 * k, x + pad, ry + 8 * k, DIM)
+    dtTextRight(last.valid and 'VALID' or 'INVALID', true, 13 * k, right - pad, ry + 8 * k,
+      last.valid and COL.valid or COL.invalid)
+  else
+    dtText('Slope --', false, 13 * k, x + pad, ry + 8 * k, FAINT)
+  end
+end
+
+---------------------------------------------------------------------------
+-- Layout editing (drag to move, drag corner / mouse wheel to resize)
+---------------------------------------------------------------------------
+local drag = nil   -- { id, mode = 'move'|'size', startMouse, startX, startY, startS }
+
+local function moduleH(m) return m.id == 'drag' and dragHeight() or m.h end
+
+local function moduleRect(m, screen)
+  local base = screen.y / 1080
+  local k = S['s_' .. m.id] * base
+  local o = vec2(S['x_' .. m.id] * screen.x, S['y_' .. m.id] * screen.y)
+  return o, k, vec2(o.x + m.w * k, o.y + moduleH(m) * k)
+end
+
+local function handleEdit(screen)
+  local base = screen.y / 1080
+
+  if drag then
+    if not ui.mouseDown(ui.MouseButton.Left) then drag = nil return end
+    local d = mouse - drag.startMouse
+    if drag.mode == 'move' then
+      S['x_' .. drag.id] = clamp(drag.startX + d.x / screen.x, -0.2, 1.0)
+      S['y_' .. drag.id] = clamp(drag.startY + d.y / screen.y, -0.2, 1.0)
+    else
+      local w0 = drag.m.w * drag.startS * base
+      S['s_' .. drag.id] = clamp(drag.startS * (w0 + d.x) / w0, 0.3, 4)
+    end
+    return
+  end
+
+  for i = #MODULES, 1, -1 do
+    local m = MODULES[i]
+    if S['on_' .. m.id] then
+      local o, _, p2 = moduleRect(m, screen)
+      if mouse.x >= o.x and mouse.x <= p2.x and mouse.y >= o.y and mouse.y <= p2.y then
+        local wheel = ui.mouseWheel()
+        if wheel ~= 0 then S['s_' .. m.id] = clamp(S['s_' .. m.id] * (1 + wheel * 0.05), 0.3, 4) end
+        if clicked then
+          local inHandle = mouse.x >= p2.x - 18 and mouse.y >= p2.y - 18
+          drag = { id = m.id, m = m, mode = inHandle and 'size' or 'move', startMouse = mouse,
+                   startX = S['x_' .. m.id], startY = S['y_' .. m.id], startS = S['s_' .. m.id] }
+        end
+        return
+      end
+    end
+  end
+end
+
+local function drawEditOverlay(m, o, p2)
+  ui.drawRectFilled(o, p2, rgbm(0.2, 0.6, 1, 0.08))
+  ui.drawRect(o, p2, rgbm(0.3, 0.7, 1, 0.9), 0, nil, 1.5)
+  ui.drawRectFilled(vec2(p2.x - 16, p2.y - 16), p2, rgbm(0.3, 0.7, 1, 0.9))
+  ui.drawText(m.name, vec2(o.x + 4, o.y - 18), rgbm(0.6, 0.85, 1, 1))
+end
+
+---------------------------------------------------------------------------
+-- Settings (J window and chat extras menu)
+---------------------------------------------------------------------------
+local function settingsUI()
+  ui.text('Modules')
+  for i, m in ipairs(MODULES) do
+    if i % 2 == 0 then ui.sameLine(210) end
+    if ui.checkbox(m.name, S['on_' .. m.id]) then S['on_' .. m.id] = not S['on_' .. m.id] end
+  end
+  ui.separator()
+
+  ui.text('Theme: ' .. theme().name)
+  for i, t in ipairs(THEMES) do
+    if (i - 1) % 4 ~= 0 then ui.sameLine() end
+    local label = (t.id == theme().id and '> ' or '') .. t.name .. '##theme_' .. t.id
+    if ui.button(label) then S.theme = t.id end
+  end
+  ui.separator()
+
+  if ui.checkbox('Hide HUD', S.hidden) then S.hidden = not S.hidden end
+  local function startCapture(target)
+    capture = { target = target, held = {} }
+    for kk = 0x08, 0xFE do capture.held[kk] = ac.isKeyDown(kk) end
+  end
+  ui.text('Settings key: J')
+  ui.text('Hide / unhide HUD key: ' .. keyName(S.hideKey))
+  ui.sameLine(260)
+  if capture and capture.target == 'hideKey' then ui.text('Press a key (Esc cancels)')
+  elseif ui.button('Set key##hide') then startCapture('hideKey') end
+  ui.sameLine()
+  if ui.button('Clear##hide') then S.hideKey = 0 end
+  ui.text('Show / hide drag timer key: ' .. keyName(S.dragKey))
+  ui.sameLine(260)
+  if capture and capture.target == 'dragKey' then ui.text('Press a key (Esc cancels)')
+  elseif ui.button('Set key##drag') then startCapture('dragKey') end
+  ui.sameLine()
+  if ui.button('Clear##drag') then S.dragKey = 0 end
+  ui.separator()
+
+  if ui.checkbox('Show speed in km/h (default MPH)', S.speedKmh) then S.speedKmh = not S.speedKmh end
+  ui.separator()
+
+  ui.text('Perfect-shift streak sounds')
+  if ui.checkbox('Play streak sounds', S.streakSounds) then
+    S.streakSounds = not S.streakSounds
+    if S.streakSounds then preloadStreakSounds() end
+  end
+  local sv, sc = ui.slider('##streakVol', S.streakVolume * 100, 0, 100, 'Volume: %.0f%%')
+  if sc then S.streakVolume = sv / 100 end
+  if ui.button('Test sound') then playTier(2) end
+  drawSoundLog()
+  ui.separator()
+
+  ui.text('Opacity')
+  if ui.checkbox('Fade with throttle', S.throttleFade) then S.throttleFade = not S.throttleFade end
+  if S.throttleFade then
+    local v1, c1 = ui.slider('##fadeMin', S.fadeMin * 100, 0, 100, 'No throttle: %.0f%%')
+    if c1 then S.fadeMin = v1 / 100 end
+    local v2, c2 = ui.slider('##fadeMax', S.fadeMax * 100, 0, 100, 'Full throttle: %.0f%%')
+    if c2 then S.fadeMax = v2 / 100 end
+  else
+    local v0, c0 = ui.slider('##opacity', S.opacity * 100, 5, 100, 'HUD opacity: %.0f%%')
+    if c0 then S.opacity = v0 / 100 end
+  end
+  ui.separator()
+
+  ui.text('Perfect-shift zone starts at')
+  local v, changed = ui.slider('##perfect', S.perfect * 100, 70, 99, '%.0f%% of limiter')
+  if changed then S.perfect = v / 100 end
+  ui.separator()
+
+  ui.text('Drag timer rows')
+  for i, row in ipairs(ROWS) do
+    if i % 2 == 0 then ui.sameLine(210) end
+    local key = 'dts_' .. row.key
+    if ui.checkbox(row.label .. '##dts', S[key]) then S[key] = not S[key] end
+  end
+  if ui.button('Reset personal bests') then
+    for _, row in ipairs(ROWS) do
+      S['dtpb_' .. row.key .. '_t'] = -1
+      S['dtpb_' .. row.key .. '_v'] = -1
+    end
+    for _, res in pairs(T.results) do res.newPB = false end
+  end
+  ui.separator()
+
+  if ui.checkbox('Edit layout (drag to move, corner/mouse wheel to resize)', editMode) then editMode = not editMode end
+  if ui.button('Reset layout') then
+    for _, m in ipairs(MODULES) do
+      S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = m.x, m.y, m.s
+    end
+  end
+end
+
+ui.registerOnlineExtra(ui.Icons.Settings, 'MkElite Street HUD', nil, settingsUI, function () editMode = false end,
+  ui.OnlineExtraFlags.Tool)
+
+local loggedErr = {}
+
+local function drawSettingsWindow(screen)
+  local size = vec2(460, math.min(screen.y - 40, 720))
+  local pos = vec2(math.floor(screen.x * 0.5 - size.x * 0.5), math.floor((screen.y - size.y) * 0.4))
+  -- ui.toolWindow is the SDK's own wrapper (begin + content + end); it draws its own background
+  ui.toolWindow('mkeliteHudSettings', pos, size, false, true, function ()
+    local ok, err = pcall(function ()
+      ui.text('MkElite Street HUD  ·  press J to close')
+      ui.separator()
+      settingsUI()
+      ui.separator()
+      if ui.button('Close') then settingsOpen = false; editMode = false end
+    end)
+    if not ok and not loggedErr.settings then
+      loggedErr.settings = true
+      ac.log('MkElite HUD: settings window failed: ' .. tostring(err))
+    end
+  end)
+end
+
+---------------------------------------------------------------------------
+-- Main loop
+---------------------------------------------------------------------------
+local function drawWelcome(screen)
+  local age = WELCOME_TIME - welcome.t
+  local a = math.min(1, age / 0.6, welcome.t / 1.0)          -- fade in 0.6 s, fade out 1 s
+  if a <= 0 then return end
+  local k = screen.y / 1080
+  local th = theme()
+  local w, h = 640 * k, 300 * k
+  local x, y = (screen.x - w) * 0.5, screen.y * 0.30   -- below the shift light and shift text
+  local accent = th.accent
+  local function c(r, g, b, m) return rgbm(r, g, b, m * a) end
+
+  -- low-opacity card
+  ui.drawRectFilled(vec2(x, y), vec2(x + w, y + h), c(0.03, 0.03, 0.05, 0.45), 14 * k)
+  ui.drawRectFilled(vec2(x, y), vec2(x + w, y + 4 * k), c(accent.r, accent.g, accent.b, 0.7), 14 * k)
+  text(WELCOME_TITLE, 30 * k, vec2(x + w * 0.5, y + 40 * k), c(1, 1, 1, 0.9), 0.5)
+  ui.pushDWriteFont(DT_FONT)
+  local sub = 'Your HUD keys:'
+  local sw = ui.measureDWriteText(sub, 15 * k).x
+  ui.dwriteDrawText(sub, 15 * k, vec2(x + (w - sw) * 0.5, y + 66 * k), c(1, 1, 1, 0.55))
+  ui.popDWriteFont()
+
+  local rows = {
+    { key = keyName(S.hideKey), icon = 'eye',   text = 'Hide or show the HUD' },
+    { key = 'J',                icon = 'gear',  text = 'Settings: themes, opacity, layout' },
+    { key = keyName(S.dragKey), icon = 'watch', text = 'Show or hide the drag timer' },
+  }
+  local ry = y + 104 * k
+  for _, row in ipairs(rows) do
+    local kx, ks = x + 70 * k, 46 * k
+    -- keycap
+    ui.drawRectFilled(vec2(kx, ry + 4 * k), vec2(kx + ks, ry + ks + 4 * k), c(0, 0, 0, 0.5), 8 * k)
+    ui.drawRectFilled(vec2(kx, ry), vec2(kx + ks, ry + ks), c(0.92, 0.92, 0.95, 0.85), 8 * k)
+    ui.drawRect(vec2(kx, ry), vec2(kx + ks, ry + ks), c(1, 1, 1, 0.9), 8 * k, nil, 1.5 * k)
+    ui.pushDWriteFont(DT_FONT_BOLD)
+    local label = #row.key <= 3 and row.key or row.key:sub(1, 3)
+    local lw = ui.measureDWriteText(label, 22 * k)
+    ui.dwriteDrawText(label, 22 * k, vec2(kx + (ks - lw.x) * 0.5, ry + (ks - lw.y) * 0.5), c(0.08, 0.08, 0.1, 1))
+    ui.popDWriteFont()
+
+    -- icon
+    local ic = vec2(x + 160 * k, ry + ks * 0.5)
+    local col = c(accent.r, accent.g, accent.b, 0.95)
+    if row.icon == 'eye' then
+      ui.pathClear(); ui.pathArcTo(vec2(ic.x, ic.y + 12 * k), 20 * k, math.rad(215), math.rad(325), 16); ui.pathStroke(col, false, 2.5 * k)
+      ui.pathClear(); ui.pathArcTo(vec2(ic.x, ic.y - 12 * k), 20 * k, math.rad(35), math.rad(145), 16); ui.pathStroke(col, false, 2.5 * k)
+      ui.drawCircleFilled(ic, 5 * k, col, 16)
+    elseif row.icon == 'gear' then
+      local gr = 11 * k
+      for i = 0, 7 do
+        local an = i * math.pi / 4
+        ui.drawCircleFilled(vec2(ic.x + math.cos(an) * gr * 0.9, ic.y + math.sin(an) * gr * 0.9), gr * 0.32, col, 10)
+      end
+      ui.drawCircleFilled(ic, gr * 0.75, col, 20)
+      ui.drawCircleFilled(ic, gr * 0.32, c(0.03, 0.03, 0.05, 0.9), 16)
+    else
+      ui.drawCircle(vec2(ic.x, ic.y + 2 * k), 12 * k, col, 24, 2.5 * k)
+      ui.drawRectFilled(vec2(ic.x - 3 * k, ic.y - 15 * k), vec2(ic.x + 3 * k, ic.y - 11 * k), col, 1)
+      ui.drawLine(vec2(ic.x, ic.y + 2 * k), vec2(ic.x + 5 * k, ic.y - 4 * k), col, 2.5 * k)
+    end
+
+    ui.pushDWriteFont(DT_FONT)
+    local th2 = ui.measureDWriteText(row.text, 20 * k).y
+    ui.dwriteDrawText(row.text, 20 * k, vec2(x + 196 * k, ry + (ks - th2) * 0.5), c(1, 1, 1, 0.85))
+    ui.popDWriteFont()
+    ry = ry + 62 * k
+  end
+end
+
+function script.update(dt)
+  updateSoundCheck(dt)
+  if STREAK_PRELOAD_PENDING then STREAK_PRELOAD_PENDING = false; preloadStreakSounds() end
+  updateKeys()
+  local car = ac.getCar(0)
+  if not car then return end
+  updateShift(car, dt)
+  gasSmooth = gasSmooth + ((car.gas or 0) - gasSmooth) * math.min(1, dt * 10)   -- ~0.1 s smoothing
+  if (car.gas or 0) < STREAK_OFF_GAS then
+    streak.offGas = streak.offGas + dt
+    if streak.offGas > STREAK_RESET_TIME then streak.count = 0 end
+  else
+    streak.offGas = 0
+  end
+  if not welcome.shown and car.speedKmh > WELCOME_KMH then welcome.shown, welcome.t = true, WELCOME_TIME end
+  welcome.t = math.max(0, welcome.t - dt)
+
+  if detectDraft(car) then draft.hold = 0.25 else draft.hold = math.max(0, draft.hold - dt) end
+  draft.active = draft.hold > 0
+  draft.alpha = clamp(draft.alpha + (draft.active and dt * 8 or -dt * 4), 0, 1)
+
+  local sim = ac.getSim()
+  if not (sim.isPaused or sim.isReplayActive) then
+    local pos = car.position
+    dtStep(dt, car.speedKmh, pos.x, pos.y, pos.z)
+  end
+end
+
+function script.drawUI()
+  local screen = ui.windowSize()
+  mouse = ui.mousePos()
+  clicked = ui.mouseClicked(ui.MouseButton.Left)
+  if settingsOpen then drawSettingsWindow(screen) end
+  if welcome.t > 0 then pcall(drawWelcome, screen) end
+  if S.hidden and not editMode then return end
+  local car = ac.getCar(0)
+  if not car then return end
+
+  if editMode then handleEdit(screen) end
+
+  if S.throttleFade then HUD_A = lerp(S.fadeMin, S.fadeMax, clamp(gasSmooth, 0, 1)) else HUD_A = S.opacity end
+  HUD_A = clamp(HUD_A, 0, 1)
+
+  for _, m in ipairs(MODULES) do
+    if S['on_' .. m.id] then
+      local o, k, p2 = moduleRect(m, screen)
+      local ok, err = pcall(draw[m.id], o, k, car, editMode)
+      if not ok and not loggedErr[m.id] then
+        loggedErr[m.id] = true
+        ac.log('MkElite HUD: ' .. m.id .. ' failed: ' .. tostring(err))
+      end
+      if editMode then drawEditOverlay(m, o, p2) end
+    end
+  end
+  HUD_A = 1
+end
+
+-- test hook (ignored in game)
+if rawget(_G, '__MKHUD_TEST') then
+  local H = __MKHUD_TEST
+  H.shift, H.draft, H.S, H.rating, H.T = shift, draft, S, rating, T
+  H.detectDraft = detectDraft
+  H.setEdit = function (v) editMode = v end
+  H.settingsUI = settingsUI
+  H.capturing = function () return capture ~= nil end
+  H.settingsOpen = function () return settingsOpen end
+  H.imgPath = imgPath
+  H.welcome = welcome
+  H.streak = streak
+  H.soundStatus = function () return table.concat(soundLog, ' | ') end
+end
