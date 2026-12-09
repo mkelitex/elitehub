@@ -121,10 +121,9 @@ local MODULES = {
   { id = 'race',   name = 'Drag strip (tree + results)', w = 260, h = 250, x = 0.285, y = 0.030, s = 1.0 },
 }
 
-local SETTINGS_KEY = 0x4A   -- J opens/closes the settings window
 local LAYOUT_VERSION = 4
 
-local defaults = { hidden = false, hideKey = 0x48, dragKey = 0x4B, perfect = 0.95, theme = 'street', layoutVer = 0,  -- H, K
+local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer = 0,
   opacity = 1.0,          -- fixed HUD opacity
   speedKmh = false,       -- speed module in MPH by default
   streakSounds = false,   -- perfect-shift streak sounds
@@ -138,6 +137,17 @@ local defaults = { hidden = false, hideKey = 0x48, dragKey = 0x4B, perfect = 0.9
   dust_density = 1.0,     -- tyre dust: amount
   dust_otherCars = true,  -- tyre dust: other cars throw dust too
   dust_size = 0.55,       -- tyre dust: grain size (55% default)
+  walk_enabled = true,    -- walking: F steps out of / back into the car
+  walk_speed = 1.4,       -- walking: m/s
+  walk_runSpeed = 3.6,    -- walking: m/s while holding Run (Shift)
+  walk_sprintSpeed = 6.0, -- walking: m/s while holding the Sprint key
+  walk_shake = 1.0,       -- walking: head bob / camera shake amount
+  walk_sens = 1.0,        -- walking: mouse sensitivity
+  walk_fov = 70,          -- walking: field of view (scroll wheel zooms from here)
+  walk_eye = 1.68,        -- walking: eye height in metres
+  walk_invertY = false,
+  walk_invertX = false,
+  walk_swapLR = false,    -- walking: swap A/D if strafing comes out mirrored
   throttleFade = false,   -- opacity follows the throttle instead
   fadeMin = 0.30,         -- opacity with no throttle
   fadeMax = 0.80 }        -- opacity at 100% throttle
@@ -700,13 +710,8 @@ end
 ---------------------------------------------------------------------------
 -- Hotkeys
 ---------------------------------------------------------------------------
-local keyWasDown = false
-local dragKeyWasDown = false
-local capture = nil      -- keys already held when capture started; capture.target = storage key to set
 local settingsOpen = false
 local editMode = false
-local settingsKeyWasDown = false
-
 local function keyName(k)
   if k == 0 then return 'None' end
   if (k >= 0x30 and k <= 0x39) or (k >= 0x41 and k <= 0x5A) then return string.char(k) end
@@ -730,35 +735,50 @@ local function isTyping()
   return false
 end
 
+-- Every key is an ac.ControlButton: bindable to a keyboard key, a wheel button or a gamepad
+-- button from the settings window, and CSP saves the binding itself.
+local function makeButton(id, vk, hold)
+  local ok, b = pcall(function ()
+    return ac.ControlButton(id, vk ~= 0 and { keyboard = { key = vk } } or nil)
+  end)
+  if ok and b then return b end
+  -- fallback for CSP builds without ControlButton: plain keyboard key, not rebindable
+  local fb = { vk = vk, was = false }
+  function fb:down() return self.vk ~= 0 and ac.isKeyDown(self.vk) end
+  function fb:pressed() local d = self:down(); local p = d and not self.was; self.was = d; return p end
+  function fb:control() ui.text(keyName(self.vk)); return false end
+  function fb:boundTo() return self.vk ~= 0 and keyName(self.vk) or nil end
+  return fb
+end
+
+local BTN = {
+  settings = makeButton('__MKELITE_HUD_SETTINGS', 0x4A),   -- J
+  hide     = makeButton('__MKELITE_HUD_HIDE', 0x48),       -- H
+  drag     = makeButton('__MKELITE_HUD_DRAGTIMER', 0x4B),  -- K
+  walk     = makeButton('__MKELITE_WALK_TOGGLE', 0x46),    -- F
+  fwd      = makeButton('__MKELITE_WALK_FORWARD', 0x57),   -- W
+  back     = makeButton('__MKELITE_WALK_BACK', 0x53),      -- S
+  left     = makeButton('__MKELITE_WALK_LEFT', 0x41),      -- A
+  right    = makeButton('__MKELITE_WALK_RIGHT', 0x44),     -- D
+  run      = makeButton('__MKELITE_WALK_RUN', 0x10),       -- Shift (hold)
+  sprint   = makeButton('__MKELITE_WALK_SPRINT', 0),       -- not set: pick one in settings
+}
+
+local function btnName(b, fallback)
+  local ok, n = pcall(function () return b:boundTo() end)
+  return (ok and n and n ~= '') and n or fallback
+end
+
 local function updateKeys()
-  if capture then
-    for k = 0x08, 0xFE do
-      local down = ac.isKeyDown(k)
-      if down and not capture.held[k] then
-        if k ~= 0x1B then S[capture.target] = k end   -- Esc cancels
-        capture = nil
-        keyWasDown, dragKeyWasDown = true, true        -- don't toggle on the same press
-        return
-      end
-      capture.held[k] = down
-    end
-    return
-  end
-  local typing = isTyping()
-  local down = S.hideKey ~= 0 and ac.isKeyDown(S.hideKey)
-  if down and not keyWasDown and not typing then S.hidden = not S.hidden end
-  keyWasDown = down
-
-  local ddown = S.dragKey ~= 0 and ac.isKeyDown(S.dragKey)
-  if ddown and not dragKeyWasDown and not typing then S.on_drag = not S.on_drag end
-  dragKeyWasDown = ddown
-
-  local sdown = ac.isKeyDown(SETTINGS_KEY)
-  if sdown and not settingsKeyWasDown and not typing then
+  -- read every toggle once per frame, then ignore them while the player is typing
+  local hidePressed, dragPressed, setPressed = BTN.hide:pressed(), BTN.drag:pressed(), BTN.settings:pressed()
+  if isTyping() then return end
+  if hidePressed then S.hidden = not S.hidden end
+  if dragPressed then S.on_drag = not S.on_drag end
+  if setPressed then
     settingsOpen = not settingsOpen
     if not settingsOpen then editMode = false end
   end
-  settingsKeyWasDown = sdown
 end
 
 ---------------------------------------------------------------------------
@@ -1796,6 +1816,227 @@ if not DUST_OK then
   DUST = { update = function () end, settingsUI = function () ui.text('Tyre dust unavailable: ' .. why) end, test = { unavailable = why } }
 end
 
+---------------------------------------------------------------------------
+-- WALKING: F steps out of the stopped car into a first-person walking camera.
+-- WASD walk, hold Run (Shift) to run, Sprint key to sprint, mouse looks, scroll zooms.
+-- Runs in its own function so its names never clash with the HUD's.
+---------------------------------------------------------------------------
+local WALK_OK, WALK = pcall(function ()
+  local HS = S
+  local W = setmetatable({}, { __index = function (_, k) return HS['walk_' .. k] end,
+                               __newindex = function (_, k, v) HS['walk_' .. k] = v end })
+
+  local EXIT_MAX_KMH = 5      -- can only step out below this speed
+  local ENTER_DIST   = 4.0    -- m, how close to the car F gets you back in
+  local HOLD_RETURN  = 1.5    -- s, hold F anywhere to go straight back to the car
+  local ACCEL, DECEL = 6, 9   -- how quickly you speed up / slow down
+  local STEP_UP      = 0.55   -- m, highest step you can walk up
+  local FOV_MIN, FOV_MAX = 20, 100
+
+  local st = { active = false, x = 0, y = 0, z = 0, yaw = 0, pitch = 0, vx = 0, vz = 0,
+               phase = 0, t = 0, fov = 70, fovTarget = 70, holdF = 0, msg = nil, msgT = 0,
+               lastMouse = nil, rollWarned = false, speed = 0 }
+  local cam = nil
+  local DOWN = vec3(0, -1, 0)
+  local rayFrom, rayDir, hitP, hitN = vec3(), vec3(), vec3(), vec3()
+
+  local function say(m, t) st.msg, st.msgT = m, t or 2.5 end
+  local function clampv(v, a, b) return v < a and a or (v > b and b or v) end
+
+  -- ray starts 2 m above the feet, so any ledge up to that height is seen (taller = a wall)
+  local function ground(x, y, z)
+    rayFrom:set(x, y + 2.0, z)
+    local ok, d = pcall(physics.raycastTrack, rayFrom, DOWN, 8, hitP, hitN)
+    if ok and d and d >= 0 then return hitP.y end
+    return nil
+  end
+
+  local function blocked(x, y, z, dx, dz, dist)
+    local l = math.sqrt(dx * dx + dz * dz)
+    if l < 1e-6 then return false end
+    rayFrom:set(x, y + 0.9, z)
+    rayDir:set(dx / l, 0, dz / l)
+    local ok, d = pcall(physics.raycastTrack, rayFrom, rayDir, dist, hitP, hitN)
+    return ok and d and d >= 0 and d < dist
+  end
+
+  local function start(car)
+    local c, err = ac.grabCamera('MkElite walking')
+    if not c then say('Camera is busy: ' .. tostring(err), 4); return end
+    cam = c
+    local lx, lz = car.look.x, car.look.z
+    local ll = math.sqrt(lx * lx + lz * lz); if ll < 1e-6 then lx, lz, ll = 0, 1, 1 end
+    lx, lz = lx / ll, lz / ll
+    -- step out beside the car (about 1.4 m to the side of its centre)
+    st.x, st.z = car.position.x - lz * 1.4, car.position.z + lx * 1.4
+    st.y = ground(st.x, car.position.y, st.z) or car.position.y
+    st.yaw, st.pitch = math.atan2(lx, lz), 0
+    st.vx, st.vz, st.phase, st.holdF = 0, 0, 0, 0
+    st.fov, st.fovTarget = W.fov, W.fov
+    st.active, st.rollWarned, st.lastMouse = true, false, nil
+    say('F near the car to get back in  ·  hold F to return from anywhere', 4)
+  end
+
+  local function stop()
+    st.active = false
+    if cam then pcall(function () cam:dispose() end) end
+    cam = nil
+  end
+
+  local api = {}
+  function api.active() return st.active end
+
+  function api.update(dt, car, typing)
+    st.msgT = math.max(0, st.msgT - dt)
+    local togglePressed = BTN.walk:pressed()
+    if not W.enabled then if st.active then stop() end; return end
+    if not car then return end
+
+    if not st.active then
+      if togglePressed and not typing then
+        if (car.speedKmh or 0) > EXIT_MAX_KMH then say('Stop the car first', 2) else start(car) end
+      end
+      return
+    end
+
+    -- getting back in
+    local dxC, dzC = car.position.x - st.x, car.position.z - st.z
+    local distCar = math.sqrt(dxC * dxC + dzC * dzC)
+    if BTN.walk:down() and not typing then
+      st.holdF = st.holdF + dt
+      if st.holdF >= HOLD_RETURN then stop(); return end
+    else
+      st.holdF = 0
+    end
+    if togglePressed and not typing then
+      if distCar <= ENTER_DIST then stop(); return end
+      say(string.format('Walk back to your car (%.0f m)  ·  or hold F to return', distCar), 2.5)
+    end
+    if (car.speedKmh or 0) > 8 and not st.rollWarned then st.rollWarned = true; say('Your car is rolling!', 3) end
+
+    local sim = ac.getSim()
+    if sim.isPaused then return end
+    st.t = st.t + dt
+
+    -- movement input
+    local f = (BTN.fwd:down() and 1 or 0) - (BTN.back:down() and 1 or 0)
+    local sd = (BTN.right:down() and 1 or 0) - (BTN.left:down() and 1 or 0)
+    if W.swapLR then sd = -sd end
+    if typing then f, sd = 0, 0 end
+    local target = W.speed
+    if BTN.sprint:down() then target = W.sprintSpeed elseif BTN.run:down() then target = W.runSpeed end
+    local fx, fz = math.sin(st.yaw), math.cos(st.yaw)
+    local rx, rz = fz, -fx
+    local wx, wz = fx * f + rx * sd, fz * f + rz * sd
+    local wl = math.sqrt(wx * wx + wz * wz)
+    if wl > 0 then wx, wz = wx / wl * target, wz / wl * target end
+    local k = math.min(1, dt * (wl > 0 and ACCEL or DECEL))
+    st.vx, st.vz = st.vx + (wx - st.vx) * k, st.vz + (wz - st.vz) * k
+    st.speed = math.sqrt(st.vx * st.vx + st.vz * st.vz)
+
+    -- walls stop you; the ground carries you (up steps, down slopes)
+    local mx, mz = st.vx * dt, st.vz * dt
+    if st.speed > 0.01 and blocked(st.x, st.y, st.z, mx, mz, st.speed * dt + 0.35) then
+      st.vx, st.vz, mx, mz = 0, 0, 0, 0
+    end
+    local nx, nz = st.x + mx, st.z + mz
+    local gy = ground(nx, st.y, nz)
+    if gy and gy - st.y <= STEP_UP then
+      st.x, st.z = nx, nz
+      st.y = st.y + (gy - st.y) * math.min(1, dt * (gy > st.y and 14 or 20))
+    elseif not gy then
+      st.x, st.z = nx, nz                  -- no surface found: keep height
+    else
+      st.vx, st.vz = 0, 0                   -- too high to step up
+    end
+
+    -- head bob: footsteps get stronger and faster from walk to run to sprint
+    local sp = st.speed
+    local stepHz = 1.7 + 0.32 * sp
+    st.phase = st.phase + dt * stepHz * math.pi
+    local moving = clampv(sp / 1.0, 0, 1)
+    local amp = (0.028 + 0.011 * sp) * W.shake * moving
+    local bobY = (0.5 - math.abs(math.sin(st.phase))) * amp
+    local sway = math.sin(st.phase * 0.5) * amp * 0.55
+    local roll = math.sin(st.phase * 0.5) * math.rad(0.55 + 0.15 * sp) * W.shake * moving
+    local nod = math.sin(st.phase) * math.rad(0.35) * W.shake * moving
+    local breathe = math.sin(st.t * 1.6) * 0.004 * W.shake * (1 - moving)
+
+    st.fov = st.fov + (st.fovTarget - st.fov) * math.min(1, dt * 10)
+
+    if cam then
+      local cp, ce = math.cos(st.pitch + nod), math.sin(st.pitch + nod)
+      local eye = st.y + W.eye + bobY + breathe
+      pcall(function ()
+        cam.transform.position:set(st.x + rx * sway, eye, st.z + rz * sway)
+        cam.transform.look:set(fx * cp, ce, fz * cp)
+        cam.transform.up:set(rx * math.sin(roll), math.cos(roll), rz * math.sin(roll))
+        cam.fov = st.fov
+      end)
+    end
+  end
+
+  -- mouse look + scroll zoom + on-screen hint (called from drawUI)
+  function api.drawUI(screen, settingsVisible)
+    if not st.active then
+      if st.msgT > 0 and st.msg then text(st.msg, 22, vec2(screen.x * 0.5, screen.y * 0.82), rgbm(1, 1, 1, math.min(1, st.msgT)), 0.5) end
+      return
+    end
+    if not settingsVisible then
+      local dx, dy = 0, 0
+      local ok, d = pcall(ui.mouseDelta)
+      if ok and d then dx, dy = d.x, d.y
+      else
+        local m = ui.mousePos()
+        if st.lastMouse then dx, dy = m.x - st.lastMouse.x, m.y - st.lastMouse.y end
+        st.lastMouse = m
+      end
+      local sens = 0.0022 * W.sens * (st.fov / 70)     -- slower when zoomed in
+      st.yaw = st.yaw + dx * sens * (W.invertX and -1 or 1)
+      st.pitch = clampv(st.pitch - dy * sens * (W.invertY and -1 or 1), math.rad(-85), math.rad(85))
+      local wheel = ui.mouseWheel()
+      if wheel ~= 0 then st.fovTarget = clampv(st.fovTarget - wheel * 5, FOV_MIN, FOV_MAX) end
+      pcall(function () ui.setMouseCursor(ui.MouseCursor.None) end)
+    end
+    local hint = string.format('WALKING  ·  %s get in (near car)  ·  hold %s run  ·  scroll zoom',
+      btnName(BTN.walk, 'F'), btnName(BTN.run, 'Shift'))
+    text(hint, 18, vec2(screen.x * 0.5, screen.y * 0.94), rgbm(1, 1, 1, 0.55), 0.5)
+    if st.msgT > 0 and st.msg then text(st.msg, 22, vec2(screen.x * 0.5, screen.y * 0.82), rgbm(1, 1, 1, math.min(1, st.msgT)), 0.5) end
+  end
+
+  function api.settingsUI()
+    if ui.checkbox('Walking (step out of the car when stopped)', W.enabled) then
+      W.enabled = not W.enabled
+      if not W.enabled and st.active then stop() end
+    end
+    local function sl(id, key, lo, hi, fmt, mul)
+      mul = mul or 1
+      local v, c = ui.slider(id, W[key] * mul, lo, hi, fmt)
+      if c then W[key] = v / mul end
+    end
+    sl('##walkSpeed', 'speed', 0.8, 2.5, 'Walk speed: %.1f m/s')
+    sl('##walkRun', 'runSpeed', 2.0, 6.0, 'Run speed: %.1f m/s')
+    sl('##walkSprint', 'sprintSpeed', 3.0, 10.0, 'Sprint speed: %.1f m/s')
+    sl('##walkShake', 'shake', 0, 200, 'Camera shake: %.0f%%', 100)
+    sl('##walkSens', 'sens', 20, 300, 'Mouse sensitivity: %.0f%%', 100)
+    sl('##walkFov', 'fov', 50, 100, 'Field of view: %.0f')
+    sl('##walkEye', 'eye', 1.4, 2.0, 'Eye height: %.2f m')
+    if ui.checkbox('Invert mouse up/down', W.invertY) then W.invertY = not W.invertY end
+    ui.sameLine(230)
+    if ui.checkbox('Invert mouse left/right', W.invertX) then W.invertX = not W.invertX end
+    if ui.checkbox('Swap A/D (if strafing feels mirrored)', W.swapLR) then W.swapLR = not W.swapLR end
+  end
+
+  api.test = { st = st, W = W, start = start, stop = stop, cam = function () return cam end }
+  return api
+end)
+if not WALK_OK then
+  local why = tostring(WALK):gsub('^.-:%d+: ', '')
+  ac.log('MkElite HUD: walking unavailable: ' .. why)
+  WALK = { active = function () return false end, update = function () end, drawUI = function () end,
+           settingsUI = function () ui.text('Walking unavailable: ' .. why) end, test = { unavailable = why } }
+end
+
 local resetArmedUntil = nil
 local function settingsUI()
   ui.text('Modules')
@@ -1814,23 +2055,15 @@ local function settingsUI()
   ui.separator()
 
   if ui.checkbox('Hide HUD', S.hidden) then S.hidden = not S.hidden end
-  local function startCapture(target)
-    capture = { target = target, held = {} }
-    for kk = 0x08, 0xFE do capture.held[kk] = ac.isKeyDown(kk) end
+  ui.text('Keys: click a box, then press a key, wheel or gamepad button')
+  local function keyRow(label, b)
+    ui.text(label)
+    ui.sameLine(230)
+    pcall(function () b:control(vec2(170, 0)) end)
   end
-  ui.text('Settings key: J')
-  ui.text('Hide / unhide HUD key: ' .. keyName(S.hideKey))
-  ui.sameLine(260)
-  if capture and capture.target == 'hideKey' then ui.text('Press a key (Esc cancels)')
-  elseif ui.button('Set key##hide') then startCapture('hideKey') end
-  ui.sameLine()
-  if ui.button('Clear##hide') then S.hideKey = 0 end
-  ui.text('Show / hide drag timer key: ' .. keyName(S.dragKey))
-  ui.sameLine(260)
-  if capture and capture.target == 'dragKey' then ui.text('Press a key (Esc cancels)')
-  elseif ui.button('Set key##drag') then startCapture('dragKey') end
-  ui.sameLine()
-  if ui.button('Clear##drag') then S.dragKey = 0 end
+  keyRow('Settings window', BTN.settings)
+  keyRow('Hide / show HUD', BTN.hide)
+  keyRow('Show / hide drag timer', BTN.drag)
   ui.separator()
 
   if ui.checkbox('Show speed in km/h (default MPH)', S.speedKmh) then S.speedKmh = not S.speedKmh end
@@ -1854,6 +2087,17 @@ local function settingsUI()
   if ui.checkbox('Perfect Launch! pop-up', S.raceLaunch) then S.raceLaunch = not S.raceLaunch end
   ui.sameLine(210)
   if ui.checkbox('Win-streak sounds', S.raceWinSounds) then S.raceWinSounds = not S.raceWinSounds end
+  ui.separator()
+
+  ui.text('Walking')
+  WALK.settingsUI()
+  keyRow('Get out / back in', BTN.walk)
+  keyRow('Walk forward', BTN.fwd)
+  keyRow('Walk back', BTN.back)
+  keyRow('Walk left', BTN.left)
+  keyRow('Walk right', BTN.right)
+  keyRow('Run (hold)', BTN.run)
+  keyRow('Sprint (hold)', BTN.sprint)
   ui.separator()
 
   ui.text('Tyre dust')
@@ -1909,7 +2153,7 @@ local function settingsUI()
         if not key:find('^dtpb_') then S[key] = v end
       end
       S.layoutVer = LAYOUT_VERSION
-      editMode, capture, resetArmedUntil = false, nil, nil
+      editMode, resetArmedUntil = false, nil
     else
       resetArmedUntil = boostFx.t + 4
     end
@@ -1965,9 +2209,9 @@ local function drawWelcome(screen)
   ui.popDWriteFont()
 
   local rows = {
-    { key = keyName(S.hideKey), icon = 'eye',   text = 'Hide or show the HUD' },
-    { key = 'J',                icon = 'gear',  text = 'Settings: themes, opacity, layout' },
-    { key = keyName(S.dragKey), icon = 'watch', text = 'Show or hide the drag timer' },
+    { key = btnName(BTN.hide, 'H'), icon = 'eye',   text = 'Hide or show the HUD' },
+    { key = btnName(BTN.settings, 'J'), icon = 'gear',  text = 'Settings: themes, opacity, layout' },
+    { key = btnName(BTN.drag, 'K'), icon = 'watch', text = 'Show or hide the drag timer' },
   }
   local ry = y + 104 * k
   for _, row in ipairs(rows) do
@@ -1977,9 +2221,10 @@ local function drawWelcome(screen)
     ui.drawRectFilled(vec2(kx, ry), vec2(kx + ks, ry + ks), c(0.92, 0.92, 0.95, 0.85), 8 * k)
     ui.drawRect(vec2(kx, ry), vec2(kx + ks, ry + ks), c(1, 1, 1, 0.9), 8 * k, nil, 1.5 * k)
     ui.pushDWriteFont(DT_FONT_BOLD)
-    local label = #row.key <= 3 and row.key or row.key:sub(1, 3)
-    local lw = ui.measureDWriteText(label, 22 * k)
-    ui.dwriteDrawText(label, 22 * k, vec2(kx + (ks - lw.x) * 0.5, ry + (ks - lw.y) * 0.5), c(0.08, 0.08, 0.1, 1))
+    local label = #row.key <= 8 and row.key or row.key:sub(1, 8)
+    local lsz = #label > 3 and 15 * k or 22 * k
+    local lw = ui.measureDWriteText(label, lsz)
+    ui.dwriteDrawText(label, lsz, vec2(kx + (ks - lw.x) * 0.5, ry + (ks - lw.y) * 0.5), c(0.08, 0.08, 0.1, 1))
     ui.popDWriteFont()
 
     -- icon
@@ -2018,6 +2263,8 @@ function script.update(dt)
   if STREAK_PRELOAD_PENDING then STREAK_PRELOAD_PENDING = false; preloadStreakSounds() end
   updateKeys()
   local car = ac.getCar(0)
+  local okWalk, errWalk = pcall(WALK.update, dt, car, isTyping())
+  if not okWalk and not loggedErr.walk then loggedErr.walk = true; ac.log('MkElite HUD: walking failed: ' .. tostring(errWalk)) end
   if not car then return end
   updateShift(car, dt)
   updateBoostFx(car, dt)
@@ -2055,6 +2302,8 @@ function script.drawUI()
   clicked = ui.mouseClicked(ui.MouseButton.Left)
   if settingsOpen then drawSettingsWindow(screen) end
   if welcome.t > 0 then pcall(drawWelcome, screen) end
+  pcall(WALK.drawUI, screen, settingsOpen)
+  if WALK.active() then return end           -- walking: gauges are hidden, only the walking hint shows
   if S.hidden and not editMode then return end
   local car = ac.getCar(0)
   if not car then return end
@@ -2085,7 +2334,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.detectDraft = detectDraft
   H.setEdit = function (v) editMode = v end
   H.settingsUI = settingsUI
-  H.capturing = function () return capture ~= nil end
+  H.buttons = BTN
   H.settingsOpen = function () return settingsOpen end
   H.imgPath = imgPath
   H.welcome = welcome
@@ -2094,6 +2343,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.race = race
   H.dust = DUST.test
   H.dustApi = DUST
+  H.walk = WALK
   H.defaults = defaults
   H.soundStatus = function () return table.concat(soundLog, ' | ') end
 end
