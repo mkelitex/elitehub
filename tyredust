@@ -12,8 +12,8 @@
 ---------------------------------------------------------------------------
 -- Tuning
 ---------------------------------------------------------------------------
-local GRAIN_MIN_R    = 0.006   -- m, grain size range (tiny dust grains, not rocks)
-local GRAIN_MAX_R    = 0.016
+local GRAIN_MIN_R    = 0.008   -- m, grain size range (small dust grains, not rocks; scaled by the Grain size slider)
+local GRAIN_MAX_R    = 0.020
 local LIFETIME_MIN   = 105     -- s, each settled grain disappears after 105-135 s (~2 min)
 local LIFETIME_MAX   = 135
 local MAX_SETTLED    = 9000    -- hard cap on settled grains (oldest are reused first)
@@ -33,7 +33,7 @@ local DUST_COLOR     = 0.035   -- dark rubber shade used for the grains' materia
 ---------------------------------------------------------------------------
 -- Settings (saved on each player's PC)
 ---------------------------------------------------------------------------
-local S = ac.storage({ enabled = true, density = 1.0, otherCars = true })
+local S = ac.storage({ enabled = true, density = 1.0, otherCars = true, size = 1.0 })
 
 ---------------------------------------------------------------------------
 -- State
@@ -117,16 +117,19 @@ local function buildMeshes()
     -- keep editing and hand to alterVertices (VertexBuffer has no clone())
     local vb = ac.VertexBuffer(grains * 3)
     local live = ac.VertexBuffer(grains * 3)
-    local ib = ac.IndicesBuffer(grains * 3)
+    -- each grain is drawn from both sides (two windings of the same 3 vertices), so it can't be
+    -- hidden by back-face culling whichever way the triangle ends up facing
+    local ib = ac.IndicesBuffer(grains * 6)
     for i = 1, grains do
       parkGrain(vb, i, slotOffset + i)
       parkGrain(live, i, slotOffset + i)
-      ib:set((i - 1) * 3 + 1, (i - 1) * 3)
-      ib:set((i - 1) * 3 + 2, (i - 1) * 3 + 1)
-      ib:set((i - 1) * 3 + 3, (i - 1) * 3 + 2)
+      local v, o = (i - 1) * 3, (i - 1) * 6
+      ib:set(o + 1, v); ib:set(o + 2, v + 1); ib:set(o + 3, v + 2)
+      ib:set(o + 4, v); ib:set(o + 5, v + 2); ib:set(o + 6, v + 1)
     end
     local m = root:createMesh(name, name .. '_mat', vb, ib, false)
     if not m then error('createMesh returned nothing for ' .. name) end
+    pcall(function () m:setVisible(true) end)
     applyDustMaterial(m)
     return m, live
   end
@@ -236,7 +239,7 @@ local function emitFromCar(ci, car, dt, camPos)
         flying[#flying + 1] = {
           x = cp.x + rand(-0.08, 0.08), y = cp.y + 0.03, z = cp.z + rand(-0.08, 0.08),
           vx = vx * rand(0.55, 0.85) + rand(-1.2, 1.2), vy = up, vz = vz * rand(0.55, 0.85) + rand(-1.2, 1.2),
-          gy = cp.y, r = rand(GRAIN_MIN_R, GRAIN_MAX_R), age = 0, yaw = rand(0, 6.283), spin = rand(-20, 20),
+          gy = cp.y, r = rand(GRAIN_MIN_R, GRAIN_MAX_R) * S.size, age = 0, yaw = rand(0, 6.283), spin = rand(-20, 20),
         }
         stats.emitted = stats.emitted + 1
       end
@@ -298,6 +301,8 @@ ui.registerOnlineExtra(ui.Icons.Settings, 'Tyre Dust', nil, function ()
   end
   local v, changed = ui.slider('##density', S.density * 100, 10, 300, 'Density: %.0f%%')
   if changed then S.density = v / 100 end
+  local sv, sc = ui.slider('##size', S.size * 100, 50, 300, 'Grain size: %.0f%%')
+  if sc then S.size = sv / 100 end
   if ui.checkbox('Other cars throw dust too', S.otherCars) then S.otherCars = not S.otherCars end
   if ui.button('Clear dust') then clearAll() end
   ui.text(string.format('On track: %d grains (gone after ~2 min)', settledCount))
