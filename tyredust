@@ -1,0 +1,331 @@
+--[[
+  MkElite Tyre Dust — server-delivered CSP online script for Assetto Corsa
+  ---------------------------------------------------------------------------
+  Cars shed tiny rubber grains from their tyres. Grains fly off the wheel,
+  fall with gravity and settle on the track, building a dusty band where cars
+  slide and scrub. Every grain disappears again after about 2 minutes.
+
+  Cosmetic only: no physics, no grip change.
+  Settings: chat extras menu (icon row on the chat window) -> "Tyre Dust".
+]]
+
+---------------------------------------------------------------------------
+-- Tuning
+---------------------------------------------------------------------------
+local GRAIN_MIN_R    = 0.006   -- m, grain size range (tiny dust grains, not rocks)
+local GRAIN_MAX_R    = 0.016
+local LIFETIME_MIN   = 105     -- s, each settled grain disappears after 105-135 s (~2 min)
+local LIFETIME_MAX   = 135
+local MAX_SETTLED    = 9000    -- hard cap on settled grains (oldest are reused first)
+local MAX_FLYING     = 400     -- hard cap on airborne grains
+local BASE_RATE      = 6       -- grains/s per wheel when just driving at speed
+local SLIP_RATE      = 70      -- extra grains/s per wheel at full scrub (slides, wheelspin, lock-ups)
+local MIN_SPEED_KMH  = 15      -- below this no grains are thrown
+local MAX_PER_FRAME  = 6       -- per wheel per frame
+local GRAVITY        = 9.81
+local FLY_MAX_LIFE   = 3.0     -- s, airborne grains always settle (or vanish) after this
+local EMIT_RANGE_M   = 200     -- only cars this close to the camera throw grains
+local LIFT           = 0.004   -- m, settled grains sit this far above the asphalt
+local UPLOAD_PERIOD  = 0.25    -- s, settled meshes re-upload at most this often (only when changed)
+local CHUNK_GRAINS   = 3000    -- grains per settled mesh (3 vertices each, well under the 65k limit)
+local DUST_COLOR     = 0.035   -- dark rubber shade used for the grains' material
+
+---------------------------------------------------------------------------
+-- Settings (saved on each player's PC)
+---------------------------------------------------------------------------
+local S = ac.storage({ enabled = true, density = 1.0, otherCars = true })
+
+---------------------------------------------------------------------------
+-- State
+---------------------------------------------------------------------------
+local clock = 0
+local settled = {}       -- ring of settled grains: { x, y, z, nx, ny, nz, r, yaw, die }
+local ringHead = 1
+local settledCount = 0
+local flying = {}        -- { x, y, z, vx, vy, vz, gy, r, age, yaw, spin }
+local emitAcc = {}       -- carIndex*4 + wheel -> fractional grains carried to next frame
+local stats = { emitted = 0, settledNow = 0, expired = 0 }
+
+local meshesOk = false
+local chunks = {}        -- { mesh, vb, first, count, dirty }
+local flyMesh, flyVB
+local uploadTimer = 0
+
+local function rand(a, b) return a + math.random() * (b - a) end
+local function clamp(v, a, b) return v < a and a or (v > b and b or v) end
+
+---------------------------------------------------------------------------
+-- Geometry: each grain is one small triangle
+---------------------------------------------------------------------------
+local tmpV = ac.MeshVertex(vec3(), vec3(0, 1, 0), vec2(0, 0))
+local spreadPt = vec3()
+
+-- empty slots are parked (zero size) at points spread along the track, so each
+-- mesh's bounds cover the whole circuit and AC never culls grains that land later
+local function parkedPoint(slot)
+  local ok = pcall(ac.trackProgressToWorldCoordinateTo, (slot * 0.0137) % 1, spreadPt)
+  if ok then return spreadPt.x, spreadPt.y, spreadPt.z end
+  return ((slot % 50) - 25) * 40, 0, (math.floor(slot / 50) % 50 - 25) * 40
+end
+
+local function writeGrain(vb, i, x, y, z, nx, ny, nz, r, yaw)
+  -- tangent frame around the normal
+  local tx, ty, tz = 1, 0, 0
+  if math.abs(nx) > 0.9 then tx, ty, tz = 0, 0, 1 end
+  local bx, by, bz = ny * tz - nz * ty, nz * tx - nx * tz, nx * ty - ny * tx
+  local bl = math.sqrt(bx * bx + by * by + bz * bz); bx, by, bz = bx / bl, by / bl, bz / bl
+  local cx, cy, cz = by * nz - bz * ny, bz * nx - bx * nz, bx * ny - by * nx
+  local base = (i - 1) * 3
+  for k = 0, 2 do
+    local a = yaw + k * 2.0943951
+    local ca, sa = math.cos(a) * r, math.sin(a) * r
+    tmpV.pos:set(x + bx * ca + cx * sa, y + by * ca + cy * sa, z + bz * ca + cz * sa)
+    tmpV.normal:set(nx, ny, nz)
+    vb:set(base + k + 1, tmpV)
+  end
+end
+
+local function parkGrain(vb, i, slotForSpread)
+  local px, py, pz = parkedPoint(slotForSpread)
+  local base = (i - 1) * 3
+  for k = 1, 3 do
+    tmpV.pos:set(px, py, pz)
+    tmpV.normal:set(0, 1, 0)
+    vb:set(base + k, tmpV)
+  end
+end
+
+local function applyDustMaterial(m)
+  for _, p in ipairs({ { 'ksDiffuse', DUST_COLOR }, { 'ksAmbient', DUST_COLOR }, { 'ksSpecular', 0.02 }, { 'ksEmissive', 0 } }) do
+    pcall(function () m:setMaterialProperty(p[1], p[2]) end)
+  end
+end
+
+local function buildMeshes()
+  local root = ac.findNodes('staticRoot:yes')
+  if not root then return false end
+  local function make(name, grains, slotOffset)
+    local vb = ac.VertexBuffer(grains * 3)
+    local ib = ac.IndicesBuffer(grains * 3)
+    for i = 1, grains do
+      parkGrain(vb, i, slotOffset + i)
+      ib:set((i - 1) * 3 + 1, (i - 1) * 3)
+      ib:set((i - 1) * 3 + 2, (i - 1) * 3 + 1)
+      ib:set((i - 1) * 3 + 3, (i - 1) * 3 + 2)
+    end
+    local live = vb:clone()                               -- createMesh takes ownership of the first buffer
+    local m = root:createMesh(name, name .. '_mat', vb, ib, false)
+    if not m then return nil end
+    applyDustMaterial(m)
+    return m, live
+  end
+  local n = math.ceil(MAX_SETTLED / CHUNK_GRAINS)
+  for c = 1, n do
+    local first = (c - 1) * CHUNK_GRAINS + 1
+    local count = math.min(CHUNK_GRAINS, MAX_SETTLED - first + 1)
+    local m, vb = make('mkelite_tyredust_' .. c, count, first)
+    if not m then return false end
+    chunks[c] = { mesh = m, vb = vb, first = first, count = count, dirty = false }
+  end
+  flyMesh, flyVB = make('mkelite_tyredust_fly', MAX_FLYING, 77777)
+  return flyMesh ~= nil
+end
+
+local function chunkOf(slot)
+  local c = math.floor((slot - 1) / CHUNK_GRAINS) + 1
+  return chunks[c], slot - (c - 1) * CHUNK_GRAINS
+end
+
+---------------------------------------------------------------------------
+-- Settled grains (ring buffer with expiry)
+---------------------------------------------------------------------------
+local function settle(f, gx, gy, gz, nx, ny, nz)
+  local slot = ringHead
+  ringHead = ringHead % MAX_SETTLED + 1
+  if not settled[slot] then settledCount = settledCount + 1 end
+  settled[slot] = { x = gx + nx * LIFT, y = gy + ny * LIFT, z = gz + nz * LIFT, nx = nx, ny = ny, nz = nz,
+                    r = f.r, yaw = f.yaw, die = clock + rand(LIFETIME_MIN, LIFETIME_MAX) }
+  if meshesOk then
+    local ch, i = chunkOf(slot)
+    local g = settled[slot]
+    writeGrain(ch.vb, i, g.x, g.y, g.z, g.nx, g.ny, g.nz, g.r, g.yaw)
+    ch.dirty = true
+  end
+end
+
+local expireCursor = 1
+local function expireGrains()
+  -- check a slice of the ring each frame: cheap, and every grain is visited within ~1 s
+  local n = math.ceil(MAX_SETTLED / 60)
+  for _ = 1, n do
+    local g = settled[expireCursor]
+    if g and clock >= g.die then
+      settled[expireCursor] = nil
+      settledCount = settledCount - 1
+      stats.expired = stats.expired + 1
+      if meshesOk then
+        local ch, i = chunkOf(expireCursor)
+        parkGrain(ch.vb, i, expireCursor)
+        ch.dirty = true
+      end
+    end
+    expireCursor = expireCursor % MAX_SETTLED + 1
+  end
+end
+
+local function clearAll()
+  for slot = 1, MAX_SETTLED do
+    if settled[slot] then
+      settled[slot] = nil
+      if meshesOk then local ch, i = chunkOf(slot); parkGrain(ch.vb, i, slot); ch.dirty = true end
+    end
+  end
+  settledCount, flying = 0, {}
+end
+
+---------------------------------------------------------------------------
+-- Emission
+---------------------------------------------------------------------------
+local hitPt, hitN, DOWN = vec3(), vec3(), vec3(0, -1, 0)
+local rayFrom = vec3()
+
+local function wheelScrub(w)
+  local sa = math.abs(tonumber(w.slipAngle) or 0) / 10     -- ~1 at 10 degrees of slip angle
+  local sr = math.abs(tonumber(w.slipRatio) or 0) / 0.25   -- ~1 at 25% wheelspin / lock-up
+  return clamp(sa + sr, 0, 2)
+end
+
+local function emitFromCar(ci, car, dt, camPos)
+  if not car or (car.isActive == false) or (car.isConnected == false) then return end
+  local speed = car.speedKmh or 0
+  if speed < MIN_SPEED_KMH or car.isInPitlane then return end
+  if camPos then
+    local d = car.position - camPos
+    if d:lengthSquared() > EMIT_RANGE_M * EMIT_RANGE_M then return end
+  end
+  local wheels = car.wheels
+  if not wheels then return end
+  local speedK = clamp(speed / 150, 0, 1)
+  local vx, vy, vz = car.velocity and car.velocity.x or 0, car.velocity and car.velocity.y or 0, car.velocity and car.velocity.z or 0
+  for wi = 0, 3 do
+    local ok, w = pcall(function () return wheels[wi] end)
+    if ok and w and w.contactPoint then
+      local rate = (BASE_RATE * speedK + SLIP_RATE * wheelScrub(w) * speedK) * S.density
+      local key = ci * 4 + wi
+      local acc = (emitAcc[key] or 0) + rate * dt
+      local n = math.min(math.floor(acc), MAX_PER_FRAME)
+      emitAcc[key] = acc - math.floor(acc)
+      local cp = w.contactPoint
+      for _ = 1, n do
+        if #flying >= MAX_FLYING then break end
+        -- thrown back off the tyre and up, keeping part of the car's speed, with a little scatter
+        local up = rand(0.6, 2.4)
+        flying[#flying + 1] = {
+          x = cp.x + rand(-0.08, 0.08), y = cp.y + 0.03, z = cp.z + rand(-0.08, 0.08),
+          vx = vx * rand(0.55, 0.85) + rand(-1.2, 1.2), vy = up, vz = vz * rand(0.55, 0.85) + rand(-1.2, 1.2),
+          gy = cp.y, r = rand(GRAIN_MIN_R, GRAIN_MAX_R), age = 0, yaw = rand(0, 6.283), spin = rand(-20, 20),
+        }
+        stats.emitted = stats.emitted + 1
+      end
+    end
+  end
+end
+
+local function updateFlying(dt)
+  for i = #flying, 1, -1 do
+    local f = flying[i]
+    f.age = f.age + dt
+    f.vy = f.vy - GRAVITY * dt
+    local drag = 1 - math.min(1, 1.8 * dt)                  -- light air drag
+    f.vx, f.vz = f.vx * drag, f.vz * drag
+    f.x, f.y, f.z = f.x + f.vx * dt, f.y + f.vy * dt, f.z + f.vz * dt
+    f.yaw = f.yaw + f.spin * dt
+    if f.y <= f.gy or f.age > FLY_MAX_LIFE then
+      -- one raycast at landing for the real ground height and slope
+      rayFrom:set(f.x, f.gy + 0.6, f.z)
+      local okR, hit = pcall(physics.raycastTrack, rayFrom, DOWN, 2.0, hitPt, hitN)
+      if okR and hit and hit >= 0 then
+        settle(f, hitPt.x, hitPt.y, hitPt.z, hitN.x, hitN.y, hitN.z)
+      elseif f.age <= FLY_MAX_LIFE then
+        settle(f, f.x, f.gy, f.z, 0, 1, 0)
+      end
+      flying[i] = flying[#flying]
+      flying[#flying] = nil
+    end
+  end
+end
+
+---------------------------------------------------------------------------
+-- Mesh upload
+---------------------------------------------------------------------------
+local function uploadMeshes(dt)
+  if not meshesOk then return end
+  uploadTimer = uploadTimer + dt
+  if uploadTimer >= UPLOAD_PERIOD then
+    uploadTimer = 0
+    for _, ch in ipairs(chunks) do
+      if ch.dirty then pcall(function () ch.mesh:alterVertices(ch.vb) end); ch.dirty = false end
+    end
+  end
+  -- airborne grains move every frame
+  for i = 1, MAX_FLYING do
+    local f = flying[i]
+    if f then writeGrain(flyVB, i, f.x, f.y, f.z, 0, 1, 0, f.r, f.yaw) else parkGrain(flyVB, i, 77777 + i) end
+  end
+  pcall(function () flyMesh:alterVertices(flyVB) end)
+end
+
+---------------------------------------------------------------------------
+-- Settings window (chat extras menu)
+---------------------------------------------------------------------------
+ui.registerOnlineExtra(ui.Icons.Settings, 'Tyre Dust', nil, function ()
+  if ui.checkbox('Tyre dust', S.enabled) then
+    S.enabled = not S.enabled
+    if not S.enabled then clearAll() end
+  end
+  local v, changed = ui.slider('##density', S.density * 100, 10, 300, 'Density: %.0f%%')
+  if changed then S.density = v / 100 end
+  if ui.checkbox('Other cars throw dust too', S.otherCars) then S.otherCars = not S.otherCars end
+  if ui.button('Clear dust') then clearAll() end
+  ui.text(string.format('On track: %d grains (gone after ~2 min)', settledCount))
+end, nil, ui.OnlineExtraFlags.Tool)
+
+---------------------------------------------------------------------------
+-- Main loop
+---------------------------------------------------------------------------
+local initTried = false
+
+function script.update(dt)
+  if dt <= 0 then return end
+  clock = clock + dt
+  if not initTried then
+    initTried = true
+    local ok, res = pcall(buildMeshes)
+    meshesOk = ok and res == true
+    if not meshesOk then ac.log('MkElite Tyre Dust: could not create meshes: ' .. tostring(res)) end
+  end
+  if not meshesOk then return end
+
+  expireGrains()
+  if S.enabled then
+    local sim = ac.getSim()
+    if not sim.isPaused and not sim.isReplayActive then
+      local camPos = sim.cameraPosition
+      local last = S.otherCars and (sim.carsCount - 1) or 0
+      for ci = 0, last do pcall(emitFromCar, ci, ac.getCar(ci), dt, camPos) end
+      updateFlying(dt)
+    end
+  end
+  uploadMeshes(dt)
+  stats.settledNow = settledCount
+end
+
+-- test hook (ignored in game)
+if rawget(_G, '__TYREDUST_TEST') then
+  local H = __TYREDUST_TEST
+  H.S, H.stats, H.flying, H.settled = S, stats, function () return flying end, settled
+  H.count = function () return settledCount end
+  H.chunks = chunks
+  H.meshesOk = function () return meshesOk end
+  H.clearAll = clearAll
+end
