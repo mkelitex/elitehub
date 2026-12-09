@@ -3,7 +3,7 @@
   MkElite Street HUD — server-delivered CSP online script for Assetto Corsa
   ---------------------------------------------------------------------------
   Modules:  RPM gauge (+gear) · Boost gauge · Shift light · Speed · DRAFTING
-            Perfect shift text · Drag timer
+            Perfect shift text · Drag timer · Drift mode (score, multiplier, clip combos)
   - Every module can be switched on/off, dragged and resized (settings window)
   - H hides/unhides the HUD (changeable in settings), J opens/closes the settings window
   - Settings: press J, the gear icon on the drag timer, or the chat "extras" menu
@@ -39,6 +39,36 @@ local STREAK_SOUNDS = {
   [9]  = 'streak_9.wav',
   [10] = 'streak_10.wav',   -- 10 or more
 }
+---------------------------------------------------------------------------
+-- DRIFT MODE  (off by default; players switch it on in settings, or the server forces it)
+-- Clip objects: names of small track meshes (cones, posts, signs). Drifting past one within 2 ft
+-- (0.6 m) without touching it adds +1 to the multiplier, within 1 ft (0.3 m) is a PERFECT CLIP (+2).
+-- Touching it loses the chain. Wildcards work: 'CONE_*' matches CONE_1, CONE_22 ...
+--   example: local DRIFT_CLIP_MESHES = { 'CONE_*', 'POLE_01', 'POLE_02' }
+-- Drift sounds come from SOUND_SOURCE (same folder as the streak sounds), off by default.
+---------------------------------------------------------------------------
+local DRIFT_CLIP_MESHES = {}
+local DRIFT_SOUNDS = {
+  clip    = 'drift_clip.wav',     -- CLIP!
+  perfect = 'drift_perfect.wav',  -- PERFECT CLIP!
+  bank    = 'drift_bank.wav',     -- chain banked
+  fail    = 'drift_fail.wav',     -- chain lost
+}
+
+-- DRIFT SERVER SWITCH: on a drift server, add FORCE_DRIFT_MODE = 1 to this script's section in
+-- the server's csp_extra_options.ini:
+--   [SCRIPT_...]
+--   SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_hud'
+--   FORCE_DRIFT_MODE = 1
+-- Then drift mode is always on, shift light / shift text / drag timer / drag strip start off,
+-- and players' settings on that server are kept apart from their settings on other servers.
+local FORCE_DRIFT = false
+pcall(function ()
+  local cfg = ac.configValues({ FORCE_DRIFT_MODE = 0 })
+  local v = cfg and cfg.FORCE_DRIFT_MODE
+  FORCE_DRIFT = v == true or v == 'true' or (tonumber(v) or 0) ~= 0
+end)
+
 local STREAK_RESET_TIME = 3.0    -- streak resets after this many seconds off the throttle
 local STREAK_OFF_GAS    = 0.10   -- throttle below this counts as "not accelerating"
 local STREAK_STOP_KMH   = 5      -- car this slow ...
@@ -118,6 +148,7 @@ local MODULES = {
   { id = 'rating', name = 'Shift text (Perfect / Over Rev / Streak)', w = 360, h = 100,  x = 0.4068, y = 0.231, s = 1.0 },
   { id = 'drag',   name = 'Drag timer',         w = 280, h = 0,   x = 0.800,  y = 0.015, s = 1.0 },
   { id = 'race',   name = 'Drag strip (tree + results)', w = 260, h = 250, x = 0.285, y = 0.030, s = 1.0 },
+  { id = 'drift',  name = 'Drift score',        w = 360, h = 120, x = 0.4063, y = 0.010, s = 1.0 },
 }
 
 local LAYOUT_VERSION = 5
@@ -149,7 +180,11 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   walk_swapLR = false,    -- walking: swap A/D if strafing comes out mirrored
   throttleFade = false,   -- opacity follows the throttle instead
   fadeMin = 0.30,         -- opacity with no throttle
-  fadeMax = 0.80 }        -- opacity at 100% throttle
+  fadeMax = 0.80,         -- opacity at 100% throttle
+  dm_enabled = false,     -- drift mode (always on when the server forces it)
+  dm_sounds = false,      -- drift sounds (DRIFT_SOUNDS files)
+  dm_volume = 0.25,       -- drift sound volume
+  dm_best = 0 }           -- best banked chain
 for _, m in ipairs(MODULES) do
   defaults['on_' .. m.id] = true
   defaults['x_' .. m.id]  = m.x
@@ -161,7 +196,15 @@ for _, row in ipairs(ROWS) do
   defaults['dtpb_' .. row.key .. '_t'] = -1   -- personal best time, -1 = none
   defaults['dtpb_' .. row.key .. '_v'] = -1   -- personal best trap speed
 end
-local S = ac.storage(defaults)
+-- drift server: different defaults, and a separate set of saved settings ('driftsrv_' keys),
+-- so nothing changed on the drift server carries over to the drag/street server or back
+if FORCE_DRIFT then
+  defaults.dm_enabled = true
+  defaults.on_shift, defaults.on_rating, defaults.on_drag, defaults.on_race = false, false, false, false
+  defaults.streakSounds, defaults.raceWinSounds = false, false
+end
+local S = ac.storage(defaults, FORCE_DRIFT and 'driftsrv_' or nil)
+local function driftOn() return FORCE_DRIFT or S.dm_enabled == true end
 
 -- players who joined before this version get the new RPM size and shorter perfect zone
 if (S.layoutVer or 0) < 2 then
@@ -184,6 +227,7 @@ S.layoutVer = LAYOUT_VERSION
 
 local function theme() return THEME_BY_ID[S.theme] or THEMES[1] end
 local STREAK_PRELOAD_PENDING = S.streakSounds
+local DRIFT_PRELOAD_PENDING = S.dm_sounds
 
 ---------------------------------------------------------------------------
 -- Helpers
@@ -300,28 +344,29 @@ local function absPath(file)
 end
 
 -- CSP's own sound-effect path: FMOD, plain 2D, one-shot, full volume in every camera view
-local function startEvent(path)
+local function startEvent(path, vol)
   if lastEvent then pcall(function () lastEvent:stop(); lastEvent:dispose() end); lastEvent = nil end
   local ev = ac.AudioEvent.fromFile({ filename = path, use3D = false, loop = false }, false)
   ev.cameraInteriorMultiplier = 1      -- default would be 25% in cockpit view
   ev.cameraExteriorMultiplier = 1
   ev.cameraTrackMultiplier = 1
-  ev.volume = S.streakVolume
+  ev.volume = vol or S.streakVolume
   ev:start()
   lastEvent = ev
   return ev
 end
 
-local function startMediaPlayer(path)
+local function startMediaPlayer(path, vol)
+  vol = vol or S.streakVolume
   local pl = fallbackPlayers[path]
-  if pl then pl:setVolume(S.streakVolume); pl:setCurrentTime(0); pl:play(); return pl end
+  if pl then pl:setVolume(vol); pl:setCurrentTime(0); pl:play(); return pl end
   if not pl then
     pl = ui.MediaPlayer(path)
     pl:setAutoPlay(false)
     pl:setLooping(false)
     fallbackPlayers[path] = pl
   end
-  pl:setVolume(S.streakVolume)
+  pl:setVolume(vol)
   pl:setCurrentTime(0)
   pl:play()
   return pl
@@ -331,9 +376,8 @@ local function shortErr(e) return (tostring(e):gsub('^.-:%d+: ', '')) end
 local function isURL(s) return s:match('^https?://') ~= nil end
 
 -- tries each way of loading the file, stops at the first that starts; every step is reported
-local function playTier(tier)
-  local file = STREAK_SOUNDS[tier]
-  if not file or file == '' then logSound({ 'No file set for streak ' .. tier }); return end
+local function playFile(file, vol, what)
+  if not file or file == '' then logSound({ 'No file set for ' .. what }); return end
   local lines = { 'Sound: ' .. file }
   local okP, full = pcall(absPath, file)
   if not okP then full = nil; lines[#lines + 1] = 'Full path failed: ' .. shortErr(full) else lines[#lines + 1] = 'Path: ' .. full end
@@ -344,12 +388,12 @@ local function playTier(tier)
   end
   local tries = {}
   if web then
-    tries[#tries + 1] = { 'Media player, web URL', function () return startMediaPlayer(full) end }
-    tries[#tries + 1] = { 'Audio event, web URL', function () return startEvent(full) end }
+    tries[#tries + 1] = { 'Media player, web URL', function () return startMediaPlayer(full, vol) end }
+    tries[#tries + 1] = { 'Audio event, web URL', function () return startEvent(full, vol) end }
   else
-    if full then tries[#tries + 1] = { 'Audio event, full path', function () return startEvent(full) end } end
-    tries[#tries + 1] = { 'Audio event, relative path', function () return startEvent(SOUND_SOURCE .. file) end }
-    if full then tries[#tries + 1] = { 'Media player, full path', function () return startMediaPlayer(full) end } end
+    if full then tries[#tries + 1] = { 'Audio event, full path', function () return startEvent(full, vol) end } end
+    tries[#tries + 1] = { 'Audio event, relative path', function () return startEvent(SOUND_SOURCE .. file, vol) end }
+    if full then tries[#tries + 1] = { 'Media player, full path', function () return startMediaPlayer(full, vol) end } end
   end
   for _, t in ipairs(tries) do
     local ok, res = pcall(t[2])
@@ -363,6 +407,8 @@ local function playTier(tier)
   end
   logSound(lines)
 end
+
+local function playTier(tier) playFile(STREAK_SOUNDS[tier], S.streakVolume, 'streak ' .. tier) end
 
 -- half a second after starting, report whether FMOD actually loaded and is playing it
 local function updateSoundCheck(dt)
@@ -404,11 +450,10 @@ local function drawSoundLog()
   end
 end
 
--- web sounds: create one media player per file up front so they download before the first streak
-local function preloadStreakSounds()
+-- web sounds: create one media player per file up front so they download before the first play
+local function preloadFiles(list)
   if not isURL(SOUND_SOURCE) then return end
-  for tier = 2, 10 do
-    local file = STREAK_SOUNDS[tier]
+  for _, file in pairs(list) do
     if file and file ~= '' and not fallbackPlayers[SOUND_SOURCE .. file] then
       pcall(function ()
         local pl = ui.MediaPlayer(SOUND_SOURCE .. file)
@@ -419,6 +464,7 @@ local function preloadStreakSounds()
     end
   end
 end
+local function preloadStreakSounds() preloadFiles(STREAK_SOUNDS) end
 
 local function playStreak(count)
   if not S.streakSounds or count < 2 then return end
@@ -888,6 +934,169 @@ local function updateRace(dt)
   end
 end
 
+---------------------------------------------------------------------------
+-- Drift mode: points = speed x angle x multiplier while sliding; the multiplier only goes up by
+-- clipping objects; the chain banks after a short straight, a spin / crash / touched object loses it
+---------------------------------------------------------------------------
+local DRIFT_MIN_ANGLE  = 10     -- degrees of slip that count as drifting
+local DRIFT_SPIN_ANGLE = 110    -- past this the car has spun: chain lost
+local DRIFT_MIN_KMH    = 30
+local DRIFT_FULL_ANGLE = 45     -- points per second top out at this angle
+local DRIFT_PTS_RATE   = 2      -- points per second per km/h at full angle, x multiplier
+local DRIFT_BANK_TIME  = 1.5    -- seconds out of a drift before the chain is banked
+local DRIFT_MAX_MULT   = 10
+local CLIP_GAP, PERFECT_GAP = 0.6, 0.3   -- metres: 2 ft clip, 1 ft perfect clip
+local TOUCH_GAP        = 0.02   -- this close counts as touching the object
+local CLIP_EXIT        = 1.5    -- a pass ends once the car is this far from the object again
+local CRASH_KMH        = 25     -- losing this much speed within CRASH_WINDOW = crash
+local CRASH_WINDOW     = 0.2
+local DRIFT_POP_TIME   = 1.8
+local drift = { live = false, chain = 0, mult = 1, calm = 0, angle = 0, banked = 0, clock = 0,
+                hist = {}, objs = nil, pop = '', popT = 0, popCol = nil, halfW = 0.95, halfL = 2.25 }
+
+local function fmtInt(n)
+  local s = tostring(math.floor(n + 0.5))
+  local out = s:reverse():gsub('(%d%d%d)', '%1,'):reverse()
+  return (out:gsub('^,', ''))
+end
+
+local function driftSound(kind)
+  if S.dm_sounds then playFile(DRIFT_SOUNDS[kind], S.dm_volume, 'drift ' .. kind) end
+end
+
+local function driftPopup(label, col) drift.pop, drift.popCol, drift.popT = label, col, DRIFT_POP_TIME end
+
+-- slip angle in degrees between where the car points and where it is going (0 when barely moving)
+local function driftAngle(car)
+  local v, l = car.velocity, car.look
+  if not v or not l then return 0 end
+  local hs = math.sqrt(v.x * v.x + v.z * v.z)
+  local hl = math.sqrt(l.x * l.x + l.z * l.z)
+  if hs < 1 or hl < 1e-6 then return 0 end
+  return math.deg(math.acos(clamp((v.x * l.x + v.z * l.z) / (hs * hl), -1, 1)))
+end
+
+-- finds the clip objects on this track once; every mesh's own box comes from the track file
+local function resolveClipObjects()
+  drift.objs = {}
+  local seen = {}
+  for _, pat in ipairs(DRIFT_CLIP_MESHES) do
+    pcall(function ()
+      local ref = ac.findMeshes(pat)
+      for i = 1, math.min(ref:size(), 2000) do
+        local mn, mx, cnt = ref:at(i):getStaticAABB()
+        if cnt and cnt > 0 then
+          local hx, hz = (mx.x - mn.x) * 0.5, (mx.z - mn.z) * 0.5
+          local cx, cz = (mn.x + mx.x) * 0.5, (mn.z + mx.z) * 0.5
+          local id = string.format('%.2f,%.2f', cx, cz)
+          if hx < 3 and hz < 3 and not seen[id] then
+            seen[id] = true
+            drift.objs[#drift.objs + 1] = { x = cx, z = cz, y0 = mn.y, y1 = mx.y, r = (hx + hz) * 0.5 }
+          end
+        end
+      end
+    end)
+  end
+end
+
+-- gap in metres between the car's body box and the object (negative = overlapping)
+local function clipGap(car, o)
+  local p, l = car.position, car.look
+  local ll = math.sqrt(l.x * l.x + l.z * l.z)
+  local fx, fz = l.x / ll, l.z / ll
+  local dx, dz = o.x - p.x, o.z - p.z
+  local lx = dx * fz - dz * fx
+  local lz = dx * fx + dz * fz
+  local ex = math.max(math.abs(lx) - drift.halfW, 0)
+  local ez = math.max(math.abs(lz) - drift.halfL, 0)
+  return math.sqrt(ex * ex + ez * ez) - o.r
+end
+
+local function resetChain() drift.live, drift.chain, drift.mult, drift.calm = false, 0, 1, 0 end
+
+local function loseChain(label)
+  if drift.live and drift.chain >= 1 then
+    driftPopup(label .. '  -' .. fmtInt(drift.chain), COL.red)
+    driftSound('fail')
+  end
+  resetChain()
+end
+
+local function bankChain()
+  if drift.chain >= 1 then
+    drift.banked = drift.banked + drift.chain
+    if drift.chain > (S.dm_best or 0) then S.dm_best = math.floor(drift.chain + 0.5) end
+    driftPopup('CHAIN BANKED  +' .. fmtInt(drift.chain), COL.green)
+    driftSound('bank')
+  end
+  resetChain()
+end
+
+local function finishPass(o)
+  local ps = o.pass
+  o.pass = nil
+  if ps.touched or not drift.live then return end
+  if ps.dmin <= PERFECT_GAP then
+    drift.mult = math.min(DRIFT_MAX_MULT, drift.mult + 2)
+    driftPopup('PERFECT CLIP!  x' .. drift.mult, COL.green)
+    driftSound('perfect')
+  elseif ps.dmin <= CLIP_GAP then
+    drift.mult = math.min(DRIFT_MAX_MULT, drift.mult + 1)
+    driftPopup('CLIP!  x' .. drift.mult, COL.run)
+    driftSound('clip')
+  end
+end
+
+local function updateClips(car, drifting)
+  local p = car.position
+  for _, o in ipairs(drift.objs) do
+    local dx, dz = o.x - p.x, o.z - p.z
+    local near = dx * dx + dz * dz < 100 and o.y1 > p.y - 1 and o.y0 < p.y + 2.5
+    local gap = near and clipGap(car, o) or math.huge
+    if gap < CLIP_EXIT then
+      o.pass = o.pass or { dmin = math.huge, touched = false }
+      if gap <= TOUCH_GAP and not o.pass.touched then
+        o.pass.touched = true
+        if drift.live then loseChain('HIT OBJECT') end
+      end
+      if drifting then o.pass.dmin = math.min(o.pass.dmin, gap) end
+    elseif o.pass then
+      finishPass(o)
+    end
+  end
+end
+
+local function updateDrift(car, dt)
+  drift.popT = math.max(0, drift.popT - dt)
+  if not driftOn() then resetChain(); return end
+  if drift.objs == nil then
+    resolveClipObjects()
+    local ok, sz = pcall(function () return car.aabbSize end)
+    if ok and sz and (sz.x or 0) > 1 and (sz.z or 0) > 2 then drift.halfW, drift.halfL = sz.x * 0.5, sz.z * 0.5 end
+  end
+  local kmh = car.speedKmh or 0
+  drift.clock = drift.clock + dt
+  local h = drift.hist
+  h[#h + 1] = { t = drift.clock, v = kmh }
+  while #h > 1 and drift.clock - h[1].t > CRASH_WINDOW do table.remove(h, 1) end
+  local crashed = h[1].v - kmh > CRASH_KMH
+
+  drift.angle = driftAngle(car)
+  local drifting = drift.angle > DRIFT_MIN_ANGLE and drift.angle <= DRIFT_SPIN_ANGLE and kmh > DRIFT_MIN_KMH
+  if drift.live and crashed then
+    loseChain('CHAIN LOST')
+  elseif drift.live and drift.angle > DRIFT_SPIN_ANGLE and kmh > 10 then
+    loseChain('SPUN OUT')
+  elseif drifting then
+    drift.live, drift.calm = true, 0
+    drift.chain = drift.chain + kmh * math.min(drift.angle, DRIFT_FULL_ANGLE) / DRIFT_FULL_ANGLE * drift.mult * DRIFT_PTS_RATE * dt
+  elseif drift.live then
+    drift.calm = drift.calm + dt
+    if drift.calm >= DRIFT_BANK_TIME then bankChain() end
+  end
+  updateClips(car, drifting and drift.live)
+end
+
 local draw = {}
 
 local function shiftColor()
@@ -1148,6 +1357,49 @@ function draw.rating(o, k, _, editing)
   end
 end
 
+-- Drift score: chain points, multiplier, angle bar, banked / best, pop-ups below
+function draw.drift(o, k, _, editing)
+  local th = theme()
+  local cx = o.x + 180 * k
+  local chain = editing and drift.chain < 1 and 12430 or drift.chain
+  local mult = editing and drift.mult < 2 and 3 or drift.mult
+  local live = drift.live or editing
+  local ptsCol = live and th.text or fade(th.text, 0.45)
+  text(fmtInt(chain), 46 * k, vec2(cx + 2 * k, o.y + 30 * k), rgbm(0, 0, 0, 0.6), 0.5)
+  text(fmtInt(chain), 46 * k, vec2(cx, o.y + 28 * k), ptsCol, 0.5, live and th.glow or nil)
+
+  -- multiplier badge
+  local bw, bh = 70 * k, 26 * k
+  local b1 = vec2(cx - bw * 0.5, o.y + 54 * k)
+  D.rectF(b1, vec2(b1.x + bw, b1.y + bh), mult > 1 and COL.run or rgbm(0.35, 0.35, 0.4, 0.9), 5 * k)
+  text('x' .. mult, 22 * k, vec2(cx, b1.y + bh * 0.5), rgbm(0.06, 0.05, 0.03, 1), 0.5)
+
+  -- angle bar (fills at 90 degrees)
+  local a = editing and 35 or drift.angle
+  local x1, x2, y = o.x + 30 * k, o.x + 330 * k, o.y + 90 * k
+  D.rectF(vec2(x1, y), vec2(x2, y + 6 * k), rgbm(1, 1, 1, 0.15), 3 * k)
+  local f = clamp(a / 90, 0, 1)
+  if f > 0.005 then D.rectF(vec2(x1, y), vec2(x1 + (x2 - x1) * f, y + 6 * k), th.accent, 3 * k) end
+
+  -- banked total (this session) and best chain
+  ui.pushDWriteFont(DT_FONT_BOLD)
+  local fs = 14 * k
+  ui.dwriteDrawText('BANKED  ' .. fmtInt(drift.banked), fs, vec2(x1, o.y + 102 * k), A(th.unit))
+  local best = 'BEST  ' .. fmtInt(S.dm_best or 0)
+  ui.dwriteDrawText(best, fs, vec2(x2 - ui.measureDWriteText(best, fs).x, o.y + 102 * k), A(th.unit))
+  ui.popDWriteFont()
+
+  -- pop-up: CLIP! / PERFECT CLIP! / CHAIN BANKED / CHAIN LOST
+  if drift.popT > 0 and drift.popCol then
+    local pa = clamp(drift.popT / 0.4, 0, 1)
+    local age = DRIFT_POP_TIME - drift.popT
+    local pop = age < 0.15 and lerp(1.25, 1, age / 0.15) or 1
+    local pp = vec2(cx, o.y + 146 * k)
+    text(drift.pop, 30 * k * pop, vec2(pp.x + 2 * k, pp.y + 2 * k), rgbm(0, 0, 0, 0.6 * pa), 0.5)
+    text(drift.pop, 30 * k * pop, pp, fade(drift.popCol, pa), 0.5, th.glow and fade(drift.popCol, pa))
+  end
+end
+
 -- Drag timer panel ----------------------------------------------------------
 local mouse = vec2(0, 0)
 local clicked = false
@@ -1299,6 +1551,7 @@ end
 local drag = nil   -- { id, mode = 'move'|'size', startMouse, startX, startY, startS }
 
 local function moduleH(m) return m.id == 'drag' and dragHeight() or m.h end
+local function moduleShown(m) return S['on_' .. m.id] and (m.id ~= 'drift' or driftOn()) end
 
 local function moduleRect(m, screen)
   local base = screen.y / 1080
@@ -1325,7 +1578,7 @@ local function handleEdit(screen)
 
   for i = #MODULES, 1, -1 do
     local m = MODULES[i]
-    if S['on_' .. m.id] then
+    if moduleShown(m) then
       local o, _, p2 = moduleRect(m, screen)
       if mouse.x >= o.x and mouse.x <= p2.x and mouse.y >= o.y and mouse.y <= p2.y then
         local wheel = ui.mouseWheel()
@@ -2070,6 +2323,23 @@ local function settingsUI()
   end
   ui.separator()
 
+  ui.text('Drift mode')
+  if FORCE_DRIFT then
+    ui.text('Drift server: drift mode is always on here.')
+    ui.text('Your settings on this server are saved apart from other servers.')
+  elseif ui.checkbox('Drift mode (score, multiplier, clip combos)', S.dm_enabled) then
+    S.dm_enabled = not S.dm_enabled
+  end
+  if ui.checkbox('Drift sounds', S.dm_sounds) then
+    S.dm_sounds = not S.dm_sounds
+    if S.dm_sounds then preloadFiles(DRIFT_SOUNDS) end
+  end
+  local dv, dc = ui.slider('##driftVol', S.dm_volume * 100, 0, 100, 'Drift volume: %.0f%%')
+  if dc then S.dm_volume = dv / 100 end
+  ui.text(string.format('Clip objects on this track: %d', drift.objs and #drift.objs or 0))
+  if ui.button('Reset best chain') then S.dm_best = 0 end
+  ui.separator()
+
   ui.text('Theme: ' .. theme().name)
   for i, t in ipairs(THEMES) do
     if (i - 1) % 4 ~= 0 then ui.sameLine() end
@@ -2174,7 +2444,7 @@ local function settingsUI()
     if armed then
       -- every setting back to default; personal bests are kept (they have their own reset button)
       for key, v in pairs(defaults) do
-        if not key:find('^dtpb_') then S[key] = v end
+        if not key:find('^dtpb_') and key ~= 'dm_best' then S[key] = v end
       end
       S.layoutVer = LAYOUT_VERSION
       editMode, resetArmedUntil = false, nil
@@ -2285,6 +2555,7 @@ function script.update(dt)
   if not okDust and not loggedErr.dust then loggedErr.dust = true; ac.log('MkElite HUD: tyre dust failed: ' .. tostring(errDust)) end
   updateSoundCheck(dt)
   if STREAK_PRELOAD_PENDING then STREAK_PRELOAD_PENDING = false; preloadStreakSounds() end
+  if DRIFT_PRELOAD_PENDING then DRIFT_PRELOAD_PENDING = false; preloadFiles(DRIFT_SOUNDS) end
   updateKeys()
   local car = ac.getCar(0)
   local okWalk, errWalk = pcall(WALK.update, dt, car, isTyping())
@@ -2293,6 +2564,8 @@ function script.update(dt)
   updateShift(car, dt)
   updateBoostFx(car, dt)
   pcall(updateRace, dt)
+  local okDrift, errDrift = pcall(updateDrift, car, dt)
+  if not okDrift and not loggedErr.drift then loggedErr.drift = true; ac.log('MkElite HUD: drift failed: ' .. tostring(errDrift)) end
   gasSmooth = gasSmooth + ((car.gas or 0) - gasSmooth) * math.min(1, dt * 10)   -- ~0.1 s smoothing
   if (car.gas or 0) < STREAK_OFF_GAS then
     streak.offGas = streak.offGas + dt
@@ -2338,7 +2611,7 @@ function script.drawUI()
   HUD_A = clamp(HUD_A, 0, 1)
 
   for _, m in ipairs(MODULES) do
-    if S['on_' .. m.id] then
+    if moduleShown(m) then
       local o, k, p2 = moduleRect(m, screen)
       local ok, err = pcall(draw[m.id], o, k, car, editMode)
       if not ok and not loggedErr[m.id] then
@@ -2369,5 +2642,10 @@ if rawget(_G, '__MKHUD_TEST') then
   H.dustApi = DUST
   H.walk = WALK
   H.defaults = defaults
+  H.drift = drift
+  H.driftOn = driftOn
+  H.forceDrift = FORCE_DRIFT
+  H.clipGap = clipGap
+  H.fmtInt = fmtInt
   H.soundStatus = function () return table.concat(soundLog, ' | ') end
 end
