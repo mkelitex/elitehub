@@ -18,9 +18,11 @@ local LIFETIME_MIN   = 105     -- s, each settled grain disappears after 105-135
 local LIFETIME_MAX   = 135
 local MAX_SETTLED    = 9000    -- hard cap on settled grains (oldest are reused first)
 local MAX_FLYING     = 400     -- hard cap on airborne grains
-local BASE_RATE      = 6       -- grains/s per wheel when just driving at speed
-local SLIP_RATE      = 70      -- extra grains/s per wheel at full scrub (slides, wheelspin, lock-ups)
-local MIN_SPEED_KMH  = 15      -- below this no grains are thrown
+local BASE_RATE      = 3       -- grains/s per wheel from normal rolling (fades out with speed)
+local SLIP_RATE      = 80      -- grains/s per wheel at full scrub: launches, burnouts, wheelspin, slides
+local MIN_SPEED_KMH  = 3       -- rolling grains need this much speed; scrub (burnouts) throws even when stopped
+local FALLOFF_START  = 40      -- km/h: full output up to here ...
+local FALLOFF_END    = 220     -- ... then less and less up to here (25% left at high speed)
 local MAX_PER_FRAME  = 6       -- per wheel per frame
 local GRAVITY        = 9.81
 local FLY_MAX_LIFE   = 3.0     -- s, airborne grains always settle (or vanish) after this
@@ -76,27 +78,52 @@ local function parkedPoint(slot)
   return ((slot % 50) - 25) * 40, 0, (math.floor(slot / 50) % 50 - 25) * 40
 end
 
-local function writeGrain(vb, i, x, y, z, nx, ny, nz, r, yaw)
-  -- tangent frame around the normal
+-- Each grain is a small lumpy pebble: a flattened 6-point solid with 8 faces and rounded
+-- shading. A few random variations are made at start so no two grains look the same.
+local PEB_VERTS, PEB_FACES = 6, 8
+local PEB_IDX = { 2,4,0, 2,0,5, 2,5,1, 2,1,4, 3,0,4, 3,5,0, 3,1,5, 3,4,1 }   -- 0-based, one winding
+local AXES = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } }
+local VARIANTS = {}
+for v = 1, 8 do
+  local flat = rand(0.5, 0.7)
+  local pts = {}
+  for k = 1, PEB_VERTS do
+    local ax = AXES[k]
+    local sc = rand(0.75, 1.15)
+    local lx, ly, lz = ax[1] * sc, ax[2] * sc * flat, ax[3] * sc
+    if ax[2] == 0 then ly = ly + rand(-0.12, 0.12) else lx, lz = lx + rand(-0.15, 0.15), lz + rand(-0.15, 0.15) end
+    local nl = math.sqrt(lx * lx + (ly / flat) ^ 2 + lz * lz)
+    pts[k] = { lx, ly, lz, lx / nl, (ly / flat) / nl, lz / nl }   -- position + rounded normal
+  end
+  VARIANTS[v] = pts
+end
+
+-- writes pebble `i` into `vb` at (x,y,z), standing on a surface with normal (nx,ny,nz)
+local function writeGrain(vb, i, x, y, z, nx, ny, nz, r, yaw, var)
   local tx, ty, tz = 1, 0, 0
   if math.abs(nx) > 0.9 then tx, ty, tz = 0, 0, 1 end
   local bx, by, bz = ny * tz - nz * ty, nz * tx - nx * tz, nx * ty - ny * tx
   local bl = math.sqrt(bx * bx + by * by + bz * bz); bx, by, bz = bx / bl, by / bl, bz / bl
   local cx, cy, cz = by * nz - bz * ny, bz * nx - bx * nz, bx * ny - by * nx
-  local base = (i - 1) * 3
-  for k = 0, 2 do
-    local a = yaw + k * 2.0943951
-    local ca, sa = math.cos(a) * r, math.sin(a) * r
-    tmpV.pos:set(x + bx * ca + cx * sa, y + by * ca + cy * sa, z + bz * ca + cz * sa)
-    tmpV.normal:set(nx, ny, nz)
-    vb:set(base + k + 1, tmpV)
+  local co, si = math.cos(yaw), math.sin(yaw)
+  local rx, ry, rz = bx * co + cx * si, by * co + cy * si, bz * co + cz * si     -- right
+  local fx, fy, fz = cx * co - bx * si, cy * co - by * si, cz * co - bz * si     -- forward
+  local pts = VARIANTS[var or 1]
+  local base = (i - 1) * PEB_VERTS
+  for k = 1, PEB_VERTS do
+    local p = pts[k]
+    tmpV.pos:set(x + (rx * p[1] + nx * p[2] + fx * p[3]) * r,
+                 y + (ry * p[1] + ny * p[2] + fy * p[3]) * r,
+                 z + (rz * p[1] + nz * p[2] + fz * p[3]) * r)
+    tmpV.normal:set(rx * p[4] + nx * p[5] + fx * p[6], ry * p[4] + ny * p[5] + fy * p[6], rz * p[4] + nz * p[5] + fz * p[6])
+    vb:set(base + k, tmpV)
   end
 end
 
 local function parkGrain(vb, i, slotForSpread)
   local px, py, pz = parkedPoint(slotForSpread)
-  local base = (i - 1) * 3
-  for k = 1, 3 do
+  local base = (i - 1) * PEB_VERTS
+  for k = 1, PEB_VERTS do
     tmpV.pos:set(px, py, pz)
     tmpV.normal:set(0, 1, 0)
     vb:set(base + k, tmpV)
@@ -115,17 +142,21 @@ local function buildMeshes()
   local function make(name, grains, slotOffset)
     -- two separate buffers: createMesh takes ownership of the first, the second is the one we
     -- keep editing and hand to alterVertices (VertexBuffer has no clone())
-    local vb = ac.VertexBuffer(grains * 3)
-    local live = ac.VertexBuffer(grains * 3)
-    -- each grain is drawn from both sides (two windings of the same 3 vertices), so it can't be
-    -- hidden by back-face culling whichever way the triangle ends up facing
-    local ib = ac.IndicesBuffer(grains * 6)
+    local vb = ac.VertexBuffer(grains * PEB_VERTS)
+    local live = ac.VertexBuffer(grains * PEB_VERTS)
+    -- faces in both windings so pebbles never vanish to back-face culling
+    local per = #PEB_IDX * 2
+    local ib = ac.IndicesBuffer(grains * per)
     for i = 1, grains do
       parkGrain(vb, i, slotOffset + i)
       parkGrain(live, i, slotOffset + i)
-      local v, o = (i - 1) * 3, (i - 1) * 6
-      ib:set(o + 1, v); ib:set(o + 2, v + 1); ib:set(o + 3, v + 2)
-      ib:set(o + 4, v); ib:set(o + 5, v + 2); ib:set(o + 6, v + 1)
+      local v, o = (i - 1) * PEB_VERTS, (i - 1) * per
+      for t = 1, #PEB_IDX, 3 do
+        local a1, b1, c1 = PEB_IDX[t], PEB_IDX[t + 1], PEB_IDX[t + 2]
+        ib:set(o + 1, v + a1); ib:set(o + 2, v + b1); ib:set(o + 3, v + c1)
+        ib:set(o + 4, v + a1); ib:set(o + 5, v + c1); ib:set(o + 6, v + b1)
+        o = o + 6
+      end
     end
     local m = root:createMesh(name, name .. '_mat', vb, ib, false)
     if not m then error('createMesh returned nothing for ' .. name) end
@@ -157,12 +188,13 @@ local function settle(f, gx, gy, gz, nx, ny, nz)
   local slot = ringHead
   ringHead = ringHead % MAX_SETTLED + 1
   if not settled[slot] then settledCount = settledCount + 1 end
-  settled[slot] = { x = gx + nx * LIFT, y = gy + ny * LIFT, z = gz + nz * LIFT, nx = nx, ny = ny, nz = nz,
-                    r = f.r, yaw = f.yaw, die = clock + rand(LIFETIME_MIN, LIFETIME_MAX) }
+  local lift = LIFT + f.r * 0.45                       -- pebble rests on the asphalt, not half sunk in
+  settled[slot] = { x = gx + nx * lift, y = gy + ny * lift, z = gz + nz * lift, nx = nx, ny = ny, nz = nz,
+                    r = f.r, yaw = f.yaw, var = f.var, die = clock + rand(LIFETIME_MIN, LIFETIME_MAX) }
   if meshesOk then
     local ch, i = chunkOf(slot)
     local g = settled[slot]
-    writeGrain(ch.vb, i, g.x, g.y, g.z, g.nx, g.ny, g.nz, g.r, g.yaw)
+    writeGrain(ch.vb, i, g.x, g.y, g.z, g.nx, g.ny, g.nz, g.r, g.yaw, g.var)
     ch.dirty = true
   end
 end
@@ -211,35 +243,41 @@ end
 
 local function emitFromCar(ci, car, dt, camPos)
   if not car or (car.isActive == false) or (car.isConnected == false) then return end
+  if car.isInPitlane then return end
   local speed = car.speedKmh or 0
-  if speed < MIN_SPEED_KMH or car.isInPitlane then return end
   if camPos then
     local d = car.position - camPos
     if d:lengthSquared() > EMIT_RANGE_M * EMIT_RANGE_M then return end
   end
   local wheels = car.wheels
   if not wheels then noteError('wheel data', 'car.wheels is missing'); return end
-  local speedK = clamp(speed / 150, 0, 1)
+  -- the faster you go, the less each tyre throws; launches and burnouts throw the most
+  local falloff = 1 - 0.75 * clamp((speed - FALLOFF_START) / (FALLOFF_END - FALLOFF_START), 0, 1)
+  local rolling = speed >= MIN_SPEED_KMH and math.min(1, speed / 40) or 0
   local vx, vy, vz = car.velocity and car.velocity.x or 0, car.velocity and car.velocity.y or 0, car.velocity and car.velocity.z or 0
+  local lx, lz = car.look and car.look.x or 0, car.look and car.look.z or 0
   for wi = 0, 3 do
     local ok, w = pcall(function () return wheels[wi] end)
     if not ok then noteError('wheel data', w) end
     if ok and w and not w.contactPoint then noteError('wheel data', 'wheel has no contactPoint') end
     if ok and w and w.contactPoint then
-      local rate = (BASE_RATE * speedK + SLIP_RATE * wheelScrub(w) * speedK) * S.density
+      local scrub = wheelScrub(w)
+      local rate = (BASE_RATE * rolling + SLIP_RATE * scrub) * falloff * S.density
       local key = ci * 4 + wi
       local acc = (emitAcc[key] or 0) + rate * dt
       local n = math.min(math.floor(acc), MAX_PER_FRAME)
       emitAcc[key] = acc - math.floor(acc)
       local cp = w.contactPoint
+      local kick = clamp(scrub, 0, 1.5)                     -- spinning tyre flings grains backwards
       for _ = 1, n do
         if #flying >= MAX_FLYING then break end
-        -- thrown back off the tyre and up, keeping part of the car's speed, with a little scatter
-        local up = rand(0.6, 2.4)
+        local back = rand(1.5, 5) * kick
         flying[#flying + 1] = {
           x = cp.x + rand(-0.08, 0.08), y = cp.y + 0.03, z = cp.z + rand(-0.08, 0.08),
-          vx = vx * rand(0.55, 0.85) + rand(-1.2, 1.2), vy = up, vz = vz * rand(0.55, 0.85) + rand(-1.2, 1.2),
-          gy = cp.y, r = rand(GRAIN_MIN_R, GRAIN_MAX_R) * S.size, age = 0, yaw = rand(0, 6.283), spin = rand(-20, 20),
+          vx = vx * rand(0.55, 0.85) - lx * back + rand(-1.2, 1.2), vy = rand(0.6, 2.4) + kick * rand(0, 1.2),
+          vz = vz * rand(0.55, 0.85) - lz * back + rand(-1.2, 1.2),
+          gy = cp.y, r = rand(GRAIN_MIN_R, GRAIN_MAX_R) * S.size, age = 0, yaw = rand(0, 6.283),
+          spin = rand(-20, 20), tumble = rand(0, 6.283), tumbleRate = rand(-25, 25), var = math.random(1, #VARIANTS),
         }
         stats.emitted = stats.emitted + 1
       end
@@ -256,6 +294,7 @@ local function updateFlying(dt)
     f.vx, f.vz = f.vx * drag, f.vz * drag
     f.x, f.y, f.z = f.x + f.vx * dt, f.y + f.vy * dt, f.z + f.vz * dt
     f.yaw = f.yaw + f.spin * dt
+    f.tumble = f.tumble + f.tumbleRate * dt
     if f.y <= f.gy or f.age > FLY_MAX_LIFE then
       -- one raycast at landing for the real ground height and slope
       rayFrom:set(f.x, f.gy + 0.6, f.z)
@@ -286,7 +325,10 @@ local function uploadMeshes(dt)
   -- airborne grains move every frame
   for i = 1, MAX_FLYING do
     local f = flying[i]
-    if f then writeGrain(flyVB, i, f.x, f.y, f.z, 0, 1, 0, f.r, f.yaw) else parkGrain(flyVB, i, 77777 + i) end
+    if f then
+      local ux, uy, uz = math.sin(f.tumble), math.cos(f.tumble), 0   -- tumbling in the air
+      writeGrain(flyVB, i, f.x, f.y, f.z, ux, uy, uz, f.r, f.yaw, f.var)
+    else parkGrain(flyVB, i, 77777 + i) end
   end
   pcall(function () flyMesh:alterVertices(flyVB) end)
 end
