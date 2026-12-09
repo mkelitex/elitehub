@@ -1,0 +1,2299 @@
+-- =========================
+-- Drag Tree Sequencer
+-- Server-time synchronized
+--
+-- Revised version:
+--   - Removes all server chat messages
+--   - Keeps synchronized tree sequence and mesh rendering
+--   - Keeps staging, false-start and reaction-time detection
+--   - Locks the staged driver to the lane when GREEN begins
+--   - Detects the 1/4-mile finish at X = 430.25
+--   - Publishes race data using ac.store()
+--   - Calculates winners independently for:
+--       Pair 1: P1L vs P1R
+--       Pair 2: P2L vs P2R
+--   - Publishes debug values for testing
+-- =========================
+
+
+-- =========================
+-- MESH MAP
+-- =========================
+
+local TreeMeshes = {
+  P1L = {
+    PRESTAGE = ac.findMeshes("{Lane1_l1}"),
+    STAGE    = ac.findMeshes("{Lane1_l2}"),
+    AMBER1   = ac.findMeshes("{Lane1_l3}"),
+    AMBER2   = ac.findMeshes("{Lane1_l4}"),
+    AMBER3   = ac.findMeshes("{Lane1_l5}"),
+    GREEN    = ac.findMeshes("{Lane1_l6}"),
+    RED      = ac.findMeshes("{Lane1_l7}")
+  },
+
+  P1R = {
+    PRESTAGE = ac.findMeshes("{Lane2_l1}"),
+    STAGE    = ac.findMeshes("{Lane2_l2}"),
+    AMBER1   = ac.findMeshes("{Lane2_l3}"),
+    AMBER2   = ac.findMeshes("{Lane2_l4}"),
+    AMBER3   = ac.findMeshes("{Lane2_l5}"),
+    GREEN    = ac.findMeshes("{Lane2_l6}"),
+    RED      = ac.findMeshes("{Lane2_l7}")
+  },
+
+  P2L = {
+    PRESTAGE = ac.findMeshes("{Lane3_l1}"),
+    STAGE    = ac.findMeshes("{Lane3_l2}"),
+    AMBER1   = ac.findMeshes("{Lane3_l3}"),
+    AMBER2   = ac.findMeshes("{Lane3_l4}"),
+    AMBER3   = ac.findMeshes("{Lane3_l5}"),
+    GREEN    = ac.findMeshes("{Lane3_l6}"),
+    RED      = ac.findMeshes("{Lane3_l7}")
+  },
+
+  P2R = {
+    PRESTAGE = ac.findMeshes("{Lane4_l1}"),
+    STAGE    = ac.findMeshes("{Lane4_l2}"),
+    AMBER1   = ac.findMeshes("{Lane4_l3}"),
+    AMBER2   = ac.findMeshes("{Lane4_l4}"),
+    AMBER3   = ac.findMeshes("{Lane4_l5}"),
+    GREEN    = ac.findMeshes("{Lane4_l6}"),
+    RED      = ac.findMeshes("{Lane4_l7}")
+  }
+}
+
+
+-- =========================
+-- COLORS
+-- =========================
+
+local COLOR_OFF   = rgb(0, 0, 0)
+local COLOR_WHITE = rgb(12, 12, 12)
+local COLOR_AMBER = rgb(14, 6, 0)
+local COLOR_GREEN = rgb(0, 13, 0)
+local COLOR_RED   = rgb(13, 0, 0)
+
+
+-- =========================
+-- TREE TIMING
+-- All values are milliseconds
+-- =========================
+
+local DUR_PRESTAGE = 2000
+local DUR_STAGE    = 2000
+local DUR_AMBER1   = 200
+local DUR_AMBER2   = 200
+local DUR_AMBER3   = 200
+local DUR_GREEN    = 5000
+local DUR_RED      = 5000
+
+local DUR_GAP_AFTER_RED = 0
+
+
+-- =========================
+-- LATCH CONFIGURATION
+-- =========================
+
+local LATCH = {
+  PRESTAGE = true,
+  STAGE    = true,
+  AMBER1   = false,
+  AMBER2   = false,
+  AMBER3   = false
+}
+
+local CLEAR_LATCH_ON_ENTER_GAP = true
+local CLEAR_LATCH_ON_WRAP      = true
+local CLEAR_LATCH_ON_ENTER_RED = true
+
+
+-- =========================
+-- POST-CYCLE EFFECT
+-- =========================
+
+local EFFECT_ENABLED         = true
+local EFFECT_MODE            = "BLINK_ALL"
+local EFFECT_DURATION_MS     = 2000
+local EFFECT_RATE_MS         = 150
+local EFFECT_RESPECT_LATCHES = false
+
+
+-- =========================
+-- SERVER TIME ALIGNMENT
+-- =========================
+
+local ALIGN_TO_GRID_MS = 0
+
+
+-- =========================
+-- TRACK GEOMETRY
+-- =========================
+
+-- Stage beam
+local STAGE_X = 28.137
+
+-- Physical 1/4-mile finish position
+--
+-- 430.25 - 28.137 = 402.113 metres
+--
+-- This is slightly shorter than exactly 402.336 metres,
+-- but it matches the physical finish position found on the track.
+local FINISH_X = 430.25
+
+local APPROACH_WINDOW_M = 25.0
+local LANE_HALF_WIDTH_Z = 4.50
+
+
+-- =========================
+-- STAGING CONFIGURATION
+-- =========================
+
+local STAGE_EPS_X          = 0.02
+local STAGED_DX_MAX        = 0.35
+local STAGED_OVER_ALLOW    = 0.05
+local STAGED_SPEED_MAX_KMH = 2.0
+local STAGED_HOLD_S        = 0.10
+
+
+-- =========================
+-- FALSE START CONFIGURATION
+-- =========================
+
+local FS_SPEED_THR_KMH = 5.0
+local FS_DIST_THR_M    = 0.10
+local FS_DEBOUNCE_S    = 0.04
+
+
+-- =========================
+-- REACTION TIME CONFIGURATION
+-- =========================
+
+local RT_ENABLED      = true
+local RT_MOVE_THR_KMH = 3.0
+local RT_MIN_DIST_M   = 0.02
+local RT_DEBOUNCE_S   = 0.02
+local RT_MAX_WINDOW_S = 5.0
+
+
+-- =========================
+-- LANES
+-- =========================
+
+local LANES = {
+  P1L = {
+    number  = 1,
+    label   = "L1",
+    pair    = 1,
+    centerZ = -15.77
+  },
+
+  P1R = {
+    number  = 2,
+    label   = "L2",
+    pair    = 1,
+    centerZ = -6.36
+  },
+
+  P2L = {
+    number  = 3,
+    label   = "L3",
+    pair    = 2,
+    centerZ = 3.25
+  },
+
+  P2R = {
+    number  = 4,
+    label   = "L4",
+    pair    = 2,
+    centerZ = 12.50
+  }
+}
+
+
+-- =========================
+-- FOUR-LANE RACE ORDER
+-- =========================
+local RACE_LANES = {
+  "P1L",
+  "P1R",
+  "P2L",
+  "P2R"
+}
+
+-- =========================
+-- RACE DATA CONTRACT
+--
+-- Numeric values are used so the client can read everything
+-- through ac.load() without parsing strings or tables.
+--
+-- Increment RACE_DATA_VERSION if the published store contract
+-- changes in a way that requires a newer MyDragyPro client.
+-- =========================
+
+local RACE_DATA_VERSION = 2
+
+--------------------------------------------------
+-- SERVER RACE HISTORY
+--
+-- Stores the most recent 10 completed race cycles.
+-- Index 1 is always the newest completed race.
+--------------------------------------------------
+local RACE_HISTORY_MAX = 10
+
+-- Exact tree state codes published to MyDragyPro.
+-- Do not rely only on server_timer because AMBER3 and GREEN
+-- both use timer value 0, while EFFECT and GAP can both use 5.
+local TREE_STATE_CODE = {
+  UNKNOWN  = 0,
+  PRESTAGE = 1,
+  STAGE    = 2,
+  AMBER1   = 3,
+  AMBER2   = 4,
+  AMBER3   = 5,
+  GREEN    = 6,
+  RED      = 7,
+  EFFECT   = 8,
+  GAP      = 9
+}
+
+-- Overall race phase codes intended for simpler widget logic.
+--
+-- WAITING:
+--   A new cycle exists but no lane has staged.
+--
+-- STAGING:
+--   At least one lane has staged and GREEN has not started.
+--
+-- RACING:
+--   GREEN has started and at least one pair is active.
+--
+-- RESULTS:
+--   At least one active pair has completed.
+--
+-- POST:
+--   RED, EFFECT or GAP is active without a completed result.
+local RACE_PHASE_CODE = {
+  WAITING = 0,
+  STAGING = 1,
+  RACING  = 2,
+  RESULTS = 3,
+  POST    = 4
+}
+
+-- Runtime tree information updated every server frame.
+-- These values allow publishAllStores() to be called safely
+-- from resetRace(), beginRace(), and the normal update loop.
+local publishedTreeStateCode = TREE_STATE_CODE.UNKNOWN
+local publishedTreeElapsedMs = 0
+local publishedTreeDurationMs = 0
+local publishedServerTimeMs = 0
+
+-- =========================
+-- INTERNAL STATE
+-- =========================
+
+local laneState = {}
+
+--------------------------------------------------
+-- One result for the complete four-lane track
+--------------------------------------------------
+local raceResult = {
+  active           = false,
+  complete         = false,
+  participantCount = 0,
+  completedCount   = 0,
+  winnerLane       = 0,
+  winnerIndex      = -1,
+  winnerFinishMs   = nil,
+  marginMs         = -1
+}
+
+--------------------------------------------------
+-- Last completed four-lane result
+--
+-- This record is never cleared by resetRace().
+-- It remains available until another race completes
+-- or the server-side script is restarted.
+--------------------------------------------------
+local lastRaceResult = {
+  available        = false,
+  cycle            = -1,
+  participantCount = 0,
+  completedCount   = 0,
+  winnerLane       = 0,
+  winnerIndex      = -1,
+  winnerFinishMs   = -1,
+  marginMs         = -1,
+
+  lanes = {
+    P1L = nil,
+    P1R = nil,
+    P2L = nil,
+    P2R = nil
+  }
+}
+
+--------------------------------------------------
+-- Rolling server-side history
+--
+-- Newest completed race is stored at index 1.
+--------------------------------------------------
+local raceHistory = {}
+
+--------------------------------------------------
+-- Prevent the same race cycle from being stored
+-- more than once.
+--------------------------------------------------
+local capturedRaceCycles = {}
+
+--------------------------------------------------
+-- History stores only need republishing when the
+-- history changes.
+--------------------------------------------------
+local raceHistoryDirty = true
+
+local goTimeMs = nil
+local raceCycle = 0
+local debugTimer = 0.0
+
+
+-- =========================
+-- GENERAL HELPERS
+-- =========================
+
+local function nowMs()
+  local sim = ac.getSim and ac.getSim()
+  return (sim and sim.currentServerTime) or 0
+end
+
+
+local function driverName(index)
+  -- nil and negative indexes mean no valid driver.
+  if index == nil or index < 0 then
+    return "---"
+  end
+
+  local ok, name = pcall(function()
+    return ac.getDriverName and ac.getDriverName(index) or nil
+  end)
+
+  if ok and name and name ~= "" then
+    return name
+  end
+
+  return "#" .. tostring(index)
+end
+
+
+local function validCar(car)
+  if not car or not car.position then
+    return false
+  end
+
+  if car.isActive ~= nil and car.isActive ~= true then
+    return false
+  end
+
+  if car.isConnected ~= nil and car.isConnected ~= true then
+    return false
+  end
+
+  return true
+end
+
+
+local function carInLane(laneKey, position)
+  local lane = LANES[laneKey]
+
+  if not lane or not position then
+    return false
+  end
+
+  return math.abs(
+    (position.z or 0) - (lane.centerZ or 0)
+  ) <= LANE_HALF_WIDTH_Z
+end
+
+
+local function laneStoreKey(laneKey, valueName)
+  return "lane_" .. tostring(laneKey) .. "_" .. tostring(valueName)
+end
+
+
+local function pairStoreKey(pairNumber, valueName)
+  return "race_pair" .. tostring(pairNumber) .. "_" .. tostring(valueName)
+end
+
+-- =========================
+-- RACE DATA HELPERS
+-- =========================
+
+local function getRacePhaseCode()
+  local anyStaged = false
+  local anyLockedRunner = false
+  local anyFinished = false
+
+
+  --------------------------------------------------
+  -- Inspect all four lanes
+  --------------------------------------------------
+
+  for _, state in pairs(laneState) do
+    if state then
+      if state.staged then
+        anyStaged = true
+      end
+
+      -- A locked staged driver belongs to the current pass.
+      if state.staged and state.lockedOwner ~= nil then
+        anyLockedRunner = true
+      end
+
+      -- Supports both solo and head-to-head results.
+      if state.finished then
+        anyFinished = true
+      end
+    end
+  end
+
+
+
+  --------------------------------------------------
+  -- Result priority
+  --
+  -- A completed pair or any completed solo pass
+  -- puts the widget into its results state.
+  --------------------------------------------------
+
+  if raceResult.complete or anyFinished then
+    return RACE_PHASE_CODE.RESULTS
+  end
+
+  --------------------------------------------------
+  -- Racing
+  --
+  -- Keep RACING active through RED/EFFECT if a
+  -- staged driver is still completing the pass.
+  --
+  -- This matters because a quarter-mile pass can
+  -- take longer than the five-second GREEN state.
+  --------------------------------------------------
+
+  if goTimeMs ~= nil
+    and (raceResult.active or anyLockedRunner)
+  then
+    return RACE_PHASE_CODE.RACING
+  end
+
+  --------------------------------------------------
+  -- Staging
+  --------------------------------------------------
+
+  if goTimeMs == nil and anyStaged then
+    return RACE_PHASE_CODE.STAGING
+  end
+
+  --------------------------------------------------
+  -- Post-cycle
+  --------------------------------------------------
+
+  if publishedTreeStateCode == TREE_STATE_CODE.RED
+    or publishedTreeStateCode == TREE_STATE_CODE.EFFECT
+    or publishedTreeStateCode == TREE_STATE_CODE.GAP
+  then
+    return RACE_PHASE_CODE.POST
+  end
+
+  --------------------------------------------------
+  -- Waiting for a racer to stage
+  --------------------------------------------------
+
+  return RACE_PHASE_CODE.WAITING
+end
+
+
+local function publishRaceDataHeader()
+  ac.store(
+    "race_data_version",
+    RACE_DATA_VERSION
+  )
+
+  ac.store(
+    "race_data_available",
+    1
+  )
+
+  ac.store(
+    "race_server_time_ms",
+    publishedServerTimeMs or 0
+  )
+
+  ac.store(
+    "race_tree_state",
+    publishedTreeStateCode or TREE_STATE_CODE.UNKNOWN
+  )
+
+  ac.store(
+    "race_tree_state_elapsed_ms",
+    publishedTreeElapsedMs or 0
+  )
+
+  ac.store(
+    "race_tree_state_duration_ms",
+    publishedTreeDurationMs or 0
+  )
+
+  ac.store(
+    "race_phase",
+    getRacePhaseCode()
+  )
+
+  ac.store(
+    "race_distance_m",
+    FINISH_X - STAGE_X
+  )
+
+  ac.store(
+    "race_stage_x",
+    STAGE_X
+  )
+
+  ac.store(
+    "race_finish_x",
+    FINISH_X
+  )
+
+  ac.store(
+    "race_lane_count",
+    4
+  )
+
+  --------------------------------------------------
+  -- Version 2 uses one track-wide four-lane result
+  --------------------------------------------------
+  ac.store(
+    "race_pair_count",
+    0
+  )
+
+  ac.store(
+    "race_result_mode",
+    4
+  )
+end
+
+-- =========================
+-- MESH HELPERS
+-- =========================
+
+local function setEmissive(target, color)
+  if not target then
+    return
+  end
+
+  if type(target) == "table" then
+    for i = 1, #target do
+      local mesh = target[i]
+
+      if mesh and mesh.setMaterialProperty then
+        mesh:setMaterialProperty("ksEmissive", color)
+      end
+    end
+  else
+    if target.setMaterialProperty then
+      target:setMaterialProperty("ksEmissive", color)
+    end
+  end
+end
+
+
+local function setLaneAllOff(lane)
+  setEmissive(lane.PRESTAGE, COLOR_OFF)
+  setEmissive(lane.STAGE,    COLOR_OFF)
+  setEmissive(lane.AMBER1,   COLOR_OFF)
+  setEmissive(lane.AMBER2,   COLOR_OFF)
+  setEmissive(lane.AMBER3,   COLOR_OFF)
+  setEmissive(lane.GREEN,    COLOR_OFF)
+  setEmissive(lane.RED,      COLOR_OFF)
+end
+
+
+-- =========================
+-- LATCH STATE
+-- =========================
+
+local latched = {
+  PRESTAGE = false,
+  STAGE    = false,
+  AMBER1   = false,
+  AMBER2   = false,
+  AMBER3   = false
+}
+
+
+local function applyLatched(lane)
+  if latched.PRESTAGE then
+    setEmissive(lane.PRESTAGE, COLOR_WHITE)
+  end
+
+  if latched.STAGE then
+    setEmissive(lane.STAGE, COLOR_WHITE)
+  end
+
+  if latched.AMBER1 then
+    setEmissive(lane.AMBER1, COLOR_AMBER)
+  end
+
+  if latched.AMBER2 then
+    setEmissive(lane.AMBER2, COLOR_AMBER)
+  end
+
+  if latched.AMBER3 then
+    setEmissive(lane.AMBER3, COLOR_AMBER)
+  end
+end
+
+
+local function clearLatches()
+  latched.PRESTAGE = false
+  latched.STAGE    = false
+  latched.AMBER1   = false
+  latched.AMBER2   = false
+  latched.AMBER3   = false
+end
+
+
+-- =========================
+-- EFFECT RENDERER
+-- =========================
+
+local function renderEffectAt(mode, timeMs, respectLatches)
+  for _, lane in pairs(TreeMeshes) do
+    setLaneAllOff(lane)
+
+    if respectLatches then
+      applyLatched(lane)
+    end
+
+    if mode == "BLINK_ALL" then
+      local phase = math.floor(timeMs / EFFECT_RATE_MS) % 2
+
+      if phase == 0 then
+        setEmissive(lane.PRESTAGE, COLOR_WHITE)
+        setEmissive(lane.STAGE,    COLOR_WHITE)
+        setEmissive(lane.AMBER1,   COLOR_AMBER)
+        setEmissive(lane.AMBER2,   COLOR_AMBER)
+        setEmissive(lane.AMBER3,   COLOR_AMBER)
+        setEmissive(lane.GREEN,    COLOR_GREEN)
+        setEmissive(lane.RED,      COLOR_RED)
+      end
+
+    elseif mode == "CHASE_AMBERS" then
+      local step = (math.floor(timeMs / EFFECT_RATE_MS) % 3) + 1
+
+      if step == 1 then
+        setEmissive(lane.AMBER1, COLOR_AMBER)
+
+      elseif step == 2 then
+        setEmissive(lane.AMBER2, COLOR_AMBER)
+
+      else
+        setEmissive(lane.AMBER3, COLOR_AMBER)
+      end
+
+    elseif mode == "STROBE_RED" then
+      local phase = math.floor(timeMs / EFFECT_RATE_MS) % 2
+
+      if phase == 0 then
+        setEmissive(lane.RED, COLOR_RED)
+      end
+    end
+  end
+end
+
+
+-- =========================
+-- STORE HELPERS
+-- =========================
+
+local function publishLaneStores(laneKey)
+  local state = laneState[laneKey]
+  local lane = LANES[laneKey]
+
+  if not state or not lane then
+    return
+  end
+
+  local publishedOwner =
+    state.lockedOwner
+    or state.owner
+    or -1
+
+  -- Static lane metadata.
+  ac.store(
+    laneStoreKey(laneKey, "lane_number"),
+    lane.number or 0
+  )
+
+  ac.store(
+    laneStoreKey(laneKey, "pair"),
+    lane.pair or 0
+  )
+
+  -- Current or locked car index.
+  --
+  -- Before GREEN this is the current detected lane owner.
+  -- After GREEN the locked owner takes priority so another car
+  -- cannot replace the racer while the pass is active.
+  ac.store(
+    laneStoreKey(laneKey, "owner"),
+    publishedOwner
+  )
+
+  -- A valid car is currently associated with the lane.
+  ac.store(
+    laneStoreKey(laneKey, "occupied"),
+    publishedOwner >= 0 and 1 or 0
+  )
+
+  -- The lane owner was locked when GREEN began.
+  ac.store(
+    laneStoreKey(laneKey, "locked"),
+    state.lockedOwner ~= nil and 1 or 0
+  )
+
+  ac.store(
+    laneStoreKey(laneKey, "staged"),
+    state.staged and 1 or 0
+  )
+
+  ac.store(
+    laneStoreKey(laneKey, "false_start"),
+    state.falseStart and 1 or 0
+  )
+
+  -- Legacy false-start store retained for compatibility.
+  ac.store(
+    "fs_" .. tostring(laneKey),
+    state.falseStart and 1 or 0
+  )
+
+  ac.store(
+    laneStoreKey(laneKey, "rt_captured"),
+    state.rtCaptured and 1 or 0
+  )
+
+  ac.store(
+    laneStoreKey(laneKey, "rt"),
+    state.rtValue or -1
+  )
+
+  ac.store(
+    laneStoreKey(laneKey, "green_time_ms"),
+    state.greenTimeMs or -1
+  )
+
+  ac.store(
+    laneStoreKey(laneKey, "launch_time_ms"),
+    state.launchTimeMs or -1
+  )
+
+  ac.store(
+    laneStoreKey(laneKey, "finished"),
+    state.finished and 1 or 0
+  )
+
+  ac.store(
+    laneStoreKey(laneKey, "finish_time_ms"),
+    state.finishTimeMs or -1
+  )
+
+  -- GREEN-to-finish time.
+  -- This includes reaction time and represents physical stripe time.
+  ac.store(
+    laneStoreKey(laneKey, "et"),
+    state.et or -1
+  )
+
+  -- Launch-to-finish time.
+  -- This excludes reaction time and is the racing ET displayed
+  -- as the primary ET value in MyDragyPro.
+  ac.store(
+    laneStoreKey(laneKey, "true_et"),
+    state.trueET or -1
+  )
+
+  ac.store(
+    laneStoreKey(laneKey, "finish_x"),
+    state.finishX or -1
+  )
+end
+
+
+-- =========================
+-- FOUR-LANE RESULT STORES
+-- =========================
+local function publishRaceResultStores()
+  ac.store(
+    "race_active",
+    raceResult.active and 1 or 0
+  )
+
+  ac.store(
+    "race_complete",
+    raceResult.complete and 1 or 0
+  )
+
+  ac.store(
+    "race_participant_count",
+    raceResult.participantCount or 0
+  )
+
+  ac.store(
+    "race_completed_count",
+    raceResult.completedCount or 0
+  )
+
+  ac.store(
+    "race_winner_lane",
+    raceResult.winnerLane or 0
+  )
+
+  ac.store(
+    "race_winner_index",
+    raceResult.winnerIndex or -1
+  )
+
+  ac.store(
+    "race_winner_finish_ms",
+    raceResult.winnerFinishMs or -1
+  )
+
+  ac.store(
+    "race_margin_ms",
+    raceResult.marginMs or -1
+  )
+
+  ac.store(
+    "race_result_cycle",
+    raceCycle
+  )
+end
+
+local function publishLastRaceResultStores()
+  ac.store(
+    "last_race_available",
+    lastRaceResult.available and 1 or 0
+  )
+
+  ac.store(
+    "last_race_cycle",
+    lastRaceResult.cycle or -1
+  )
+
+  ac.store(
+    "last_race_participant_count",
+    lastRaceResult.participantCount or 0
+  )
+
+  ac.store(
+    "last_race_completed_count",
+    lastRaceResult.completedCount or 0
+  )
+
+  ac.store(
+    "last_race_winner_lane",
+    lastRaceResult.winnerLane or 0
+  )
+
+  ac.store(
+    "last_race_winner_index",
+    lastRaceResult.winnerIndex or -1
+  )
+
+  ac.store(
+    "last_race_winner_finish_ms",
+    lastRaceResult.winnerFinishMs or -1
+  )
+
+  ac.store(
+    "last_race_margin_ms",
+    lastRaceResult.marginMs or -1
+  )
+
+  for _, laneKey in ipairs(RACE_LANES) do
+    local lane =
+      lastRaceResult.lanes[laneKey]
+      or {}
+
+    ac.store(
+      "last_lane_" .. laneKey .. "_owner",
+      lane.owner or -1
+    )
+
+    ac.store(
+      "last_lane_" .. laneKey .. "_rt",
+      lane.rt or -1
+    )
+
+    ac.store(
+      "last_lane_" .. laneKey .. "_et",
+      lane.et or -1
+    )
+
+    ac.store(
+      "last_lane_" .. laneKey .. "_true_et",
+      lane.trueET or -1
+    )
+
+    ac.store(
+      "last_lane_" .. laneKey .. "_false_start",
+      lane.falseStart and 1 or 0
+    )
+  end
+end
+
+--------------------------------------------------
+-- Publish rolling history stores
+--
+-- Store naming:
+--
+-- race_history_count
+--
+-- race_history_1_cycle
+-- race_history_1_winner_lane
+-- race_history_1_winner_index
+-- race_history_1_margin_ms
+--
+-- race_history_1_P1L_owner
+-- race_history_1_P1L_rt
+-- race_history_1_P1L_et
+-- race_history_1_P1L_true_et
+-- race_history_1_P1L_false_start
+--
+-- The same pattern continues through slot 10.
+--------------------------------------------------
+local function publishRaceHistoryStores()
+  if not raceHistoryDirty then
+    return
+  end
+
+  ac.store(
+    "race_history_max",
+    RACE_HISTORY_MAX
+  )
+
+  ac.store(
+    "race_history_count",
+    #raceHistory
+  )
+
+  --------------------------------------------------
+  -- Publish every slot, including unused slots.
+  --
+  -- Publishing defaults prevents stale values from
+  -- remaining after a server script reload.
+  --------------------------------------------------
+  for historyIndex = 1, RACE_HISTORY_MAX do
+    local entry = raceHistory[historyIndex]
+    local prefix =
+      "race_history_" .. tostring(historyIndex)
+
+    ac.store(
+      prefix .. "_available",
+      entry and 1 or 0
+    )
+
+    ac.store(
+      prefix .. "_cycle",
+      entry and entry.cycle or -1
+    )
+
+    ac.store(
+      prefix .. "_participant_count",
+      entry and entry.participantCount or 0
+    )
+
+    ac.store(
+      prefix .. "_completed_count",
+      entry and entry.completedCount or 0
+    )
+
+    ac.store(
+      prefix .. "_winner_lane",
+      entry and entry.winnerLane or 0
+    )
+
+    ac.store(
+      prefix .. "_winner_index",
+      entry and entry.winnerIndex or -1
+    )
+
+    ac.store(
+      prefix .. "_winner_finish_ms",
+      entry and entry.winnerFinishMs or -1
+    )
+
+    ac.store(
+      prefix .. "_margin_ms",
+      entry and entry.marginMs or -1
+    )
+
+    for _, laneKey in ipairs(RACE_LANES) do
+      local lane =
+        entry
+        and entry.lanes
+        and entry.lanes[laneKey]
+        or nil
+
+      local lanePrefix =
+        prefix .. "_" .. laneKey
+
+      ac.store(
+        lanePrefix .. "_owner",
+        lane and lane.owner or -1
+      )
+
+      ac.store(
+        lanePrefix .. "_rt",
+        lane and lane.rt or -1
+      )
+
+      ac.store(
+        lanePrefix .. "_et",
+        lane and lane.et or -1
+      )
+
+      ac.store(
+        lanePrefix .. "_true_et",
+        lane and lane.trueET or -1
+      )
+
+      ac.store(
+        lanePrefix .. "_false_start",
+        lane and lane.falseStart and 1 or 0
+      )
+    end
+  end
+
+  raceHistoryDirty = false
+end
+
+local function publishAllStores()
+  publishRaceDataHeader()
+
+  ac.store(
+    "race_cycle",
+    raceCycle
+  )
+
+  ac.store(
+    "race_go_time_ms",
+    goTimeMs or -1
+  )
+
+  --------------------------------------------------
+  -- Publish all four independent lane records
+  --------------------------------------------------
+  for laneKey, _ in pairs(LANES) do
+    publishLaneStores(laneKey)
+  end
+
+  --------------------------------------------------
+  -- Publish one track-wide live result
+  --------------------------------------------------
+  publishRaceResultStores()
+
+  --------------------------------------------------
+  -- Publish the latest persistent result
+  --------------------------------------------------
+  publishLastRaceResultStores()
+
+  --------------------------------------------------
+  -- Publish rolling 10-race history when changed
+  --------------------------------------------------
+  publishRaceHistoryStores()
+end
+
+
+-- =========================
+-- STATE RESET
+-- =========================
+
+local function resetLane(laneKey)
+  laneState[laneKey] = {
+    owner        = nil,
+    lockedOwner  = nil,
+
+    startX       = nil,
+    staged       = false,
+    stageHold    = 0.0,
+
+    falseStart   = false,
+    falseStartDebounce = 0.0,
+
+    rtActive     = false,
+    rtCaptured   = false,
+    rtValue      = nil,
+    rtDebounce   = 0.0,
+
+    greenTimeMs  = nil,
+    launchTimeMs = nil,
+
+    finished     = false,
+    finishTimeMs = nil,
+    finishX      = nil,
+    et           = nil,
+    trueET      = nil,
+  }
+end
+
+
+local function resetRaceResult()
+  raceResult.active = false
+  raceResult.complete = false
+  raceResult.participantCount = 0
+  raceResult.completedCount = 0
+  raceResult.winnerLane = 0
+  raceResult.winnerIndex = -1
+  raceResult.winnerFinishMs = nil
+  raceResult.marginMs = -1
+end
+
+
+local function resetRace()
+  raceCycle = raceCycle + 1
+  goTimeMs = nil
+
+  for laneKey, _ in pairs(LANES) do
+    resetLane(laneKey)
+  end
+
+  resetRaceResult()
+  publishAllStores()
+end
+
+
+-- Initial state
+for laneKey, _ in pairs(LANES) do
+  resetLane(laneKey)
+end
+
+resetRaceResult()
+publishAllStores()
+
+
+
+-- =========================
+-- OWNER SELECTION
+-- =========================
+
+local function selectOwnerForLane(laneKey)
+  local sim = ac.getSim and ac.getSim()
+  local carsCount = (sim and sim.carsCount) or 0
+
+  local bestIndex = nil
+  local bestMetric = 1e9
+
+  for i = 0, carsCount - 1 do
+    local car = ac.getCar and ac.getCar(i)
+
+    if validCar(car) and carInLane(laneKey, car.position) then
+      local dxBehind = STAGE_X - (car.position.x or 0)
+
+      if dxBehind >= -1.0 and dxBehind <= APPROACH_WINDOW_M then
+        local metric = math.abs(dxBehind)
+
+        if metric < bestMetric then
+          bestMetric = metric
+          bestIndex = i
+        end
+      end
+    end
+  end
+
+  return bestIndex
+end
+
+
+-- =========================
+-- TREE STATES
+-- =========================
+
+local States = {
+  {
+    timer = 4,
+    key   = "PRESTAGE",
+    dur   = DUR_PRESTAGE,
+    color = COLOR_WHITE
+  },
+
+  {
+    timer = 3,
+    key   = "STAGE",
+    dur   = DUR_STAGE,
+    color = COLOR_WHITE
+  },
+
+  {
+    timer = 2,
+    key   = "AMBER1",
+    dur   = DUR_AMBER1,
+    color = COLOR_AMBER
+  },
+
+  {
+    timer = 1,
+    key   = "AMBER2",
+    dur   = DUR_AMBER2,
+    color = COLOR_AMBER
+  },
+
+  {
+    timer = 0,
+    key   = "AMBER3",
+    dur   = DUR_AMBER3,
+    color = COLOR_AMBER
+  },
+
+  {
+    timer = 0,
+    key   = "GREEN",
+    dur   = DUR_GREEN,
+    color = COLOR_GREEN
+  },
+
+  {
+    timer = 6,
+    key   = "RED",
+    dur   = DUR_RED,
+    color = COLOR_RED
+  }
+}
+
+
+if EFFECT_ENABLED then
+  States[#States + 1] = {
+    timer = 5,
+    key   = "EFFECT",
+    dur   = EFFECT_DURATION_MS,
+    color = COLOR_OFF
+  }
+end
+
+
+if DUR_GAP_AFTER_RED > 0 then
+  States[#States + 1] = {
+    timer = 5,
+    key   = "GAP",
+    dur   = DUR_GAP_AFTER_RED,
+    color = COLOR_OFF
+  }
+end
+
+
+-- =========================
+-- STATE EDGES
+-- =========================
+
+local edges = {}
+local cycleLength = 0
+
+for i, state in ipairs(States) do
+  edges[i] = cycleLength
+  cycleLength = cycleLength + state.dur
+end
+
+if cycleLength <= 0 then
+  cycleLength = 1
+end
+
+
+local previousStateIndex = 1
+
+
+local function computePhase(timeMs)
+  if ALIGN_TO_GRID_MS and ALIGN_TO_GRID_MS > 0 then
+    local anchor = timeMs - (timeMs % ALIGN_TO_GRID_MS)
+    return (timeMs - anchor) % cycleLength
+  end
+
+  return timeMs % cycleLength
+end
+
+
+-- =========================
+-- GREEN ENTRY
+-- =========================
+
+local function beginRace(timeMs, intoStateMs)
+
+    goTimeMs = timeMs - (intoStateMs or 0)
+    ac.debug("GO_SYNC",string.format("GO=%.3f", goTimeMs))
+    for laneKey, _ in pairs(LANES) do
+        local state = laneState[laneKey]
+
+        if state then
+            state.lockedOwner = state.owner
+
+            state.greenTimeMs = goTimeMs
+
+            state.finished     = false
+            state.finishTimeMs = nil
+            state.finishX      = nil
+
+            state.et           = nil
+            state.trueET       = nil
+            state.launchTimeMs = nil
+
+            state.rtActive =
+                RT_ENABLED
+                and state.staged
+                and state.lockedOwner ~= nil
+                and not state.falseStart
+
+            state.rtCaptured = false
+            state.rtValue    = nil
+            state.rtDebounce = 0.0
+        end
+    end
+
+    resetRaceResult()
+
+    for _, laneKey in ipairs(RACE_LANES) do
+        local state = laneState[laneKey]
+
+        local participating =
+            state ~= nil
+            and state.staged
+            and state.lockedOwner ~= nil
+
+        if participating then
+            raceResult.participantCount =
+                raceResult.participantCount + 1
+        end
+    end
+
+    raceResult.active =
+        raceResult.participantCount > 0
+
+    publishAllStores()
+end
+
+
+-- =========================
+-- STAGING AND FALSE START
+-- =========================
+
+local function updatePreGreen(dt)
+  for laneKey, lane in pairs(LANES) do
+    local state = laneState[laneKey]
+
+    if not state then
+      resetLane(laneKey)
+      state = laneState[laneKey]
+    end
+
+    local owner = state.owner
+    local car = owner ~= nil and ac.getCar(owner) or nil
+
+    if owner == nil
+      or not validCar(car)
+      or not carInLane(laneKey, car.position)
+    then
+      owner = selectOwnerForLane(laneKey)
+      state.owner = owner
+
+      car = owner ~= nil and ac.getCar(owner) or nil
+
+      if car and car.position then
+        state.startX = car.position.x
+      end
+
+      state.falseStartDebounce = 0.0
+    end
+
+    if owner ~= nil and validCar(car) then
+      if not state.staged and car.position then
+        local stageBeamX = STAGE_X - STAGE_EPS_X
+        local dx = stageBeamX - car.position.x
+        local speed = car.speedKmh or 0.0
+
+        local insideStageWindow =
+          dx >= -STAGED_OVER_ALLOW
+          and dx <= STAGED_DX_MAX
+          and speed <= STAGED_SPEED_MAX_KMH
+
+        if insideStageWindow then
+          state.stageHold = (state.stageHold or 0.0) + (dt or 0.0)
+        else
+          state.stageHold = 0.0
+        end
+
+        if state.stageHold >= STAGED_HOLD_S then
+          state.staged = true
+          state.startX = car.position.x
+          state.falseStartDebounce = 0.0
+        end
+      end
+
+      if state.staged
+        and state.startX ~= nil
+        and not state.falseStart
+      then
+        local speedKmh = car.speedKmh or 0.0
+        local creep = 0.0
+
+        if car.position and car.position.x ~= nil then
+          creep = math.max(
+            0.0,
+            car.position.x - state.startX
+          )
+        end
+
+        local violation =
+          speedKmh > FS_SPEED_THR_KMH
+          or creep > FS_DIST_THR_M
+
+        if violation then
+          state.falseStartDebounce =
+            (state.falseStartDebounce or 0.0) + (dt or 0.0)
+        else
+          state.falseStartDebounce = 0.0
+        end
+
+        if state.falseStartDebounce >= FS_DEBOUNCE_S then
+          state.falseStart = true
+          state.rtActive = false
+        end
+      end
+    end
+
+    publishLaneStores(laneKey)
+  end
+end
+
+
+-- =========================
+-- REACTION TIME
+-- =========================
+
+local function updateReactionTimes(dt, timeMs)
+  if not RT_ENABLED or goTimeMs == nil then
+    return
+  end
+
+  local timeSinceGo = (timeMs - goTimeMs) / 1000.0
+
+  for laneKey, _ in pairs(LANES) do
+    local state = laneState[laneKey]
+
+    if state and state.rtActive and not state.rtCaptured then
+      if timeSinceGo > RT_MAX_WINDOW_S then
+        state.rtActive = false
+
+      else
+        local owner = state.lockedOwner
+        local car = owner ~= nil and ac.getCar(owner) or nil
+
+        if owner ~= nil
+          and validCar(car)
+          and car.position
+          and state.startX ~= nil
+        then
+          local speedKmh = car.speedKmh or 0.0
+          local distance = car.position.x - state.startX
+
+          if distance < 0 then
+            distance = 0
+          end
+
+          local launchBeamX = STAGE_X + 0.02
+
+          if car.position.x >= launchBeamX then
+
+              state.rtCaptured = true
+              state.rtActive = false
+
+              state.launchTimeMs = timeMs
+
+              state.rtValue =
+                  (state.launchTimeMs - goTimeMs) / 1000.0
+
+              publishLaneStores(laneKey)
+          end
+          
+        end
+      end
+
+      publishLaneStores(laneKey)
+    end
+  end
+end
+
+
+-- =========================
+-- FINISH-LINE DETECTION
+-- =========================
+
+local function updateFinishDetection(timeMs)
+  if goTimeMs == nil then
+    return
+  end
+
+  for laneKey, _ in pairs(LANES) do
+    local state = laneState[laneKey]
+
+    if state
+      and state.staged
+      and state.lockedOwner ~= nil
+      and state.greenTimeMs ~= nil
+      and not state.finished
+    then
+      local car = ac.getCar(state.lockedOwner)
+
+      if validCar(car) and car.position then
+        local x = car.position.x or 0.0
+
+        if x >= FINISH_X then
+          state.finished     = true
+          state.finishTimeMs = timeMs
+          state.finishX      = x
+
+          -- This is elapsed time from GREEN to the finish stripe.
+          -- It includes reaction time and is suitable for determining
+          -- which car physically crossed the finish line first.
+          state.et =
+            (state.finishTimeMs - state.greenTimeMs) / 1000.0
+
+          ac.debug(
+            "LaunchTime." .. laneKey,
+            string.format(
+              "launch=%s finish=%s",
+              tostring(state.launchTimeMs),
+              tostring(state.finishTimeMs)
+            )
+          )
+
+          if state.launchTimeMs then
+            state.trueET =
+              (state.finishTimeMs - state.launchTimeMs) / 1000.0
+
+            ac.debug(
+              "TrueETCalc." .. laneKey,
+              string.format(
+                "TrueET=%.3f",
+                state.trueET
+              )
+            )
+          else
+            ac.debug(
+              "TrueETCalc." .. laneKey,
+              "launchTimeMs=nil"
+            )
+          end
+
+          publishLaneStores(laneKey)
+        end
+      end
+    end
+  end
+end
+
+local function captureCompletedRaceResult()
+  --------------------------------------------------
+  -- Only completed races can enter history.
+  --------------------------------------------------
+  if raceResult.complete ~= true then
+    return
+  end
+
+  --------------------------------------------------
+  -- There must have been at least one participant.
+  --------------------------------------------------
+  if (raceResult.participantCount or 0) <= 0 then
+    return
+  end
+
+  --------------------------------------------------
+  -- Prevent duplicate entries from the repeated
+  -- updateRaceResult() calls made every server frame.
+  --------------------------------------------------
+  local cycleKey = tostring(raceCycle)
+
+  if capturedRaceCycles[cycleKey] then
+    return
+  end
+
+  --------------------------------------------------
+  -- Build a standalone completed-race record.
+  --
+  -- Do not retain references to laneState because
+  -- laneState is replaced during resetRace().
+  --------------------------------------------------
+  local completedEntry = {
+    available        = true,
+    cycle            = raceCycle,
+    participantCount = raceResult.participantCount or 0,
+    completedCount   = raceResult.completedCount or 0,
+    winnerLane       = raceResult.winnerLane or 0,
+    winnerIndex      = raceResult.winnerIndex or -1,
+    winnerFinishMs   = raceResult.winnerFinishMs or -1,
+    marginMs         = raceResult.marginMs or -1,
+
+    lanes = {
+      P1L = nil,
+      P1R = nil,
+      P2L = nil,
+      P2R = nil
+    }
+  }
+
+  --------------------------------------------------
+  -- Copy all four lane results into the standalone
+  -- completed entry.
+  --------------------------------------------------
+  for _, laneKey in ipairs(RACE_LANES) do
+    local state = laneState[laneKey]
+
+    local owner = -1
+    local rt = -1
+    local et = -1
+    local trueET = -1
+    local falseStart = false
+
+    if state then
+      if state.lockedOwner ~= nil then
+        owner = state.lockedOwner
+      elseif state.owner ~= nil then
+        owner = state.owner
+      end
+
+      if state.rtValue ~= nil then
+        rt = state.rtValue
+      end
+
+      if state.et ~= nil then
+        et = state.et
+      end
+
+      if state.trueET ~= nil then
+        trueET = state.trueET
+      end
+
+      falseStart =
+        state.falseStart == true
+    end
+
+    completedEntry.lanes[laneKey] = {
+      owner      = owner,
+      rt         = rt,
+      et         = et,
+      trueET     = trueET,
+      falseStart = falseStart
+    }
+  end
+
+  --------------------------------------------------
+  -- The same completed entry becomes the persistent
+  -- "last race" record.
+  --------------------------------------------------
+  lastRaceResult = completedEntry
+
+  --------------------------------------------------
+  -- Insert newest race at history index 1.
+  --------------------------------------------------
+  table.insert(
+    raceHistory,
+    1,
+    completedEntry
+  )
+
+  --------------------------------------------------
+  -- Retain only the newest 10 races.
+  --------------------------------------------------
+  while #raceHistory > RACE_HISTORY_MAX do
+    table.remove(raceHistory)
+  end
+
+  capturedRaceCycles[cycleKey] = true
+  raceHistoryDirty = true
+
+  --------------------------------------------------
+  -- Publish immediately.
+  --
+  -- This avoids depending on the short window before
+  -- the next PRESTAGE reset occurs.
+  --------------------------------------------------
+  publishLastRaceResultStores()
+  publishRaceHistoryStores()
+
+  --------------------------------------------------
+  -- Server-side verification.
+  --------------------------------------------------
+  ac.debug(
+    "RaceHistory.Captured",
+    string.format(
+      "Cycle=%d | Participants=%d | Completed=%d | WinnerLane=%d | WinnerIndex=%d | HistoryCount=%d",
+      completedEntry.cycle or -1,
+      completedEntry.participantCount or 0,
+      completedEntry.completedCount or 0,
+      completedEntry.winnerLane or 0,
+      completedEntry.winnerIndex or -1,
+      #raceHistory
+    )
+  )
+
+  for _, laneKey in ipairs(RACE_LANES) do
+    local lane = completedEntry.lanes[laneKey]
+
+    ac.debug(
+      "RaceHistory." .. laneKey,
+      string.format(
+        "Owner=%d | RT=%.3f | ET=%.3f | TrueET=%.3f | FS=%s",
+        lane and lane.owner or -1,
+        lane and lane.rt or -1,
+        lane and lane.et or -1,
+        lane and lane.trueET or -1,
+        lane and lane.falseStart and "YES" or "NO"
+      )
+    )
+  end
+end
+
+-- =========================
+-- FOUR-LANE WINNER DETECTION
+-- =========================
+local function updateRaceResult()
+  if not raceResult.active then
+    return
+  end
+
+  local participantCount = 0
+  local completedCount = 0
+  local validFinishers = {}
+
+  --------------------------------------------------
+  -- Inspect every participant in the current cycle
+  --------------------------------------------------
+  for _, laneKey in ipairs(RACE_LANES) do
+    local lane = LANES[laneKey]
+    local state = laneState[laneKey]
+
+    local participating =
+      state ~= nil
+      and state.staged
+      and state.lockedOwner ~= nil
+
+    if participating then
+      participantCount = participantCount + 1
+
+      ------------------------------------------------
+      -- For the initial version, a lane is resolved
+      -- by finishing or false-starting.
+      ------------------------------------------------
+      if state.finished or state.falseStart then
+        completedCount = completedCount + 1
+      end
+
+      ------------------------------------------------
+      -- False-started lanes cannot be valid winners
+      ------------------------------------------------
+      if state.finished
+        and not state.falseStart
+        and state.finishTimeMs ~= nil
+      then
+        validFinishers[#validFinishers + 1] = {
+          laneKey = laneKey,
+          laneNumber = lane and lane.number or 0,
+          owner = state.lockedOwner or -1,
+          finishTimeMs = state.finishTimeMs
+        }
+      end
+    end
+  end
+
+  raceResult.participantCount = participantCount
+  raceResult.completedCount = completedCount
+
+  --------------------------------------------------
+  -- Earliest physical finish is first place
+  --------------------------------------------------
+  table.sort(
+    validFinishers,
+    function(a, b)
+      return a.finishTimeMs < b.finishTimeMs
+    end
+  )
+
+  --------------------------------------------------
+  -- Publish a provisional winner as soon as the
+  -- first valid participant reaches the finish.
+  --------------------------------------------------
+  if #validFinishers >= 1 then
+    local winner = validFinishers[1]
+
+    raceResult.winnerLane =
+      winner.laneNumber
+
+    raceResult.winnerIndex =
+      winner.owner
+
+    raceResult.winnerFinishMs =
+      winner.finishTimeMs
+  else
+    raceResult.winnerLane = 0
+    raceResult.winnerIndex = -1
+    raceResult.winnerFinishMs = nil
+  end
+
+  --------------------------------------------------
+  -- Margin is winner versus second place
+  --------------------------------------------------
+  if #validFinishers >= 2 then
+    raceResult.marginMs =
+      math.abs(
+        validFinishers[2].finishTimeMs
+        - validFinishers[1].finishTimeMs
+      )
+  else
+    raceResult.marginMs = -1
+  end
+
+  --------------------------------------------------
+  -- Final completion requires every participant
+  -- to finish or false-start.
+  --
+  -- A teleporting player can prevent completion for
+  -- this cycle, but PRESTAGE will still reset it.
+  --------------------------------------------------
+  raceResult.complete =
+    participantCount > 0
+    and completedCount >= participantCount
+
+  if raceResult.complete then
+    captureCompletedRaceResult()
+  end
+
+  publishRaceResultStores()
+end
+
+
+
+-- =========================
+-- DEBUG OUTPUT
+-- =========================
+
+local function boolText(value)
+  return value and "YES" or "NO"
+end
+
+
+local function formatValue(value, decimals)
+  if value == nil then
+    return "---"
+  end
+
+  return string.format(
+    "%." .. tostring(decimals or 3) .. "f",
+    value
+  )
+end
+
+
+local function updateDebug(dt, currentState, phaseMs)
+  debugTimer = debugTimer + (dt or 0.0)
+
+  -- Limit debug updates to four times per second.
+  if debugTimer < 0.25 then
+    return
+  end
+
+  debugTimer = 0.0
+
+  local me = ac.getCar(0)
+
+  if me then ac.debug("CLIENT_CHECK", string.format("Car0 PosX=%.3f", me.position.x))
+  end
+  --------------------------------------------------
+  -- TREE STATE
+  --------------------------------------------------
+
+  ac.debug(
+    "DragRace.Tree",
+    string.format(
+      "State=%s | Timer=%d | Phase=%dms | Cycle=%d",
+      currentState.key,
+      currentState.timer,
+      phaseMs,
+      raceCycle
+    )
+  )
+
+  --------------------------------------------------
+  -- RACE DATA HEADER
+  --
+  -- These are the global values MyDragyPro will
+  -- use to understand the current race cycle.
+  --------------------------------------------------
+
+  ac.debug(
+    "RaceData.Header",
+    string.format(
+      "Version=%d | Available=1 | RacePhase=%d | TreeState=%d | Elapsed=%dms | Duration=%dms | Cycle=%d",
+      RACE_DATA_VERSION,
+      getRacePhaseCode(),
+      publishedTreeStateCode or 0,
+      publishedTreeElapsedMs or 0,
+      publishedTreeDurationMs or 0,
+      raceCycle
+    )
+  )
+
+  --------------------------------------------------
+  -- TRACK GEOMETRY
+  --------------------------------------------------
+
+  ac.debug(
+    "DragRace.Track",
+    string.format(
+      "StageX=%.3f | FinishX=%.3f | Distance=%.3fm",
+      STAGE_X,
+      FINISH_X,
+      FINISH_X - STAGE_X
+    )
+  )
+
+  --------------------------------------------------
+  -- LANE DATA
+  --------------------------------------------------
+
+  for laneKey, lane in pairs(LANES) do
+    local state = laneState[laneKey]
+
+    if state then
+      local ownerIndex =
+        state.lockedOwner
+        or state.owner
+
+      local publishedOwner =
+        ownerIndex ~= nil
+        and ownerIndex
+        or -1
+
+      local occupied =
+        publishedOwner >= 0
+        and 1
+        or 0
+
+      ------------------------------------------------
+      -- HUMAN-READABLE LANE STATUS
+      ------------------------------------------------
+
+      ac.debug(
+        "DragRace." .. laneKey,
+        string.format(
+          "%s | Owner=%s (#%d) | Staged=%s | FS=%s | RT=%s | Finished=%s | ET=%s | X=%s",
+          lane.label,
+          driverName(ownerIndex),
+          publishedOwner,
+          boolText(state.staged),
+          boolText(state.falseStart),
+          formatValue(state.rtValue, 3),
+          boolText(state.finished),
+          formatValue(state.et, 3),
+          formatValue(state.finishX, 2)
+        )
+      )
+
+      ------------------------------------------------
+      -- PUBLISHED LANE CONTRACT
+      --
+      -- This mirrors the important values being sent
+      -- to MyDragyPro with ac.store().
+      ------------------------------------------------
+
+      ac.debug(
+        "RaceData." .. laneKey,
+        string.format(
+          "Lane=%d | Pair=%d | Owner=%d | Occupied=%d | Locked=%d | Staged=%d | FS=%d | RTCap=%d | RT=%s | Finished=%d | ET=%s | TrueET=%s",
+          lane.number or 0,
+          lane.pair or 0,
+          publishedOwner,
+          occupied,
+          state.lockedOwner ~= nil and 1 or 0,
+          state.staged and 1 or 0,
+          state.falseStart and 1 or 0,
+          state.rtCaptured and 1 or 0,
+          formatValue(state.rtValue, 3),
+          state.finished and 1 or 0,
+          formatValue(state.et, 3),
+          formatValue(state.trueET, 3)
+        )
+      )
+
+      ------------------------------------------------
+      -- TIMING VALUES
+      --
+      -- These keys are always updated, even after a
+      -- reset. This prevents old timing values from
+      -- remaining visible in Lua Debug.
+      ------------------------------------------------
+
+      ac.debug(
+        "Timing." .. laneKey,
+        string.format(
+          "RT=%s | GreenToFinish=%s | TrueET=%s",
+          formatValue(state.rtValue, 3),
+          formatValue(state.et, 3),
+          formatValue(state.trueET, 3)
+        )
+      )
+
+      local timingDelta = nil
+
+      if state.et ~= nil and state.trueET ~= nil then
+        timingDelta = state.et - state.trueET
+      end
+
+      ac.debug(
+        "TrueET." .. laneKey,
+        string.format(
+          "GreenToFinish=%s | TrueET=%s | Delta=%s",
+          formatValue(state.et, 3),
+          formatValue(state.trueET, 3),
+          formatValue(timingDelta, 3)
+        )
+      )
+
+      ------------------------------------------------
+      -- FINISH-LINE POSITION
+      ------------------------------------------------
+
+      local finishOvershoot = nil
+
+      if state.finishX ~= nil then
+        finishOvershoot = state.finishX - FINISH_X
+      end
+
+      ac.debug(
+        "Delta." .. laneKey,
+        string.format(
+          "FinishX=%s | Over=%s",
+          formatValue(state.finishX, 2),
+          formatValue(finishOvershoot, 2)
+        )
+      )
+    end
+  end
+
+  --------------------------------------------------
+  -- PERSISTENT LAST RESULT
+  --------------------------------------------------
+  ac.debug(
+    "LastRace.Header",
+    string.format(
+      "Available=%s | Cycle=%d | Participants=%d | Completed=%d | WinnerLane=%d | WinnerIndex=%d | MarginMs=%s | History=%d",
+      boolText(lastRaceResult.available),
+      lastRaceResult.cycle or -1,
+      lastRaceResult.participantCount or 0,
+      lastRaceResult.completedCount or 0,
+      lastRaceResult.winnerLane or 0,
+      lastRaceResult.winnerIndex or -1,
+      formatValue(lastRaceResult.marginMs, 0),
+      #raceHistory
+    )
+  )
+
+  for _, laneKey in ipairs(RACE_LANES) do
+    local lane =
+      lastRaceResult.lanes[laneKey]
+
+    ac.debug(
+      "LastRace." .. laneKey,
+      string.format(
+        "Owner=%d | RT=%s | ET=%s | TrueET=%s | FS=%s",
+        lane and lane.owner or -1,
+        formatValue(lane and lane.rt or nil, 3),
+        formatValue(lane and lane.et or nil, 3),
+        formatValue(lane and lane.trueET or nil, 3),
+        boolText(lane and lane.falseStart == true)
+      )
+    )
+  end  
+
+end
+
+
+-- =========================
+-- MAIN UPDATE
+-- =========================
+
+function script.update(dt)
+  local sim = ac.getSim()
+  local timeMs = sim.currentServerTime
+
+  local phase = computePhase(timeMs)
+
+  local stateIndex = 1
+
+  for i = #States, 1, -1 do
+    if phase >= edges[i] then
+      stateIndex = i
+      break
+    end
+  end
+
+  local currentState = States[stateIndex]
+  local intoStateMs = phase - edges[stateIndex]
+
+  -- Update the authoritative race-data header before any transition
+  -- function publishes stores during this frame.
+  publishedTreeStateCode = TREE_STATE_CODE[currentState.key] or TREE_STATE_CODE.UNKNOWN
+  publishedTreeElapsedMs = math.max(0, intoStateMs or 0)
+  publishedTreeDurationMs = math.max(0, currentState.dur or 0)
+  publishedServerTimeMs = timeMs or 0  
+
+  local stateChanged = stateIndex ~= previousStateIndex
+  local previousState = States[previousStateIndex]
+
+
+  -- =========================
+  -- STATE TRANSITION
+  -- =========================
+
+  if stateChanged then
+    if previousState
+      and previousState.key ~= "EFFECT"
+      and previousState.key ~= "GAP"
+      and LATCH[previousState.key]
+    then
+      latched[previousState.key] = true
+    end
+
+    if CLEAR_LATCH_ON_ENTER_RED
+      and currentState.key == "RED"
+    then
+      clearLatches()
+    end
+
+    if CLEAR_LATCH_ON_ENTER_GAP
+      and currentState.key == "GAP"
+    then
+      clearLatches()
+    end
+
+    if CLEAR_LATCH_ON_WRAP
+      and previousStateIndex == #States
+      and stateIndex == 1
+    then
+      clearLatches()
+    end
+
+    -- Start a completely new race cycle.
+    if currentState.key == "PRESTAGE" then
+      resetRace()
+    end
+
+    -- GREEN is authoritative GO.
+    if currentState.key == "GREEN" then
+      beginRace(timeMs, intoStateMs)
+    end
+
+    previousStateIndex = stateIndex
+  end
+
+
+  -- Fallback for the first frame if the script loads exactly
+  -- near the beginning of GREEN.
+  if currentState.key == "GREEN"
+    and goTimeMs == nil
+    and intoStateMs <= ((dt or 0.0) * 1000.0 + 2.0)
+  then
+    beginRace(timeMs, intoStateMs)
+  end
+
+
+  -- =========================
+  -- STAGING AND FALSE START
+  -- =========================
+
+  local preGreen =
+    currentState.key ~= "GREEN"
+    and currentState.key ~= "RED"
+    and currentState.key ~= "EFFECT"
+    and currentState.key ~= "GAP"
+
+  if preGreen then
+    updatePreGreen(dt)
+  end
+
+
+  -- =========================
+  -- RT, FINISH AND WINNER
+  -- =========================
+
+  if goTimeMs ~= nil then
+    updateReactionTimes(dt, timeMs)
+    updateFinishDetection(timeMs)
+    updateRaceResult()
+
+  end
+
+
+  -- =========================
+  -- TREE MESH RENDERING
+  -- =========================
+
+  if currentState.key == "EFFECT" then
+    renderEffectAt(
+      EFFECT_MODE,
+      intoStateMs,
+      EFFECT_RESPECT_LATCHES
+    )
+
+  else
+    for _, lane in pairs(TreeMeshes) do
+      setLaneAllOff(lane)
+      applyLatched(lane)
+
+      if currentState.key == "PRESTAGE" then
+        setEmissive(lane.PRESTAGE, currentState.color)
+
+      elseif currentState.key == "STAGE" then
+        setEmissive(lane.STAGE, currentState.color)
+
+      elseif currentState.key == "AMBER1" then
+        setEmissive(lane.AMBER1, currentState.color)
+
+      elseif currentState.key == "AMBER2" then
+        setEmissive(lane.AMBER2, currentState.color)
+
+      elseif currentState.key == "AMBER3" then
+        setEmissive(lane.AMBER3, currentState.color)
+
+      elseif currentState.key == "GREEN" then
+        setEmissive(lane.GREEN, currentState.color)
+
+      elseif currentState.key == "RED" then
+        setEmissive(lane.RED, currentState.color)
+      end      
+    end
+  end
+
+
+  -- =========================
+  -- PUBLISH STORES
+  -- =========================
+
+  ac.store("server_timer", currentState.timer)
+
+  publishAllStores()
+
+
+  -- =========================
+  -- DEBUG
+  -- =========================
+
+  updateDebug(dt, currentState, intoStateMs)
+end
