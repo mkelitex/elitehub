@@ -4,6 +4,7 @@
   ---------------------------------------------------------------------------
   Modules:  RPM gauge (+gear) · Boost gauge · Shift light · Speed · DRAFTING
             Perfect shift text · Drag timer · Drift mode (score, multiplier, clip combos)
+            Server leaderboard (best 1/4 mile and best drift chain per car, L)
   - Every module can be switched on/off, dragged and resized (settings window)
   - H hides/unhides the HUD (changeable in settings), J opens/closes the settings window
   - Settings: press J, the gear icon on the drag timer, or the chat "extras" menu
@@ -81,12 +82,21 @@ local DRIFT_TICK_EVERY = 0.2      -- seconds between ticks while drifting
 --   FORCE_DRIFT_MODE = 1
 -- Then drift mode is always on, shift light / shift text / drag timer / drag strip start off,
 -- and players' settings on that server are kept apart from their settings on other servers.
+-- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
+-- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
+--   LEADERBOARD_URL = 'http://YOUR.SERVER.IP:8090'
+local LEADERBOARD_URL = ''
+
 local FORCE_DRIFT = false
 pcall(function ()
-  local cfg = ac.configValues({ FORCE_DRIFT_MODE = 0 })
+  local cfg = ac.configValues({ FORCE_DRIFT_MODE = 0, LEADERBOARD_URL = '' })
   local v = cfg and cfg.FORCE_DRIFT_MODE
   FORCE_DRIFT = v == true or v == 'true' or (tonumber(v) or 0) ~= 0
+  local u = cfg and cfg.LEADERBOARD_URL
+  if type(u) == 'string' then u = u:gsub('^%s*[\'"]?', ''):gsub('[\'"]?%s*$', '') end
+  if type(u) == 'string' and u:match('^https?://') then LEADERBOARD_URL = u end
 end)
+LEADERBOARD_URL = LEADERBOARD_URL:gsub('/+$', '')
 
 local STREAK_RESET_TIME = 3.0    -- streak resets after this many seconds off the throttle
 local STREAK_OFF_GAS    = 0.10   -- throttle below this counts as "not accelerating"
@@ -168,6 +178,7 @@ local MODULES = {
   { id = 'drag',   name = 'Drag timer',         w = 280, h = 0,   x = 0.800,  y = 0.015, s = 1.0 },
   { id = 'race',   name = 'Drag strip (tree + results)', w = 260, h = 250, x = 0.285, y = 0.030, s = 1.0 },
   { id = 'drift',  name = 'Drift score',        w = 360, h = 120, x = 0.4063, y = 0.010, s = 1.0 },
+  { id = 'board',  name = 'Leaderboard (L)',    w = 340, h = 330, x = 0.010, y = 0.420, s = 1.0 },
 }
 
 local LAYOUT_VERSION = 5
@@ -204,6 +215,7 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   dm_sounds = false,      -- drift sounds (DRIFT_SOUNDS files)
   dm_volume = 0.25,       -- drift sound volume
   dm_tick = true,
+  lb_send = true,         -- send my best 1/4 mile and drift chains to the server leaderboard
   pbSound = true,         -- sound + NEW PB when you beat your own 1/4 mile best or best drift chain
   dm_streakCombo = false, -- drift: use the drag streak sounds (streak_2..10) for the multiplier
   dm_tickSwap = false,    -- drift: swap the left / right tick if it sounds mirrored         -- drift: points tick sound (needs drift sounds on)
@@ -625,6 +637,128 @@ local function timeFraction(v0, v1, r)
   return clamp01((math.sqrt(disc) - v0) / a)
 end
 
+---------------------------------------------------------------------------
+-- Server leaderboard client: sends improved bests, fetches the top 10 for your car.
+-- One request at a time (CSP allows two), nothing at all when LEADERBOARD_URL is empty.
+---------------------------------------------------------------------------
+local LB_REFRESH = 30             -- seconds between refreshes while the board is open
+local LB_TIMEOUT = 15             -- give up on a request after this long
+local LB = { url = LEADERBOARD_URL, open = nil, data = {}, known = {}, queue = {}, busy = false, busyT = 0,
+             refresh = 0, status = '', id = nil }
+
+local function urlenc(str)
+  return (tostring(str):gsub('[^%w%-_%.~]', function (c) return string.format('%%%02X', c:byte()) end))
+end
+
+local function lbId()
+  if LB.id and LB.id.car ~= '' and LB.id.name ~= '' then return LB.id end
+  local id = { name = '', pid = '', car = '', carName = '', track = '' }
+  pcall(function () id.name = tostring(ac.getDriverName(0) or '') end)
+  pcall(function () id.car = tostring(ac.getCarID(0) or '') end)
+  pcall(function () id.carName = tostring(ac.getCarName(0) or '') end)
+  pcall(function () id.track = tostring(ac.getTrackID() or '') end)
+  local sid
+  pcall(function () sid = ac.getUserSteamID and ac.getUserSteamID() end)
+  sid = sid and tostring(sid) or ''
+  id.pid = (sid ~= '' and sid ~= '0') and sid or id.name
+  if id.carName == '' then id.carName = id.car end
+  LB.id = id
+  return id
+end
+
+local function lbRequest(method, path, body, cb)
+  if LB.url == '' or #LB.queue >= 8 then return end
+  LB.queue[#LB.queue + 1] = { method = method, path = path, body = body, cb = cb }
+end
+
+local function lbPump(dt)
+  if LB.busy then
+    LB.busyT = LB.busyT + dt
+    if LB.busyT > LB_TIMEOUT then LB.busy = false; LB.status = 'Leaderboard not responding' end
+    return
+  end
+  local q = table.remove(LB.queue, 1)
+  if not q then return end
+  LB.busy, LB.busyT = true, 0
+  local function done(err, resp)
+    LB.busy = false
+    local data
+    if resp and resp.body then pcall(function () data = JSON.parse(resp.body) end) end
+    if type(data) ~= 'table' then data = nil end
+    if q.cb then pcall(q.cb, err, resp and resp.status, data) end
+  end
+  local ok = pcall(function ()
+    if q.method == 'POST' then
+      web.post(LB.url .. q.path, { ['Content-Type'] = 'application/json' }, JSON.stringify(q.body), done)
+    else
+      web.get(LB.url .. q.path, done)
+    end
+  end)
+  if not ok then LB.busy = false; LB.status = 'Leaderboard unavailable' end
+end
+
+local function lbError(err, status, data)
+  if data and data.error then return tostring(data.error) end
+  if err and err ~= '' then return tostring(err) end
+  return 'HTTP ' .. tostring(status)
+end
+
+local function lbFetch(board)
+  local id = lbId()
+  if id.car == '' then return end
+  lbRequest('GET', string.format('/top?board=%s&car=%s&limit=10&player=%s', board, urlenc(id.car), urlenc(id.pid)), nil,
+    function (err, status, data)
+      if data and data.ok then
+        LB.data[board] = data
+        if data.you then LB.known[board] = data.you.value end
+        LB.status = ''
+      else
+        LB.status = lbError(err, status, data)
+      end
+    end)
+end
+
+-- sends a result if it beats what the server already has for you in this car
+local function lbSubmit(board, value, extra, duration)
+  if LB.url == '' or not S.lb_send then return end
+  local id = lbId()
+  if id.car == '' or id.name == '' then return end
+  local known = LB.known[board]
+  if known and not ((board == 'drag' and value < known) or (board == 'drift' and value > known)) then return end
+  lbRequest('POST', '/submit', { board = board, car = id.car, carName = id.carName, name = id.name, playerId = id.pid,
+                                 value = value, extra = extra, duration = duration, track = id.track },
+    function (err, status, data)
+      if data and data.ok then
+        LB.known[board] = data.best
+        LB.status = ''
+        if LB.open == board then LB.refresh = 0 end
+      else
+        LB.status = lbError(err, status, data)
+      end
+    end)
+end
+
+-- L: closed -> drag -> drift (when drift mode is on) -> closed; drift server: closed -> drift -> closed
+local function lbCycle()
+  if LB.url == '' then return end
+  local order = FORCE_DRIFT and { 'drift' } or (S.dm_enabled and { 'drag', 'drift' } or { 'drag' })
+  local nxt = nil
+  if LB.open == nil then nxt = order[1]
+  else
+    for i, b in ipairs(order) do if b == LB.open then nxt = order[i + 1] end end
+  end
+  LB.open, LB.refresh = nxt, 0
+end
+
+local function lbUpdate(dt)
+  if LB.url == '' then return end
+  if LB.open then
+    LB.refresh = LB.refresh - dt
+    if LB.refresh <= 0 then LB.refresh = LB_REFRESH; lbFetch(LB.open) end
+  end
+  lbPump(dt)
+end
+
 local PB_FX_TIME = 3.0            -- seconds NEW PB shakes and glows
 local pbFx = { quarter = 0, drift = 0 }
 
@@ -649,6 +783,7 @@ local function setResult(row, time, trapKmh, slopePct)
   end
   T.results[row.id] = res
   T.lastId = row.id
+  if valid and row.id == '1/4' then lbSubmit('drag', time, trapKmh) end
 end
 
 local function anyRollActive()
@@ -855,6 +990,7 @@ local BTN = {
   right    = makeButton('__MKELITE_WALK_RIGHT', 0x44),     -- D
   run      = makeButton('__MKELITE_WALK_RUN', 0x10),       -- Shift (hold)
   sprint   = makeButton('__MKELITE_WALK_SPRINT', 0),       -- not set: pick one in settings
+  board    = makeButton('__MKELITE_HUD_LEADERBOARD', 0x4C), -- L
 }
 
 local function btnName(b, fallback)
@@ -865,7 +1001,9 @@ end
 local function updateKeys()
   -- read every toggle once per frame, then ignore them while the player is typing
   local hidePressed, dragPressed, setPressed = BTN.hide:pressed(), BTN.drag:pressed(), BTN.settings:pressed()
+  local boardPressed = BTN.board:pressed()
   if isTyping() then return end
+  if boardPressed then lbCycle() end
   if hidePressed then S.hidden = not S.hidden end
   if dragPressed then S.on_drag = not S.on_drag end
   if setPressed then
@@ -995,7 +1133,7 @@ local CRASH_KMH        = 25     -- losing this much speed within CRASH_WINDOW = 
 local CRASH_WINDOW     = 0.2
 local DRIFT_POP_TIME   = 1.8
 local drift = { live = false, chain = 0, mult = 1, calm = 0, angle = 0, banked = 0, clock = 0,
-                hist = {}, objs = nil, tickT = 0, side = 0, pop = '', popT = 0, popCol = nil, halfW = 0.95, halfL = 2.25 }
+                hist = {}, objs = nil, tickT = 0, side = 0, chainT = 0, pop = '', popT = 0, popCol = nil, halfW = 0.95, halfL = 2.25 }
 
 local function fmtInt(n)
   local s = tostring(math.floor(n + 0.5))
@@ -1079,7 +1217,7 @@ local function clipGap(car, o)
   return math.sqrt(ex * ex + ez * ez) - o.r
 end
 
-local function resetChain() drift.live, drift.chain, drift.mult, drift.calm, drift.tickT = false, 0, 1, 0, 0 end
+local function resetChain() drift.live, drift.chain, drift.mult, drift.calm, drift.tickT, drift.chainT = false, 0, 1, 0, 0, 0 end
 
 local function loseChain(label)
   if drift.live and drift.chain >= 1 then
@@ -1102,6 +1240,7 @@ local function bankChain()
     end
     driftPopup('CHAIN BANKED  +' .. fmtInt(drift.chain), COL.green)
     driftSound(drift.mult >= DRIFT_BIG_BANK_MULT and 'bankBig' or 'bank')
+    lbSubmit('drift', drift.chain, drift.mult, drift.chainT)
   end
   resetChain()
 end
@@ -1161,6 +1300,7 @@ local function updateDrift(car, dt)
 
   drift.angle = driftAngle(car)
   local drifting = drift.angle > DRIFT_MIN_ANGLE and drift.angle <= DRIFT_SPIN_ANGLE and kmh > DRIFT_MIN_KMH
+  if drift.live then drift.chainT = drift.chainT + dt end
   if drift.live and crashed then
     loseChain('CHAIN LOST')
   elseif drift.live and drift.angle > DRIFT_SPIN_ANGLE and kmh > 10 then
@@ -1496,6 +1636,57 @@ function draw.drift(o, k, _, editing)
   end
 end
 
+-- Leaderboard: top 10 for your car, your own rank underneath
+function draw.board(o, k, _, editing)
+  local th = theme()
+  local board = LB.open or 'drift'
+  if not LB.open then board = driftOn() and 'drift' or 'drag' end
+  local data = LB.data[board]
+  local W, H = 340 * k, 330 * k
+  D.rectF(o, vec2(o.x + W, o.y + H), th.plate, 6 * k)
+  D.rectF(o, vec2(o.x + W, o.y + 3 * k), th.accent, 0)
+
+  ui.pushDWriteFont(DT_FONT_BOLD)
+  ui.dwriteDrawText(board == 'drag' and 'DRAG  ·  1/4 MILE' or 'DRIFT  ·  BEST CHAIN', 20 * k, vec2(o.x + 14 * k, o.y + 10 * k), A(th.accent))
+  local id = lbId()
+  local carName = (data and data.carName ~= '' and data.carName) or id.carName
+  ui.dwriteDrawText(tostring(carName):upper(), 13 * k, vec2(o.x + 14 * k, o.y + 34 * k), A(th.unit))
+
+  local rows = data and data.rows or {}
+  if editing and #rows == 0 then
+    rows = { { rank = 1, name = 'Fastest Driver', value = board == 'drag' and 10.512 or 48210 },
+             { rank = 2, name = id.name ~= '' and id.name or 'You', value = board == 'drag' and 11.204 or 31555, you = true },
+             { rank = 3, name = 'Third Place', value = board == 'drag' and 11.876 or 20990 } }
+  end
+  local fs = 15 * k
+  for i, r in ipairs(rows) do
+    if i > 10 then break end
+    local y = o.y + (56 + (i - 1) * 25) * k
+    if r.you then D.rectF(vec2(o.x + 6 * k, y - 2 * k), vec2(o.x + W - 6 * k, y + 21 * k), fade(COL.green, 0.18), 3 * k) end
+    local col = r.you and COL.green or (r.rank == 1 and th.accent or th.text)
+    local rk = '#' .. tostring(r.rank)
+    ui.dwriteDrawText(rk, fs, vec2(o.x + 46 * k - ui.measureDWriteText(rk, fs).x, y), A(col))
+    local nm = tostring(r.name or '')
+    if #nm > 20 then nm = nm:sub(1, 19):gsub('[\192-\255][\128-\191]*$', '') .. '…' end
+    ui.dwriteDrawText(nm, fs, vec2(o.x + 56 * k, y), A(col))
+    local val = board == 'drag' and string.format('%.3f', r.value or 0) or fmtInt(r.value or 0)
+    ui.dwriteDrawText(val, fs, vec2(o.x + W - 14 * k - ui.measureDWriteText(val, fs).x, y), A(col))
+  end
+
+  local foot
+  if LB.status ~= '' then foot = LB.status
+  elseif not data and not editing then foot = 'Loading...'
+  elseif data and #data.rows == 0 then foot = 'No records for this car yet'
+  elseif data and data.you then
+    local v = board == 'drag' and string.format('%.3f', data.you.value) or fmtInt(data.you.value)
+    foot = string.format('YOU  #%d of %d  ·  %s', data.you.rank, data.total, v)
+  elseif data then foot = string.format('%d drivers  ·  no record from you yet', data.total) end
+  if foot then
+    ui.dwriteDrawText(foot, 13 * k, vec2(o.x + 14 * k, o.y + 308 * k), A(LB.status ~= '' and COL.invalid or th.unit))
+  end
+  ui.popDWriteFont()
+end
+
 -- Drag timer panel ----------------------------------------------------------
 local mouse = vec2(0, 0)
 local clicked = false
@@ -1656,7 +1847,12 @@ end
 local drag = nil   -- { id, mode = 'move'|'size', startMouse, startX, startY, startS }
 
 local function moduleH(m) return m.id == 'drag' and dragHeight() or m.h end
-local function moduleShown(m) return S['on_' .. m.id] and (m.id ~= 'drift' or driftOn()) end
+local function moduleShown(m)
+  if not S['on_' .. m.id] then return false end
+  if m.id == 'drift' then return driftOn() end
+  if m.id == 'board' then return LB.url ~= '' and (LB.open ~= nil or editMode) end
+  return true
+end
 
 local function moduleRect(m, screen)
   local base = screen.y / 1080
@@ -2471,6 +2667,16 @@ local function settingsUI()
   keyRow('Settings window', BTN.settings)
   keyRow('Hide / show HUD', BTN.hide)
   keyRow('Show / hide drag timer', BTN.drag)
+  keyRow('Leaderboard (press again to switch / close)', BTN.board)
+  ui.separator()
+
+  ui.text('Leaderboard')
+  if LB.url == '' then
+    ui.text('Not set up on this server.')
+  else
+    if ui.checkbox('Send my best 1/4 mile and drift chains', S.lb_send) then S.lb_send = not S.lb_send end
+    if LB.status ~= '' then ui.text('Status: ' .. LB.status) end
+  end
   ui.separator()
 
   if ui.checkbox('Show speed in km/h (default MPH)', S.speedKmh) then S.speedKmh = not S.speedKmh end
@@ -2680,6 +2886,7 @@ function script.update(dt)
   updateBoostFx(car, dt)
   pcall(updateRace, dt)
   pbFx.quarter, pbFx.drift = math.max(0, pbFx.quarter - dt), math.max(0, pbFx.drift - dt)
+  pcall(lbUpdate, dt)
   local okDrift, errDrift = pcall(updateDrift, car, dt)
   if not okDrift and not loggedErr.drift then loggedErr.drift = true; ac.log('MkElite HUD: drift failed: ' .. tostring(errDrift)) end
   gasSmooth = gasSmooth + ((car.gas or 0) - gasSmooth) * math.min(1, dt * 10)   -- ~0.1 s smoothing
@@ -2764,5 +2971,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.clipGap = clipGap
   H.fmtInt = fmtInt
   H.pbFx = pbFx
+  H.LB = LB
+  H.lbCycle = lbCycle
   H.soundStatus = function () return table.concat(soundLog, ' | ') end
 end
