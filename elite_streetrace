@@ -1,0 +1,757 @@
+--[[
+  MkElite STREET RACE — 1v1 quarter-mile street race with a race-starter human
+  Server-delivered CSP online script (works on any server that loads it from csp_extra_options.ini)
+  ----------------------------------------------------------------------------------------------
+  WHAT IT DOES
+  - When 2 or more players are on the server, everyone gets a "1v1 STREET RACE" offer.
+  - The first two players to accept (Y key, or click ACCEPT) are teleported side by side to the
+    race spot (CENTER + HEADING below), with the race starter standing ahead of them, between the cars.
+  - Start sequence uses ZMAX-like timings: pre-stage 2 s, stage 2 s, three ambers 0.2 s each, then GO.
+    The starter's raised hands drop exactly at GO (synced on every player's screen by server time).
+  - Race is 1/4 mile (402.336 m) straight along HEADING. Everyone sees the result:
+    winner, reaction time (RT) and 1/4-mile time (ET) of both drivers.
+  - Moving more than ROLLOUT_M before GO = JUMP START (red light), and the other driver wins.
+
+  SERVER SETUP (csp_extra_options.ini)
+    [SCRIPT_10]
+    SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_streetrace'
+    STREETRACE_CENTER_X = 123.45      ; point midway between the two cars
+    STREETRACE_CENTER_Y = 10.2
+    STREETRACE_CENTER_Z = -456.78
+    STREETRACE_HEADING  = 87.5        ; direction the race goes, in degrees
+    ; optional, the starter model and its animation (without these a stick figure stands in):
+    STREETRACE_STARTER_KN5    = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/streetrace/starter.kn5'
+    STREETRACE_STARTER_KSANIM = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/streetrace/starter_drop.ksanim'
+    STREETRACE_ANIM_LENGTH_MS = 6000  ; length of the .ksanim clip
+    STREETRACE_ANIM_DROP_MS   = 4600  ; moment in the clip where the hands drop (= GO)
+  Any value in CFG below can be set the same way with STREETRACE_ in front of its name.
+
+  FINDING CENTER AND HEADING: drive to the spot, point the car the way the race should go and press F7.
+  The setup panel shows the four lines to paste, and draws the lanes, starter spot and finish line.
+
+  STARTER MODEL: a KN5 with the AC driver bone names (DRIVER:RIG_Hips, DRIVER:RIG_Arm_L ...) and a
+  .ksanim made for those bones, the same way Ruzzol's walking camera avatars are made.
+  Web URLs or files inside the track folder both work (online scripts can't read other folders).
+]]
+
+local BUILD = '2026-12-10.1'
+
+local CFG = {
+  CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
+  HEADING = 0,               -- degrees; forward = (sin, 0, cos) like F7 reports
+  LANE_GAP_M = 3.7,          -- car centre to car centre (about 6 ft of space between two normal cars)
+  STARTER_AHEAD_M = 5.0,     -- starter distance ahead of the car centres
+  RACE_DISTANCE_M = 402.336, -- 1/4 mile
+  ROLLOUT_M = 0.3,           -- how far a car moves before its run counts as started (RT / jump start)
+  STARTER_KN5 = '',
+  STARTER_KSANIM = '',
+  ANIM_LENGTH_MS = 6000,
+  ANIM_DROP_MS = 4600,
+  MODEL_SCALE = 1.0,
+  MODEL_Y_OFFSET = 0.0,      -- raise/lower the model (m) if its feet aren't on the ground
+  MODEL_YAW_OFFSET = 0.0,    -- turn the model (degrees) if it doesn't face the cars
+  OFFER_OPEN_S = 15,         -- how long an offer stays up
+  OFFER_EVERY_S = 60,        -- wait after an offer nobody took before the next one
+  AFTER_RACE_S = 20,         -- wait after a race before the next offer
+  STARTUP_WAIT_S = 20,       -- a player who just joined waits this long before running offers
+  TELEPORT_HOLD_MS = 3000,   -- cars are held in place this long after teleport, then the tree starts
+  MAX_RACE_S = 40,           -- after GO: not at the finish by then = DNF
+  RESULTS_SHOW_S = 12,
+}
+
+-- Tree timings (milliseconds), same steps as the ZMAX tree
+local T_PRESTAGE, T_STAGE, T_AMBER = 2000, 2000, 200
+local GO_AFTER_SEQ = T_PRESTAGE + T_STAGE + 3 * T_AMBER   -- 4600 ms from tree start to GO
+
+---------------------------------------------------------------------------------------------------
+-- per-server settings
+---------------------------------------------------------------------------------------------------
+local function unquote(v)
+  if type(v) ~= 'string' then return v end
+  return (v:gsub('^%s*[\'"]?', ''):gsub('[\'"]?%s*$', ''))
+end
+
+pcall(function ()
+  local layout = {}
+  for k, v in pairs(CFG) do layout['STREETRACE_' .. k] = v end
+  local got = ac.configValues(layout)
+  if not got then return end
+  for k, def in pairs(CFG) do
+    local v = unquote(got['STREETRACE_' .. k])
+    if v ~= nil and v ~= '' then
+      if type(def) == 'number' then v = tonumber(v) end
+      if v ~= nil then CFG[k] = v end
+    end
+  end
+end)
+
+---------------------------------------------------------------------------------------------------
+-- helpers
+---------------------------------------------------------------------------------------------------
+local U = {}
+
+function U.now()
+  local sim = ac.getSim()
+  return (sim and sim.currentServerTime) or 0
+end
+
+function U.clamp(x, a, b) if x < a then return a elseif x > b then return b end return x end
+
+local hitP, hitN, rayFrom, DOWN = vec3(), vec3(), vec3(), vec3(0, -1, 0)
+function U.ground(x, y, z)
+  rayFrom:set(x, y + 2, z)
+  local ok, d = pcall(physics.raycastTrack, rayFrom, DOWN, 12, hitP, hitN)
+  if ok and d and d >= 0 then return hitP.y end
+  return nil
+end
+
+function U.carCount()
+  local sim = ac.getSim()
+  return (sim and sim.carsCount) or 0
+end
+
+-- players by session ID (car indexes differ on every PC: index 0 is always your own car)
+function U.humans()
+  local list = {}
+  for i = 0, U.carCount() - 1 do
+    local c = ac.getCar(i)
+    if c and c.isConnected and not c.isAIControlled then list[#list + 1] = c end
+  end
+  return list
+end
+
+function U.carBySid(sid)
+  for i = 0, U.carCount() - 1 do
+    local c = ac.getCar(i)
+    if c and c.sessionID == sid then return c, i end
+  end
+  return nil
+end
+
+function U.mySid()
+  local c = ac.getCar(0)
+  return c and c.sessionID or -1
+end
+
+function U.nameOf(sid)
+  local c, i = U.carBySid(sid)
+  if not c then return 'Player ' .. tostring(sid) end
+  local ok, n = pcall(ac.getDriverName, i)
+  if ok and n and n ~= '' then return tostring(n) end
+  return 'Player ' .. tostring(sid)
+end
+
+function U.isTyping()
+  for _, name in ipairs({ 'wantCaptureKeyboard', 'anyItemFocused', 'anyItemActive' }) do
+    local fn = ui[name]
+    if type(fn) == 'function' then
+      local ok, res = pcall(fn)
+      if ok and res then return true end
+    end
+  end
+  return false
+end
+
+function U.button(id, vk)
+  local ok, b = pcall(function () return ac.ControlButton(id, { keyboard = { key = vk } }) end)
+  if ok and b then return b end
+  local fb = { was = false }
+  function fb:pressed()
+    local d = ac.isKeyDown(vk); local p = d and not self.was; self.was = d; return p
+  end
+  return fb
+end
+
+local KEY = {
+  accept = U.button('__mkelite_streetrace_accept', 0x59),   -- Y
+  dismiss = U.button('__mkelite_streetrace_dismiss', 0x4E), -- N
+  setup = U.button('__mkelite_streetrace_setup', 0x76),     -- F7
+}
+
+---------------------------------------------------------------------------------------------------
+-- the race spot
+---------------------------------------------------------------------------------------------------
+local SC = { ok = false }
+
+local function buildScene()
+  SC.ok = not (CFG.CENTER_X == 0 and CFG.CENTER_Y == 0 and CFG.CENTER_Z == 0)
+  local h = math.rad(CFG.HEADING)
+  SC.cx, SC.cy, SC.cz = CFG.CENTER_X, CFG.CENTER_Y, CFG.CENTER_Z
+  SC.fx, SC.fz = math.sin(h), math.cos(h)          -- race direction
+  SC.sx, SC.sz = SC.fz, -SC.fx                      -- sideways
+  local half = CFG.LANE_GAP_M * 0.5
+  SC.lane = {
+    { x = SC.cx + SC.sx * half, z = SC.cz + SC.sz * half },   -- lane 1: first player to accept
+    { x = SC.cx - SC.sx * half, z = SC.cz - SC.sz * half },   -- lane 2
+  }
+  SC.stx, SC.stz = SC.cx + SC.fx * CFG.STARTER_AHEAD_M, SC.cz + SC.fz * CFG.STARTER_AHEAD_M
+  SC.sty = U.ground(SC.stx, SC.cy, SC.stz) or SC.cy
+end
+buildScene()
+
+---------------------------------------------------------------------------------------------------
+-- shared race state (every player runs the same logic on the same messages)
+---------------------------------------------------------------------------------------------------
+local K_OPEN, K_ACCEPT, K_LOCK, K_RESULT, K_HELLO = 1, 2, 3, 4, 5
+local HELLO_EVERY_S, HELLO_LOST_S = 10, 25   -- players running this script say hello; AI cars and players without CSP never do
+local F_FOUL, F_DNF, F_LAUNCHED = 1, 2, 4
+
+local R = {
+  state = 'IDLE',          -- IDLE / OPEN / RACE / RESULTS
+  offer = 0, expire = 0,
+  accepts = {},            -- session IDs in arrival order
+  iAccepted = false, dismissed = false,
+  a = -1, b = -1, go = 0,
+  names = {},
+  res = {},                -- [sid] = { rt, et, fin, foul, dnf, launched }
+  shownUntil = 0,
+  clock = 0,               -- seconds since this script started (local)
+  nextOfferAt = CFG.STARTUP_WAIT_S,
+  lockSentFor = -1, openSentAt = -1e9,
+  winner = nil, margin = nil,
+  seen = {},               -- [sid] = R.clock when we last heard from that player's script
+  helloAt = 0,
+}
+
+local ME = { racing = false, sign = 1 }   -- this player's own run; sign: direction fix for teleport, kept between races
+
+local send   -- set below
+
+local function toIdle(cooldown)
+  R.state = 'IDLE'
+  R.nextOfferAt = R.clock + cooldown
+end
+
+local function decideWinner()
+  local A, B = R.res[R.a], R.res[R.b]
+  local fa, fb = A and A.foul, B and B.foul
+  R.winner, R.margin = nil, nil
+  if fa and not fb then R.winner = B and R.b or nil; return end   -- no result = left the race, can't win
+  if fb and not fa then R.winner = A and R.a or nil; return end
+  if fa and fb then R.winner = (A.rt <= B.rt) and R.b or R.a; return end   -- jumped first loses
+  local okA = A and not A.dnf
+  local okB = B and not B.dnf
+  if okA and okB then
+    R.winner = (A.fin <= B.fin) and R.a or R.b
+    R.margin = math.abs(A.fin - B.fin)
+  elseif okA then R.winner = R.a
+  elseif okB then R.winner = R.b end
+end
+
+local function endRace()
+  if R.state ~= 'RACE' then return end
+  decideWinner()
+  R.state = 'RESULTS'
+  R.shownUntil = R.clock + CFG.RESULTS_SHOW_S
+  ME.racing = false
+end
+
+local function startMyRun(lane)
+  local car = ac.getCar(0)
+  if not car then return end
+  local L = SC.lane[lane]
+  local gNow = U.ground(car.position.x, car.position.y, car.position.z)
+  local lift = gNow and U.clamp(car.position.y - gNow, 0.15, 1.5) or 0.5
+  local gy = U.ground(L.x, SC.cy, L.z) or SC.cy
+  ME.racing, ME.lane = true, lane
+  ME.px, ME.py, ME.pz = L.x, gy + lift, L.z
+  ME.launched, ME.launchT, ME.finished, ME.finT, ME.foul, ME.sent = false, nil, false, nil, false, false
+  ME.prevD, ME.prevT, ME.dirChecks, ME.checkAt = 0, U.now(), 0, nil
+  ME.tpError = nil
+end
+
+local function onMessage(sender, m)
+  if not sender then return end                      -- from the server itself: not ours
+  local from = sender.sessionID
+  local k = m.kind
+  R.seen[from] = R.clock
+  if k == K_HELLO then return
+  elseif k == K_OPEN then
+    if R.state == 'RACE' then return end
+    if R.state == 'OPEN' and R.offer == m.offer then return end
+    R.state, R.offer, R.expire = 'OPEN', m.offer, m.t
+    R.accepts, R.iAccepted, R.dismissed = {}, false, false
+  elseif k == K_ACCEPT then
+    if R.state ~= 'OPEN' or m.offer ~= R.offer then return end
+    for _, s in ipairs(R.accepts) do if s == from then return end end
+    R.accepts[#R.accepts + 1] = from
+  elseif k == K_LOCK then
+    if R.state == 'RACE' then return end
+    R.state, R.offer, R.a, R.b, R.go = 'RACE', m.offer, m.a, m.b, m.t
+    R.res, R.winner, R.margin = {}, nil, nil
+    R.names = { [m.a] = U.nameOf(m.a), [m.b] = U.nameOf(m.b) }
+    local me = U.mySid()
+    if me == m.a then startMyRun(1) elseif me == m.b then startMyRun(2) else ME.racing = false end
+  elseif k == K_RESULT then
+    if m.offer ~= R.offer or (R.state ~= 'RACE' and R.state ~= 'RESULTS') then return end
+    if m.a ~= R.a and m.a ~= R.b then return end
+    R.res[m.a] = {
+      rt = m.rt, et = m.et, fin = m.fin,
+      foul = bit.band(m.flags, F_FOUL) ~= 0, dnf = bit.band(m.flags, F_DNF) ~= 0,
+      launched = bit.band(m.flags, F_LAUNCHED) ~= 0,
+    }
+    if R.state == 'RACE' and R.res[R.a] and R.res[R.b] then endRace()
+    elseif R.state == 'RESULTS' then decideWinner() end
+  end
+end
+
+send = ac.OnlineEvent({
+  ac.StructItem.key('mkeliteStreetRaceV1'),
+  kind = ac.StructItem.byte(),
+  flags = ac.StructItem.byte(),
+  offer = ac.StructItem.int32(),
+  a = ac.StructItem.int32(),
+  b = ac.StructItem.int32(),
+  t = ac.StructItem.double(),
+  rt = ac.StructItem.float(),
+  et = ac.StructItem.float(),
+  fin = ac.StructItem.float(),
+}, function (sender, m)
+  local ok, err = pcall(onMessage, sender, m)
+  if not ok then ac.log('MkElite Street Race: message failed: ' .. tostring(err)) end
+end)
+
+---------------------------------------------------------------------------------------------------
+-- host: the connected player with the lowest session ID runs offers and picks the two racers
+---------------------------------------------------------------------------------------------------
+local function hostSid(humans)
+  local best
+  for _, c in ipairs(humans) do if not best or c.sessionID < best then best = c.sessionID end end
+  return best
+end
+
+local function stillHere(sid)
+  local c = U.carBySid(sid)
+  return c ~= nil and c.isConnected
+end
+
+-- players running this script (heard from recently and still connected), plus ourselves
+local function scriptPlayers()
+  local list, me = {}, U.mySid()
+  for _, c in ipairs(U.humans()) do
+    local t = R.seen[c.sessionID]
+    if c.sessionID == me or (t and R.clock - t < HELLO_LOST_S) then list[#list + 1] = c end
+  end
+  return list
+end
+
+local function updateHost()
+  if R.clock >= R.helloAt then
+    R.helloAt = R.clock + HELLO_EVERY_S
+    send({ kind = K_HELLO })
+  end
+  local humans = scriptPlayers()
+  R.humanCount = #humans
+  R.host = hostSid(humans)
+  if not SC.ok or R.host ~= U.mySid() or R.clock < CFG.STARTUP_WAIT_S then return end
+  local now = U.now()
+  if R.state == 'IDLE' and #humans >= 2 and R.clock >= R.nextOfferAt and R.clock - R.openSentAt > 3 then
+    R.openSentAt = R.clock
+    R.nextOfferAt = R.clock + CFG.OFFER_EVERY_S
+    send({ kind = K_OPEN, offer = math.floor(now / 100) % 2000000000, t = now + CFG.OFFER_OPEN_S * 1000 })
+  elseif R.state == 'OPEN' and R.lockSentFor ~= R.offer then
+    local picked = {}
+    for _, s in ipairs(R.accepts) do
+      if stillHere(s) then picked[#picked + 1] = s end
+      if #picked == 2 then break end
+    end
+    if #picked == 2 then
+      R.lockSentFor = R.offer
+      send({ kind = K_LOCK, offer = R.offer, a = picked[1], b = picked[2],
+             t = now + CFG.TELEPORT_HOLD_MS + GO_AFTER_SEQ })
+    end
+  end
+end
+
+---------------------------------------------------------------------------------------------------
+-- this player's run: teleport + hold, then measure RT / ET
+---------------------------------------------------------------------------------------------------
+local function teleport()
+  local ok, err = pcall(physics.setCarPosition, 0, vec3(ME.px, ME.py, ME.pz), vec3(SC.fx * ME.sign, 0, SC.fz * ME.sign))
+  if not ok then ME.tpError = tostring(err) end
+  if physics.setCarVelocity then pcall(physics.setCarVelocity, 0, vec3(0, 0, 0)) end
+  return ok
+end
+
+local function sendResult(dnf)
+  if ME.sent then return end
+  ME.sent = true
+  local flags = 0
+  if ME.foul then flags = flags + F_FOUL end
+  if dnf then flags = flags + F_DNF end
+  if ME.launched then flags = flags + F_LAUNCHED end
+  local rt = ME.launched and (ME.launchT - R.go) / 1000 or 0
+  local et = (ME.finished and ME.launched) and (ME.finT - ME.launchT) / 1000 or 0
+  local fin = ME.finished and (ME.finT - R.go) / 1000 or 0
+  send({ kind = K_RESULT, offer = R.offer, a = U.mySid(), flags = flags, rt = rt, et = et, fin = fin })
+end
+
+local function updateMyRun()
+  if not ME.racing or R.state ~= 'RACE' then return end
+  local car = ac.getCar(0)
+  if not car then return end
+  local now = U.now()
+  local seqStart = R.go - GO_AFTER_SEQ
+
+  if now < seqStart then
+    -- teleport and hold. 0.3 s after a teleport, check the car really faces the race direction: if it
+    -- faces backwards, this CSP build reads the direction the other way round, so flip it (kept for later races).
+    if ME.checkAt and now >= ME.checkAt and ME.dirChecks < 2 then
+      local lk = car.look
+      if lk and (lk.x * SC.fx + lk.z * SC.fz) < 0 then
+        ME.sign = -ME.sign
+        ME.dirChecks = ME.dirChecks + 1
+        ME.checkAt = now + 300
+      else
+        ME.dirChecks = 2
+      end
+    end
+    teleport()
+    if not ME.checkAt then ME.checkAt = now + 300 end
+    ME.prevD, ME.prevT = 0, now
+    return
+  end
+
+  local d = (car.position.x - ME.px) * SC.fx + (car.position.z - ME.pz) * SC.fz
+  local function cross(target)
+    if d == ME.prevD then return now end
+    return ME.prevT + (target - ME.prevD) / (d - ME.prevD) * (now - ME.prevT)
+  end
+  if not ME.launched and d >= CFG.ROLLOUT_M then
+    ME.launched, ME.launchT = true, cross(CFG.ROLLOUT_M)
+    if ME.launchT < R.go then ME.foul = true end
+  end
+  if ME.launched and not ME.finished and d >= CFG.RACE_DISTANCE_M then
+    ME.finished, ME.finT = true, cross(CFG.RACE_DISTANCE_M)
+    sendResult(false)
+  end
+  ME.prevD, ME.prevT = d, now
+  if not ME.sent and now > R.go + CFG.MAX_RACE_S * 1000 then sendResult(true) end
+end
+
+---------------------------------------------------------------------------------------------------
+-- the starter: KN5 + ksanim, or a stick figure until a model is set
+---------------------------------------------------------------------------------------------------
+local ST = { node = nil, anim = nil, status = 'no model set: stick figure stands in', progress = 0 }
+
+-- animation position 0..1 at server time `now`: first frame before the race, hands drop at GO
+function ST.progressAt(now)
+  if R.state ~= 'RACE' and R.state ~= 'RESULTS' then return 0 end
+  local start = R.go - CFG.ANIM_DROP_MS
+  return U.clamp((now - start) / math.max(1, CFG.ANIM_LENGTH_MS), 0, 1)
+end
+
+-- stick figure arm angle (0 = down, pi = straight up), same timing as the real animation should have
+function ST.armAngle(now)
+  if R.state ~= 'RACE' and R.state ~= 'RESULTS' then return 0.15 end
+  local seqStart = R.go - GO_AFTER_SEQ
+  if now < seqStart then return 0.15 end
+  if now < R.go then
+    return 0.15 + (math.pi - 0.25) * U.clamp((now - seqStart) / 600, 0, 1)   -- raise over 0.6 s, hold
+  end
+  return (math.pi - 0.1) + (0.5 - (math.pi - 0.1)) * U.clamp((now - R.go) / 150, 0, 1)   -- drop in 0.15 s
+end
+
+local function placeStarter()
+  if not ST.node then return end
+  local yaw = math.rad(CFG.MODEL_YAW_OFFSET)
+  local lx, lz = -SC.fx, -SC.fz                     -- faces the cars
+  local c, s = math.cos(yaw), math.sin(yaw)
+  pcall(function ()
+    ST.node:setPosition(vec3(SC.stx, SC.sty + CFG.MODEL_Y_OFFSET, SC.stz))
+    ST.node:setOrientation(vec3(lx * c - lz * s, 0, lx * s + lz * c), vec3(0, 1, 0))
+    if CFG.MODEL_SCALE ~= 1 and ST.node.setScale then ST.node:setScale(vec3(CFG.MODEL_SCALE, CFG.MODEL_SCALE, CFG.MODEL_SCALE)) end
+  end)
+end
+
+local function fetch(url, loader, done)
+  if not url:match('^https?://') then done(url) return end
+  local fn = web and web[loader]
+  if type(fn) ~= 'function' then ST.status = 'this CSP build has no web.' .. loader; return end
+  fn(url, function (err, path)
+    if (not path or path == '') and type(err) == 'string' and err:match('%.%w+$') and not err:find(' ') then path, err = err, nil end
+    if path and path ~= '' then done(path) else ST.status = 'download failed: ' .. tostring(err) end
+  end)
+end
+
+local function loadStarter()
+  if not SC.ok or CFG.STARTER_KN5 == '' then return end
+  ST.status = 'loading model...'
+  fetch(CFG.STARTER_KN5, 'loadRemoteModel', function (path)
+    local ok, node = pcall(function () return ac.findNodes('dynamicRoot:yes'):loadKN5(path) end)
+    if not ok or not node or (node.empty and node:empty()) then
+      ST.status = 'model failed to load: ' .. tostring(ok and path or node)
+      return
+    end
+    ST.node = node
+    ST.status = 'model loaded'
+    placeStarter()
+    if CFG.STARTER_KSANIM ~= '' then
+      fetch(CFG.STARTER_KSANIM, 'loadRemoteAnimation', function (apath)
+        ST.anim = apath
+        ST.status = 'model + animation loaded'
+        pcall(function () ST.node:setAnimation(ST.anim, 0, true) end)
+      end)
+    end
+  end)
+end
+pcall(loadStarter)
+
+local function updateStarter()
+  if not ST.node or not ST.anim then return end
+  local p = ST.progressAt(U.now())
+  ST.progress = p
+  pcall(function () ST.node:setAnimation(ST.anim, p) end)
+end
+
+local LINE = {}
+function LINE.draw(a, b, col)
+  if render.debugLine then render.debugLine(a, b, col) return end
+  local up = vec3(0, 0.02, 0)
+  render.quad(a, b, b + up, a + up, col)
+end
+
+local function drawStickFigure()
+  local now = U.now()
+  local x, y, z = SC.stx, SC.sty, SC.stz
+  local fx, fz = -SC.fx, -SC.fz                 -- faces the cars
+  local sx, sz = SC.sx, SC.sz
+  local col = rgbm(1, 0.85, 0.2, 1)
+  local function P(f, s, h) return vec3(x + fx * f + sx * s, y + h, z + fz * f + sz * s) end
+  LINE.draw(P(0, 0.12, 0), P(0, 0.1, 0.95), col)       -- legs
+  LINE.draw(P(0, -0.12, 0), P(0, -0.1, 0.95), col)
+  LINE.draw(P(0, 0, 0.95), P(0, 0, 1.5), col)          -- body
+  LINE.draw(P(0, 0.2, 1.45), P(0, -0.2, 1.45), col)    -- shoulders
+  LINE.draw(P(0.1, 0, 1.62), P(0, 0.1, 1.72), col)     -- head
+  LINE.draw(P(0, 0.1, 1.72), P(-0.1, 0, 1.62), col)
+  LINE.draw(P(-0.1, 0, 1.62), P(0, -0.1, 1.52), col)
+  LINE.draw(P(0, -0.1, 1.52), P(0.1, 0, 1.62), col)
+  local th = ST.armAngle(now)
+  local up, fwd = -math.cos(th) * 0.65, math.sin(th) * 0.65
+  LINE.draw(P(0, 0.2, 1.45), P(fwd, 0.25, 1.45 + up), col)
+  LINE.draw(P(0, -0.2, 1.45), P(fwd, -0.25, 1.45 + up), col)
+end
+
+---------------------------------------------------------------------------------------------------
+-- setup preview (F7): lanes, starter spot, finish line
+---------------------------------------------------------------------------------------------------
+local SETUP = { open = false }
+
+local function drawSetupPreview()
+  local col, fin = rgbm(0.2, 1, 0.4, 1), rgbm(1, 0.2, 0.2, 1)
+  local y = SC.cy + 0.05
+  for _, L in ipairs(SC.lane) do
+    local gy = (U.ground(L.x, SC.cy, L.z) or SC.cy) + 0.05
+    LINE.draw(vec3(L.x - SC.sx * 0.9, gy, L.z - SC.sz * 0.9), vec3(L.x + SC.sx * 0.9, gy, L.z + SC.sz * 0.9), col)
+    LINE.draw(vec3(L.x, gy, L.z), vec3(L.x + SC.fx * 2.2, gy, L.z + SC.fz * 2.2), col)
+  end
+  local D = CFG.RACE_DISTANCE_M
+  local ex, ez = SC.cx + SC.fx * D, SC.cz + SC.fz * D
+  local ey = (U.ground(ex, SC.cy, ez) or y) + 0.05
+  local w = CFG.LANE_GAP_M + 3
+  LINE.draw(vec3(ex - SC.sx * w * 0.5, ey, ez - SC.sz * w * 0.5), vec3(ex + SC.sx * w * 0.5, ey, ez + SC.sz * w * 0.5), fin)
+  LINE.draw(vec3(SC.cx, y, SC.cz), vec3(ex, ey, ez), rgbm(1, 1, 1, 0.5))
+end
+
+---------------------------------------------------------------------------------------------------
+-- screen drawing
+---------------------------------------------------------------------------------------------------
+local D = {}
+pcall(function () D.font = ui.DWriteFont('Segoe UI'):weight(ui.DWriteFont.Weight.Bold) end)
+
+function D.text(s, size, p, col, center)
+  s = tostring(s)
+  if D.font then
+    ui.pushDWriteFont(D.font)
+    local w = center and ui.measureDWriteText(s, size).x or 0
+    ui.dwriteDrawText(s, size, vec2(p.x - w * 0.5, p.y), col)
+    ui.popDWriteFont()
+  else
+    ui.drawText(s, vec2(p.x - (center and #s * size * 0.25 or 0), p.y), col)
+  end
+end
+
+function D.panel(x1, y1, x2, y2) ui.drawRectFilled(vec2(x1, y1), vec2(x2, y2), rgbm(0, 0, 0, 0.78), 8) end
+
+function D.button(x1, y1, x2, y2, label, col)
+  local m = ui.mousePos()
+  local over = m.x >= x1 and m.x <= x2 and m.y >= y1 and m.y <= y2
+  ui.drawRectFilled(vec2(x1, y1), vec2(x2, y2), over and rgbm(col.r, col.g, col.b, 1) or col, 6)
+  D.text(label, 17, vec2((x1 + x2) * 0.5, y1 + 7), rgbm(1, 1, 1, 1), true)
+  return over and ui.mouseClicked(ui.MouseButton.Left)
+end
+
+local C_WHITE, C_DIM = rgbm(1, 1, 1, 1), rgbm(0.75, 0.75, 0.75, 1)
+local C_AMBER, C_GREEN, C_RED = rgbm(1, 0.55, 0, 1), rgbm(0.1, 1, 0.2, 1), rgbm(1, 0.15, 0.1, 1)
+
+local function acceptOffer()
+  if R.state ~= 'OPEN' or R.iAccepted then return end
+  R.iAccepted = true
+  send({ kind = K_ACCEPT, offer = R.offer })
+end
+
+local function drawOffer(W)
+  local x1, x2, y1 = W * 0.5 - 230, W * 0.5 + 230, 80
+  D.panel(x1, y1, x2, y1 + 150)
+  D.text('1v1 STREET RACE', 28, vec2(W * 0.5, y1 + 12), C_AMBER, true)
+  local left = math.max(0, math.ceil((R.expire - U.now()) / 1000))
+  if R.iAccepted then
+    D.text('Accepted. Waiting for an opponent...  ' .. left .. 's', 17, vec2(W * 0.5, y1 + 58), C_WHITE, true)
+  else
+    D.text('First two to accept race the 1/4 mile.  ' .. left .. 's', 17, vec2(W * 0.5, y1 + 58), C_WHITE, true)
+    if D.button(x1 + 30, y1 + 98, W * 0.5 - 10, y1 + 134, 'ACCEPT  [Y]', rgbm(0.1, 0.55, 0.15, 0.85)) then acceptOffer() end
+    if D.button(W * 0.5 + 10, y1 + 98, x2 - 30, y1 + 134, 'NO THANKS  [N]', rgbm(0.35, 0.35, 0.35, 0.85)) then R.dismissed = true end
+  end
+  if #R.accepts > 0 then
+    D.text(#R.accepts .. ' accepted', 14, vec2(W * 0.5, y1 + 80), C_DIM, true)
+  end
+end
+
+local function drawTree(W)
+  local now = U.now()
+  local seqStart = R.go - GO_AFTER_SEQ
+  local t = now - seqStart
+  local opp = (U.mySid() == R.a) and R.b or R.a
+  local x, y1 = W * 0.5, 70
+  D.panel(x - 170, y1, x + 170, y1 + 150)
+  D.text('vs ' .. tostring(R.names[opp] or '?'), 20, vec2(x, y1 + 8), C_WHITE, true)
+  local function lamp(cx, cy, on, col)
+    ui.drawCircleFilled(vec2(cx, cy), 11, on and col or rgbm(0.15, 0.15, 0.15, 1), 20)
+  end
+  local yy = y1 + 52
+  lamp(x - 90, yy, t >= 0, C_WHITE)                                   -- pre-stage
+  lamp(x - 60, yy, t >= T_PRESTAGE, C_WHITE)                          -- stage
+  for i = 1, 3 do
+    local a0 = T_PRESTAGE + T_STAGE + (i - 1) * T_AMBER
+    lamp(x - 30 + (i - 1) * 30, yy, t >= a0 and t < a0 + T_AMBER, C_AMBER)
+  end
+  lamp(x + 60, yy, t >= GO_AFTER_SEQ and not ME.foul, C_GREEN)
+  lamp(x + 90, yy, ME.foul, C_RED)
+  local msg, col
+  if t < 0 then msg, col = 'GET READY', C_WHITE
+  elseif ME.foul then msg, col = 'JUMP START!', C_RED
+  elseif t < GO_AFTER_SEQ then msg, col = 'STAGE...', C_AMBER
+  elseif ME.finished then msg, col = 'FINISHED', C_GREEN
+  else
+    msg, col = 'GO!', C_GREEN
+    local done = (ME.prevD or 0) / CFG.RACE_DISTANCE_M
+    if t > GO_AFTER_SEQ + 1500 then msg = string.format('%.0f m to go', math.max(0, CFG.RACE_DISTANCE_M - (ME.prevD or 0))) end
+    if done < 0 then msg = 'Wrong way!' end
+  end
+  D.text(msg, 26, vec2(x, y1 + 76), col, true)
+  if ME.tpError then D.text('Teleport blocked: ' .. ME.tpError, 13, vec2(x, y1 + 120), C_RED, true) end
+end
+
+local function drawSpectator(W)
+  D.panel(W * 0.5 - 220, 70, W * 0.5 + 220, 108)
+  D.text('STREET RACE:  ' .. tostring(R.names[R.a]) .. '  vs  ' .. tostring(R.names[R.b]), 18,
+    vec2(W * 0.5, 79), C_AMBER, true)
+end
+
+local function fmt(v) return string.format('%.3f', v) end
+
+local function drawResults(W)
+  local x1, x2, y1 = W * 0.5 - 280, W * 0.5 + 280, 70
+  D.panel(x1, y1, x2, y1 + 190)
+  if R.winner then
+    D.text('WINNER:  ' .. tostring(R.names[R.winner]), 30, vec2(W * 0.5, y1 + 12), C_GREEN, true)
+  else
+    D.text('NO WINNER', 30, vec2(W * 0.5, y1 + 12), C_RED, true)
+  end
+  local cols = { x1 + 24, x1 + 270, x1 + 370 }
+  D.text('DRIVER', 14, vec2(cols[1], y1 + 62), C_DIM)
+  D.text('RT', 14, vec2(cols[2], y1 + 62), C_DIM)
+  D.text('1/4 MILE', 14, vec2(cols[3], y1 + 62), C_DIM)
+  for i, sid in ipairs({ R.a, R.b }) do
+    local y = y1 + 62 + i * 34
+    local r = R.res[sid]
+    local col = (sid == R.winner) and C_GREEN or C_WHITE
+    D.text(R.names[sid] or '?', 18, vec2(cols[1], y), col)
+    if not r then
+      D.text('no result', 18, vec2(cols[2], y), C_RED)
+    else
+      D.text(r.launched and fmt(r.rt) or '-', 18, vec2(cols[2], y), r.foul and C_RED or col)
+      local et = r.dnf and 'DNF' or (fmt(r.et) .. ' s')
+      if r.foul then et = et .. '  JUMP' end
+      D.text(et, 18, vec2(cols[3], y), (r.dnf or r.foul) and C_RED or col)
+    end
+  end
+  if R.margin then
+    D.text('won by ' .. fmt(R.margin) .. ' s', 15, vec2(W * 0.5, y1 + 160), C_DIM, true)
+  end
+end
+
+local function drawSetupPanel()
+  local car = ac.getCar(0)
+  if not car then return end
+  local h = math.deg(math.atan2(car.look.x, car.look.z))
+  local lines = {
+    'STREET RACE setup (F7 to close)   build ' .. BUILD,
+    'Paste into this script\'s [SCRIPT_...] section in csp_extra_options.ini:',
+    string.format('STREETRACE_CENTER_X = %.2f', car.position.x),
+    string.format('STREETRACE_CENTER_Y = %.2f', car.position.y),
+    string.format('STREETRACE_CENTER_Z = %.2f', car.position.z),
+    string.format('STREETRACE_HEADING = %.1f', h),
+    '',
+    'Race spot: ' .. (SC.ok and string.format('%.1f, %.1f, %.1f  heading %.1f', SC.cx, SC.cy, SC.cz, CFG.HEADING) or 'NOT SET'),
+    'Starter: ' .. ST.status,
+    'State: ' .. R.state .. '   players: ' .. tostring(R.humanCount or 0) .. '   host: ' .. U.nameOf(R.host or -1),
+  }
+  D.panel(20, 120, 560, 130 + #lines * 22)
+  for i, l in ipairs(lines) do D.text(l, 15, vec2(32, 106 + i * 22), i <= 2 and C_AMBER or C_WHITE) end
+end
+
+---------------------------------------------------------------------------------------------------
+-- main
+---------------------------------------------------------------------------------------------------
+local ERR = {}
+local function guard(name, fn, ...)
+  local ok, err = pcall(fn, ...)
+  if not ok and not ERR[name] then ERR[name] = true; ac.log('MkElite Street Race: ' .. name .. ' failed: ' .. tostring(err)) end
+end
+
+local function updateState()
+  if R.state == 'OPEN' and U.now() > R.expire + 1500 then
+    toIdle(CFG.OFFER_EVERY_S)
+  elseif R.state == 'RACE' and U.now() > R.go + (CFG.MAX_RACE_S + 5) * 1000 then
+    endRace()
+  elseif R.state == 'RESULTS' and R.clock > R.shownUntil then
+    toIdle(CFG.AFTER_RACE_S)
+  end
+end
+
+local function updateKeys()
+  local typing = U.isTyping()
+  local setup, yes, no = KEY.setup:pressed(), KEY.accept:pressed(), KEY.dismiss:pressed()   -- read every frame
+  if setup and not typing then SETUP.open = not SETUP.open end
+  if R.state == 'OPEN' and not R.dismissed and not typing then
+    if yes then acceptOffer() end
+    if no then R.dismissed = true end
+  end
+end
+
+function script.update(dt)
+  R.clock = R.clock + (dt or 0)
+  guard('keys', updateKeys)
+  guard('host', updateHost)
+  guard('run', updateMyRun)
+  guard('state', updateState)
+  guard('starter', updateStarter)
+end
+
+function script.draw3D()
+  if SC.ok and not ST.node then guard('stick figure', drawStickFigure) end
+  if SETUP.open and SC.ok then guard('setup preview', drawSetupPreview) end
+end
+
+function script.drawUI()
+  local W = ui.windowSize().x
+  if SETUP.open then guard('setup panel', drawSetupPanel) end
+  if R.state == 'OPEN' and not R.dismissed then guard('offer', drawOffer, W)
+  elseif R.state == 'RACE' then
+    if ME.racing then guard('tree', drawTree, W) else guard('spectator', drawSpectator, W) end
+  elseif R.state == 'RESULTS' then guard('results', drawResults, W) end
+end
+
+-- for the offline test harness only
+STREETRACE_TEST = { R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ }
