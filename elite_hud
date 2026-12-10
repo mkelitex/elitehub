@@ -53,7 +53,10 @@ local STREAK_SOUNDS = {
 -- Names that aren't on the current track are simply ignored. J shows how many were found.
 -- Drift sounds come from DRIFT_SOUND_SOURCE (driftsounds folder), off by default. A missing file just stays silent.
 ---------------------------------------------------------------------------
-local DRIFT_CLIP_MESHES = {}
+local DRIFT_CLIP_MESHES = {
+  '1ROAD.clip*',   -- 1ROAD.clip00 ... 1ROAD.clip018 and any added later (clip019 ... clip099, clip100 ...)
+  'clip0*',        -- same objects if the track lists them as clip00 ... clip099 under a 1ROAD node
+}
 local DRIFT_CLIP_BONUS    = 2500   -- points added to the chain for a Nice CLIP!
 local DRIFT_PERFECT_BONUS = 2500   -- points added to the chain for a Perfect CLIP!
 local DRIFT_SOUNDS = {
