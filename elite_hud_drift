@@ -109,7 +109,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-10.13'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.14'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -409,7 +409,15 @@ local fallbackPlayers = {}     -- ui.MediaPlayer fallback, one per path
 local soundLog = { 'No streak sound played yet' }   -- shown in settings, one entry per line
 local pendingCheck = nil       -- { t = seconds left, ev = audio event } to report if it is really playing
 
+local DK = {}   -- drift / leaderboard tuning numbers (kept in one table: Lua allows 200 locals per script)
+
+-- never show where files are hosted: any web address becomes just the file name
+function DK.hideUrls(str)
+  return (tostring(str):gsub('https?://%S+', function (u) return (u:match('([^/]+%.%w+)$') or 'online') end))
+end
+
 local function logSound(lines)
+  for i, l in ipairs(lines) do lines[i] = DK.hideUrls(l) end
   soundLog = lines
   for _, l in ipairs(lines) do ac.log('MkElite HUD sound: ' .. l) end
 end
@@ -460,7 +468,9 @@ local function playFile(file, vol, what, channel, quiet, source)
   if not file or file == '' then logSound({ 'No file set for ' .. what }); return end
   local lines = { 'Sound: ' .. file }
   local okP, full = pcall(absPath, file, source)
-  if not okP then full = nil; lines[#lines + 1] = 'Full path failed: ' .. shortErr(full) else lines[#lines + 1] = 'Path: ' .. full end
+  if not okP then full = nil; lines[#lines + 1] = 'Full path failed: ' .. shortErr(full)
+  elseif isURL(full) then lines[#lines + 1] = 'From: online'
+  else lines[#lines + 1] = 'Path: ' .. full end
   local web = full and isURL(full)
   if full and not web and io and type(io.fileExists) == 'function' then
     local okE, exists = pcall(io.fileExists, full)
@@ -521,7 +531,7 @@ end
 -- word-wrapped status lines for the settings window
 local function drawSoundLog()
   for _, line in ipairs(soundLog) do
-    local rest = line
+    local rest = DK.hideUrls(line)
     while #rest > 60 do
       local cut = rest:sub(1, 60):match('^.*()[ /\\]') or 60
       ui.text(rest:sub(1, cut))
@@ -688,7 +698,6 @@ end
 -- Server leaderboard client: sends improved bests, fetches the top 10 for your car.
 -- One request at a time (CSP allows two), nothing at all when LEADERBOARD_URL is empty.
 ---------------------------------------------------------------------------
-local DK = {}   -- drift / leaderboard tuning numbers (kept in one table: Lua allows 200 locals per script)
 DK.LB_REFRESH = 30             -- seconds between refreshes while the board is open
 DK.LB_TIMEOUT = 15             -- give up on a request after this long
 local LB = { url = LEADERBOARD_URL, open = nil, data = {}, known = {}, queue = {}, busy = false, busyT = 0,
@@ -2153,7 +2162,7 @@ function DK.boardColumn(x, o, k, board, title, editing)
   end
   local foot
   local bst = LB.status ~= '' and LB.status or (LB.boardStatus and LB.boardStatus[board])
-  if bst then foot = bst
+  if bst then foot = DK.hideUrls(bst)
   elseif not data and not editing then foot = 'Loading...'
   elseif data and #data.rows == 0 then foot = 'No records for this car yet'
   elseif data and data.you then
@@ -3375,7 +3384,7 @@ local function settingsUI()
   else
     if ui.checkbox('Send my best 1/4 mile and drift chains', S.lb_send) then S.lb_send = not S.lb_send end
     if ui.checkbox('Reminder every 5 minutes (Press L to see leaderboards!)', S.lb_remind) then S.lb_remind = not S.lb_remind end
-    if LB.status ~= '' then ui.text('Status: ' .. LB.status) end
+    if LB.status ~= '' then ui.text('Status: ' .. DK.hideUrls(LB.status)) end
   end
   ui.separator()
 
