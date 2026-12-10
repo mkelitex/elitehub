@@ -28,6 +28,8 @@ local IMAGE_SOURCE = 'apps/lua/mkelite_hud/'
 -- mp3 or wav. Leave a line as '' to play nothing for that streak.
 ---------------------------------------------------------------------------
 local SOUND_SOURCE = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/sounds/'
+-- drift sounds (and the drag timer's new-PB sound) come from their own folder
+local DRIFT_SOUND_SOURCE = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/driftsounds/'
 local STREAK_SOUNDS = {
   [2]  = 'streak_2.wav',    -- 2 perfect shifts in a row
   [3]  = 'streak_3.wav',
@@ -45,17 +47,28 @@ local STREAK_SOUNDS = {
 -- (0.6 m) without touching it adds +1 to the multiplier, within 1 ft (0.3 m) is a PERFECT CLIP (+2).
 -- Touching it loses the chain. Wildcards work: 'CONE_*' matches CONE_1, CONE_22 ...
 --   example: local DRIFT_CLIP_MESHES = { 'CONE_*', 'POLE_01', 'POLE_02' }
--- Drift sounds come from SOUND_SOURCE (same folder as the streak sounds), off by default.
+-- Drift sounds come from DRIFT_SOUND_SOURCE (driftsounds folder), off by default. A missing file just stays silent.
 ---------------------------------------------------------------------------
 local DRIFT_CLIP_MESHES = {}
 local DRIFT_SOUNDS = {
-  clip    = 'drift_clip.wav',     -- CLIP!
-  perfect = 'drift_perfect.wav',  -- PERFECT CLIP!
-  bank    = 'drift_bank.wav',     -- chain banked
-  fail    = 'drift_fail.wav',     -- chain lost
-  tick    = 'drift_tick.wav',     -- repeats while points rack up
-  multi   = 'drift_multi.wav',    -- multiplier went up (plays with the clip sound)
+  activate = 'drift_activate.wav', -- a new drift chain starts
+  bank     = 'drift_bank01.wav',   -- chain banked
+  bankBig  = 'drift_bank02.wav',   -- chain banked at x3 multiplier or higher (DRIFT_BIG_BANK_MULT)
+  clip     = 'drift_clip.wav',     -- CLIP!
+  perfect  = 'drift_perfect.wav',  -- PERFECT CLIP!
+  fail     = 'drift_fail.wav',     -- chain lost
+  tick     = 'drift_tick.wav',     -- repeats while points rack up
 }
+-- multiplier went up: one sound per level; x6 to x10 use the last one
+local DRIFT_COMBO_SOUNDS = {
+  [2] = 'drift_combo_x2.wav',
+  [3] = 'drift_combo_x3.wav',
+  [4] = 'drift_combo_x4.wav',
+  [5] = 'drift_combo_x5.wav',
+}
+local DRIFT_BIG_BANK_MULT = 3
+-- drag timer: beat your own 1/4 mile best (from DRIFT_SOUND_SOURCE)
+local NEW_PB_SOUND = 'new_pb.wav'
 local DRIFT_TICK_EVERY = 0.2      -- seconds between ticks while drifting
 
 -- DRIFT SERVER SWITCH: on a drift server, add FORCE_DRIFT_MODE = 1 to this script's section in
@@ -187,7 +200,8 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   dm_enabled = false,     -- drift mode (always on when the server forces it)
   dm_sounds = false,      -- drift sounds (DRIFT_SOUNDS files)
   dm_volume = 0.25,       -- drift sound volume
-  dm_tick = true,         -- drift: points tick sound (needs drift sounds on)
+  dm_tick = true,
+  pbSound = true,         -- drag timer: sound when you beat your own 1/4 mile best         -- drift: points tick sound (needs drift sounds on)
   dm_best = 0 }           -- best banked chain
 for _, m in ipairs(MODULES) do
   defaults['on_' .. m.id] = true
@@ -232,6 +246,7 @@ S.layoutVer = LAYOUT_VERSION
 local function theme() return THEME_BY_ID[S.theme] or THEMES[1] end
 local STREAK_PRELOAD_PENDING = S.streakSounds
 local DRIFT_PRELOAD_PENDING = S.dm_sounds
+local PB_PRELOAD_PENDING = S.pbSound
 
 ---------------------------------------------------------------------------
 -- Helpers
@@ -342,9 +357,10 @@ local function logSound(lines)
   for _, l in ipairs(lines) do ac.log('MkElite HUD sound: ' .. l) end
 end
 
-local function absPath(file)
-  if SOUND_SOURCE:match('^https?://') then return SOUND_SOURCE .. file end
-  return ac.getFolder(ac.FolderID.Root) .. '/' .. SOUND_SOURCE .. file
+local function absPath(file, source)
+  source = source or SOUND_SOURCE
+  if source:match('^https?://') then return source .. file end
+  return ac.getFolder(ac.FolderID.Root) .. '/' .. source .. file
 end
 
 -- CSP's own sound-effect path: FMOD, plain 2D, one-shot, full volume in every camera view
@@ -382,10 +398,11 @@ local function shortErr(e) return (tostring(e):gsub('^.-:%d+: ', '')) end
 local function isURL(s) return s:match('^https?://') ~= nil end
 
 -- tries each way of loading the file, stops at the first that starts; every step is reported
-local function playFile(file, vol, what, channel, quiet)
+local function playFile(file, vol, what, channel, quiet, source)
+  source = source or SOUND_SOURCE
   if not file or file == '' then logSound({ 'No file set for ' .. what }); return end
   local lines = { 'Sound: ' .. file }
-  local okP, full = pcall(absPath, file)
+  local okP, full = pcall(absPath, file, source)
   if not okP then full = nil; lines[#lines + 1] = 'Full path failed: ' .. shortErr(full) else lines[#lines + 1] = 'Path: ' .. full end
   local web = full and isURL(full)
   if full and not web and io and type(io.fileExists) == 'function' then
@@ -398,7 +415,7 @@ local function playFile(file, vol, what, channel, quiet)
     tries[#tries + 1] = { 'Audio event, web URL', function () return startEvent(full, vol, channel) end }
   else
     if full then tries[#tries + 1] = { 'Audio event, full path', function () return startEvent(full, vol, channel) end } end
-    tries[#tries + 1] = { 'Audio event, relative path', function () return startEvent(SOUND_SOURCE .. file, vol, channel) end }
+    tries[#tries + 1] = { 'Audio event, relative path', function () return startEvent(source .. file, vol, channel) end }
     if full then tries[#tries + 1] = { 'Media player, full path', function () return startMediaPlayer(full, vol) end } end
   end
   for _, t in ipairs(tries) do
@@ -458,20 +475,25 @@ local function drawSoundLog()
 end
 
 -- web sounds: create one media player per file up front so they download before the first play
-local function preloadFiles(list)
-  if not isURL(SOUND_SOURCE) then return end
+local function preloadFiles(list, source)
+  source = source or SOUND_SOURCE
+  if not isURL(source) then return end
   for _, file in pairs(list) do
-    if file and file ~= '' and not fallbackPlayers[SOUND_SOURCE .. file] then
+    if file and file ~= '' and not fallbackPlayers[source .. file] then
       pcall(function ()
-        local pl = ui.MediaPlayer(SOUND_SOURCE .. file)
+        local pl = ui.MediaPlayer(source .. file)
         pl:setAutoPlay(false)
         pl:setLooping(false)
-        fallbackPlayers[SOUND_SOURCE .. file] = pl
+        fallbackPlayers[source .. file] = pl
       end)
     end
   end
 end
 local function preloadStreakSounds() preloadFiles(STREAK_SOUNDS) end
+local function preloadDriftSounds()
+  preloadFiles(DRIFT_SOUNDS, DRIFT_SOUND_SOURCE)
+  preloadFiles(DRIFT_COMBO_SOUNDS, DRIFT_SOUND_SOURCE)
+end
 
 local function playStreak(count)
   if not S.streakSounds or count < 2 then return end
@@ -609,6 +631,10 @@ local function setResult(row, time, trapKmh, slopePct)
       S['dtpb_' .. row.key .. '_t'] = time
       S['dtpb_' .. row.key .. '_v'] = trapKmh or -1
       res.newPB = true
+      -- only when an earlier best was beaten (the first run ever is not a "new" PB to celebrate)
+      if best and row.id == '1/4' and S.pbSound then
+        playFile(NEW_PB_SOUND, S.streakVolume, 'new 1/4 mile PB', 'pb', false, DRIFT_SOUND_SOURCE)
+      end
     end
   end
   T.results[row.id] = res
@@ -969,7 +995,14 @@ end
 
 local function driftSound(kind)
   if not S.dm_sounds or (kind == 'tick' and not S.dm_tick) then return end
-  playFile(DRIFT_SOUNDS[kind], S.dm_volume, 'drift ' .. kind, 'drift_' .. kind, kind == 'tick')
+  playFile(DRIFT_SOUNDS[kind], S.dm_volume, 'drift ' .. kind, 'drift_' .. kind, kind == 'tick', DRIFT_SOUND_SOURCE)
+end
+
+local function comboSound(mult)
+  if not S.dm_sounds or mult < 2 then return end
+  local file
+  for lvl = math.min(mult, 10), 2, -1 do if DRIFT_COMBO_SOUNDS[lvl] then file = DRIFT_COMBO_SOUNDS[lvl]; break end end
+  playFile(file, S.dm_volume, 'drift combo x' .. mult, 'drift_combo', false, DRIFT_SOUND_SOURCE)
 end
 
 local function driftPopup(label, col) drift.pop, drift.popCol, drift.popT = label, col, DRIFT_POP_TIME end
@@ -1035,7 +1068,7 @@ local function bankChain()
     drift.banked = drift.banked + drift.chain
     if drift.chain > (S.dm_best or 0) then S.dm_best = math.floor(drift.chain + 0.5) end
     driftPopup('CHAIN BANKED  +' .. fmtInt(drift.chain), COL.green)
-    driftSound('bank')
+    driftSound(drift.mult >= DRIFT_BIG_BANK_MULT and 'bankBig' or 'bank')
   end
   resetChain()
 end
@@ -1049,13 +1082,13 @@ local function finishPass(o)
     drift.mult = math.min(DRIFT_MAX_MULT, drift.mult + 2)
     driftPopup('PERFECT CLIP!  x' .. drift.mult, COL.green)
     driftSound('perfect')
-    if drift.mult > before then driftSound('multi') end
+    if drift.mult > before then comboSound(drift.mult) end
   elseif ps.dmin <= CLIP_GAP then
     local before = drift.mult
     drift.mult = math.min(DRIFT_MAX_MULT, drift.mult + 1)
     driftPopup('CLIP!  x' .. drift.mult, COL.run)
     driftSound('clip')
-    if drift.mult > before then driftSound('multi') end
+    if drift.mult > before then comboSound(drift.mult) end
   end
 end
 
@@ -1100,6 +1133,7 @@ local function updateDrift(car, dt)
   elseif drift.live and drift.angle > DRIFT_SPIN_ANGLE and kmh > 10 then
     loseChain('SPUN OUT')
   elseif drifting then
+    if not drift.live then driftSound('activate'); drift.tickT = DRIFT_TICK_EVERY end
     drift.live, drift.calm = true, 0
     drift.tickT = drift.tickT - dt
     if drift.tickT <= 0 then drift.tickT = DRIFT_TICK_EVERY; driftSound('tick') end
@@ -2346,7 +2380,7 @@ local function settingsUI()
   end
   if ui.checkbox('Drift sounds', S.dm_sounds) then
     S.dm_sounds = not S.dm_sounds
-    if S.dm_sounds then preloadFiles(DRIFT_SOUNDS) end
+    if S.dm_sounds then preloadDriftSounds() end
   end
   ui.sameLine(210)
   if ui.checkbox('Points tick sound', S.dm_tick) then S.dm_tick = not S.dm_tick end
@@ -2438,6 +2472,7 @@ local function settingsUI()
     local key = 'dts_' .. row.key
     if ui.checkbox(row.label .. '##dts', S[key]) then S[key] = not S[key] end
   end
+  if ui.checkbox('Sound when you beat your 1/4 mile best', S.pbSound) then S.pbSound = not S.pbSound end
   if ui.button('Reset personal bests') then
     for _, row in ipairs(ROWS) do
       S['dtpb_' .. row.key .. '_t'] = -1
@@ -2571,7 +2606,8 @@ function script.update(dt)
   if not okDust and not loggedErr.dust then loggedErr.dust = true; ac.log('MkElite HUD: tyre dust failed: ' .. tostring(errDust)) end
   updateSoundCheck(dt)
   if STREAK_PRELOAD_PENDING then STREAK_PRELOAD_PENDING = false; preloadStreakSounds() end
-  if DRIFT_PRELOAD_PENDING then DRIFT_PRELOAD_PENDING = false; preloadFiles(DRIFT_SOUNDS) end
+  if DRIFT_PRELOAD_PENDING then DRIFT_PRELOAD_PENDING = false; preloadDriftSounds() end
+  if PB_PRELOAD_PENDING then PB_PRELOAD_PENDING = false; preloadFiles({ NEW_PB_SOUND }, DRIFT_SOUND_SOURCE) end
   updateKeys()
   local car = ac.getCar(0)
   local okWalk, errWalk = pcall(WALK.update, dt, car, isTyping())
