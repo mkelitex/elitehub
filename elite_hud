@@ -53,7 +53,10 @@ local DRIFT_SOUNDS = {
   perfect = 'drift_perfect.wav',  -- PERFECT CLIP!
   bank    = 'drift_bank.wav',     -- chain banked
   fail    = 'drift_fail.wav',     -- chain lost
+  tick    = 'drift_tick.wav',     -- repeats while points rack up
+  multi   = 'drift_multi.wav',    -- multiplier went up (plays with the clip sound)
 }
+local DRIFT_TICK_EVERY = 0.2      -- seconds between ticks while drifting
 
 -- DRIFT SERVER SWITCH: on a drift server, add FORCE_DRIFT_MODE = 1 to this script's section in
 -- the server's csp_extra_options.ini:
@@ -184,6 +187,7 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   dm_enabled = false,     -- drift mode (always on when the server forces it)
   dm_sounds = false,      -- drift sounds (DRIFT_SOUNDS files)
   dm_volume = 0.25,       -- drift sound volume
+  dm_tick = true,         -- drift: points tick sound (needs drift sounds on)
   dm_best = 0 }           -- best banked chain
 for _, m in ipairs(MODULES) do
   defaults['on_' .. m.id] = true
@@ -328,7 +332,7 @@ local NEUTRAL_GRACE = 1.0     -- H-pattern: max time in neutral between gears
 local rating = { t = 0, lastGear = 0, lastState = 'idle', neutralTime = 0, over = 0 }
 local OVER_FADE = 0.4         -- "Over Rev!" fades out this long after the red light ends
 local streak = { count = 0, offGas = 0 }
-local lastEvent = nil          -- current streak sound (ac.AudioEvent)
+local lastEvents = {}          -- current sound per channel (ac.AudioEvent): streak, tick, clip, multi ...
 local fallbackPlayers = {}     -- ui.MediaPlayer fallback, one per path
 local soundLog = { 'No streak sound played yet' }   -- shown in settings, one entry per line
 local pendingCheck = nil       -- { t = seconds left, ev = audio event } to report if it is really playing
@@ -344,15 +348,17 @@ local function absPath(file)
 end
 
 -- CSP's own sound-effect path: FMOD, plain 2D, one-shot, full volume in every camera view
-local function startEvent(path, vol)
-  if lastEvent then pcall(function () lastEvent:stop(); lastEvent:dispose() end); lastEvent = nil end
+local function startEvent(path, vol, channel)
+  channel = channel or 'streak'
+  local prev = lastEvents[channel]
+  if prev then pcall(function () prev:stop(); prev:dispose() end); lastEvents[channel] = nil end
   local ev = ac.AudioEvent.fromFile({ filename = path, use3D = false, loop = false }, false)
   ev.cameraInteriorMultiplier = 1      -- default would be 25% in cockpit view
   ev.cameraExteriorMultiplier = 1
   ev.cameraTrackMultiplier = 1
   ev.volume = vol or S.streakVolume
   ev:start()
-  lastEvent = ev
+  lastEvents[channel] = ev
   return ev
 end
 
@@ -376,7 +382,7 @@ local function shortErr(e) return (tostring(e):gsub('^.-:%d+: ', '')) end
 local function isURL(s) return s:match('^https?://') ~= nil end
 
 -- tries each way of loading the file, stops at the first that starts; every step is reported
-local function playFile(file, vol, what)
+local function playFile(file, vol, what, channel, quiet)
   if not file or file == '' then logSound({ 'No file set for ' .. what }); return end
   local lines = { 'Sound: ' .. file }
   local okP, full = pcall(absPath, file)
@@ -389,16 +395,17 @@ local function playFile(file, vol, what)
   local tries = {}
   if web then
     tries[#tries + 1] = { 'Media player, web URL', function () return startMediaPlayer(full, vol) end }
-    tries[#tries + 1] = { 'Audio event, web URL', function () return startEvent(full, vol) end }
+    tries[#tries + 1] = { 'Audio event, web URL', function () return startEvent(full, vol, channel) end }
   else
-    if full then tries[#tries + 1] = { 'Audio event, full path', function () return startEvent(full, vol) end } end
-    tries[#tries + 1] = { 'Audio event, relative path', function () return startEvent(SOUND_SOURCE .. file, vol) end }
+    if full then tries[#tries + 1] = { 'Audio event, full path', function () return startEvent(full, vol, channel) end } end
+    tries[#tries + 1] = { 'Audio event, relative path', function () return startEvent(SOUND_SOURCE .. file, vol, channel) end }
     if full then tries[#tries + 1] = { 'Media player, full path', function () return startMediaPlayer(full, vol) end } end
   end
   for _, t in ipairs(tries) do
     local ok, res = pcall(t[2])
     if ok then
       lines[#lines + 1] = t[1] .. ': started'
+      if quiet then return end         -- repeating sounds (tick) are not logged every time
       if type(res) ~= 'nil' and type(res) ~= 'boolean' then pendingCheck = { t = 0.5, ev = res, label = t[1], web = web } end
       logSound(lines)
       return
@@ -952,7 +959,7 @@ local CRASH_KMH        = 25     -- losing this much speed within CRASH_WINDOW = 
 local CRASH_WINDOW     = 0.2
 local DRIFT_POP_TIME   = 1.8
 local drift = { live = false, chain = 0, mult = 1, calm = 0, angle = 0, banked = 0, clock = 0,
-                hist = {}, objs = nil, pop = '', popT = 0, popCol = nil, halfW = 0.95, halfL = 2.25 }
+                hist = {}, objs = nil, tickT = 0, pop = '', popT = 0, popCol = nil, halfW = 0.95, halfL = 2.25 }
 
 local function fmtInt(n)
   local s = tostring(math.floor(n + 0.5))
@@ -961,7 +968,8 @@ local function fmtInt(n)
 end
 
 local function driftSound(kind)
-  if S.dm_sounds then playFile(DRIFT_SOUNDS[kind], S.dm_volume, 'drift ' .. kind) end
+  if not S.dm_sounds or (kind == 'tick' and not S.dm_tick) then return end
+  playFile(DRIFT_SOUNDS[kind], S.dm_volume, 'drift ' .. kind, 'drift_' .. kind, kind == 'tick')
 end
 
 local function driftPopup(label, col) drift.pop, drift.popCol, drift.popT = label, col, DRIFT_POP_TIME end
@@ -1012,7 +1020,7 @@ local function clipGap(car, o)
   return math.sqrt(ex * ex + ez * ez) - o.r
 end
 
-local function resetChain() drift.live, drift.chain, drift.mult, drift.calm = false, 0, 1, 0 end
+local function resetChain() drift.live, drift.chain, drift.mult, drift.calm, drift.tickT = false, 0, 1, 0, 0 end
 
 local function loseChain(label)
   if drift.live and drift.chain >= 1 then
@@ -1037,13 +1045,17 @@ local function finishPass(o)
   o.pass = nil
   if ps.touched or not drift.live then return end
   if ps.dmin <= PERFECT_GAP then
+    local before = drift.mult
     drift.mult = math.min(DRIFT_MAX_MULT, drift.mult + 2)
     driftPopup('PERFECT CLIP!  x' .. drift.mult, COL.green)
     driftSound('perfect')
+    if drift.mult > before then driftSound('multi') end
   elseif ps.dmin <= CLIP_GAP then
+    local before = drift.mult
     drift.mult = math.min(DRIFT_MAX_MULT, drift.mult + 1)
     driftPopup('CLIP!  x' .. drift.mult, COL.run)
     driftSound('clip')
+    if drift.mult > before then driftSound('multi') end
   end
 end
 
@@ -1089,6 +1101,8 @@ local function updateDrift(car, dt)
     loseChain('SPUN OUT')
   elseif drifting then
     drift.live, drift.calm = true, 0
+    drift.tickT = drift.tickT - dt
+    if drift.tickT <= 0 then drift.tickT = DRIFT_TICK_EVERY; driftSound('tick') end
     drift.chain = drift.chain + kmh * math.min(drift.angle, DRIFT_FULL_ANGLE) / DRIFT_FULL_ANGLE * drift.mult * DRIFT_PTS_RATE * dt
   elseif drift.live then
     drift.calm = drift.calm + dt
@@ -2334,6 +2348,8 @@ local function settingsUI()
     S.dm_sounds = not S.dm_sounds
     if S.dm_sounds then preloadFiles(DRIFT_SOUNDS) end
   end
+  ui.sameLine(210)
+  if ui.checkbox('Points tick sound', S.dm_tick) then S.dm_tick = not S.dm_tick end
   local dv, dc = ui.slider('##driftVol', S.dm_volume * 100, 0, 100, 'Drift volume: %.0f%%')
   if dc then S.dm_volume = dv / 100 end
   ui.text(string.format('Clip objects on this track: %d', drift.objs and #drift.objs or 0))
