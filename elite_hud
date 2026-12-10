@@ -45,7 +45,7 @@ local STREAK_SOUNDS = {
 ---------------------------------------------------------------------------
 -- DRIFT MODE  (off by default; players switch it on in settings, or the server forces it)
 -- CLIP OBJECTS: put the names of your clip meshes in DRIFT_CLIP_MESHES below, in quotes, separated by
--- commas. Drifting past one within 2 ft (0.6 m) without touching it = Nice CLIP! (+1 combo level,
+-- commas. Drifting past one within 0.81 m (about 2.7 ft) without touching it = Nice CLIP! (+1 combo level,
 -- +DRIFT_CLIP_BONUS points); within 1 ft (0.3 m) = Perfect CLIP! (+2 levels, +DRIFT_PERFECT_BONUS).
 -- Touching it loses the chain. A * matches anything: 'DRIFTCLIP_*' = DRIFTCLIP_01, DRIFTCLIP_02 ...
 --   local DRIFT_CLIP_MESHES = { 'DRIFTCLIP_*' }                          -- every mesh named DRIFTCLIP_...
@@ -109,7 +109,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-10.12'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.13'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1203,7 +1203,7 @@ DK.COMBO_SLOW       = 4.5
 DK.COMBO_FAST       = 3.0
 DK.COMBO_STEP       = 0.075
 DK.COMBO_FULL_KMH   = 120
-DK.CLIP_GAP, DK.PERFECT_GAP = 0.6, 0.3   -- metres: 2 ft clip, 1 ft perfect clip
+DK.CLIP_GAP, DK.PERFECT_GAP = 0.81, 0.3  -- metres: Nice CLIP (2 ft + 35%), 1 ft Perfect CLIP
 DK.TOUCH_GAP        = -0.08  -- tyre box (only if the outline scan fails): 8 cm inside it counts as a hit
 DK.TOUCH_GAP_SCAN   = -0.03  -- scanned outline (within ~3 cm of the real body): 3 cm inside it is a hit
 DK.BODY_SIDE        = 0.12   -- body side past the tyre contact line (half a tyre + fender)
@@ -3654,7 +3654,7 @@ local function drawLbReminder(screen)
 end
 
 -- clip debug (J): the box the script uses for your car (yellow) and, around each clip object, the
--- object itself (white), the 1 ft perfect ring (green) and the 2 ft clip ring (orange)
+-- object itself (white), the 1 ft perfect ring (green) and the Nice CLIP ring (orange)
 function DK.line(a, b, col)
   if render.debugLine then render.debugLine(a, b, col) return end
   local up = vec3(0, 0.02, 0)
