@@ -1312,9 +1312,20 @@ local function driftAngle(car)
 end
 
 -- finds the clip objects on this track once; every mesh's own box comes from the track file
+-- ac.findMeshes() alone only looks inside this script's own node (empty for an online script),
+-- so search from the track's root, then the static geometry, then the whole scene
+DK.CLIP_ROOTS = { 'trackRoot:yes', 'staticRoot:yes', 'sceneRoot:yes' }
+function DK.findTrackMeshes(pat)
+  for _, root in ipairs(DK.CLIP_ROOTS) do
+    local ok, ref = pcall(function () return ac.findNodes(root):findMeshes(pat) end)
+    if ok and ref and ref:size() > 0 then return ref, root end
+  end
+  return ac.findMeshes(pat), 'script'
+end
+
 -- world box of one mesh: the track's static box when it has one (KN5 exported in track mode),
 -- otherwise the mesh's own box moved to where its parent node puts it (object KN5s, CSP-added models)
-local function meshWorldBox(one)
+function DK.meshWorldBox(one)
   local mn, mx, cnt = one:getStaticAABB()
   if cnt and cnt > 0 and mx.x >= mn.x then return mn, mx, 'static' end
   local lmn, lmx = one:getLocalAABB()
@@ -1342,12 +1353,12 @@ local function resolveClipObjects()
     local d = { pat = pat, found = 0, used = 0, big = 0, nobox = 0, first = nil }
     drift.clipDiag[#drift.clipDiag + 1] = d
     local ok, err = pcall(function ()
-      local ref = ac.findMeshes(pat)
-      d.found = ref:size()
+      local ref, root = DK.findTrackMeshes(pat)
+      d.found, d.root = ref:size(), root
       for i = 1, math.min(d.found, 2000) do
         local one = ref:at(i)
         if not d.first then pcall(function () d.first = one:name() end) end
-        local okB, mn, mx = pcall(meshWorldBox, one)
+        local okB, mn, mx = pcall(DK.meshWorldBox, one)
         if not okB or not mn then
           d.nobox = d.nobox + 1
         else
@@ -2960,7 +2971,7 @@ local function settingsUI()
   if changed then drift.findQ, drift.findRes = q, nil end
   if (drift.findQ or '') ~= '' and not drift.findRes then
     local okF, res = pcall(function ()
-      local ref = ac.findMeshes(drift.findQ)
+      local ref = DK.findTrackMeshes(drift.findQ)
       local n, names = ref:size(), {}
       for i = 1, math.min(n, 5) do names[#names + 1] = ref:name(i) end
       return string.format('%d found%s', n, n > 0 and (': ' .. table.concat(names, ', ') .. (n > 5 and ' ...' or '')) or '')
