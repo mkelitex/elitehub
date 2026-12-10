@@ -226,7 +226,8 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   dm_sounds = false,      -- drift sounds (DRIFT_SOUNDS files)
   dm_volume = 0.25,       -- drift sound volume
   dm_tick = true,
-  lb_send = true,         -- send my best 1/4 mile and drift chains to the server leaderboard
+  lb_send = true,
+  lb_remind = true,       -- 'Press L to see leaderboards!' every 5 minutes         -- send my best 1/4 mile and drift chains to the server leaderboard
   pbSound = true,         -- sound + NEW PB when you beat your own 1/4 mile best or best drift chain
   dm_streakCombo = false, -- drift: use the drag streak sounds (streak_2..10) for the multiplier
   dm_tickSwap = false,    -- drift: swap the left / right tick if it sounds mirrored         -- drift: points tick sound (needs drift sounds on)
@@ -768,8 +769,19 @@ local function lbCycle()
   LB.open, LB.refresh = nxt, 0
 end
 
+DK.LB_REMIND_EVERY = 300        -- seconds between "Press L to see leaderboards!"
+DK.LB_REMIND_SHOW  = 6          -- seconds it stays on screen
+LB.remindT, LB.remindShow = 0, 0
+
 local function lbUpdate(dt)
   if LB.url == '' then return end
+  LB.remindShow = math.max(0, LB.remindShow - dt)
+  if LB.open then LB.remindT = 0 end           -- just looked at it: count the 5 minutes from now
+  LB.remindT = LB.remindT + dt
+  if LB.remindT >= DK.LB_REMIND_EVERY then
+    LB.remindT = 0
+    if S.lb_remind and not LB.open then LB.remindShow = DK.LB_REMIND_SHOW end
+  end
   if LB.open then
     LB.refresh = LB.refresh - dt
     if LB.refresh <= 0 then LB.refresh = DK.LB_REFRESH; lbFetch(LB.open) end
@@ -1174,7 +1186,7 @@ local function driftSound(kind)
 end
 
 -- the looping tick: one looping player per file (web), or a looping FMOD event (local folder)
-local tickLoop = { cur = nil, wide = false, players = {} }
+local tickLoop = { cur = nil, wide = false, players = {}, maxL = 0, maxR = 0 }
 local function tickPlayer(file)
   local p = tickLoop.players[file]
   if p ~= nil then return p or nil end
@@ -1201,6 +1213,10 @@ tickHooks.preload = function () for _, f in pairs(DRIFT_TICK_LOOPS) do tickPlaye
 -- called every frame: which loop should be playing right now (nil = none)
 local function updateTickLoop(drifting)
   local want = nil
+  if drifting then   -- widest angle reached on each side (shown in J, to check the side ticks)
+    if drift.side > 0 then tickLoop.maxL = math.max(tickLoop.maxL, drift.angle)
+    else tickLoop.maxR = math.max(tickLoop.maxR, drift.angle) end
+  end
   if drifting and S.dm_sounds and S.dm_tick then
     if tickLoop.wide then tickLoop.wide = drift.angle > DRIFT_TICK_WIDE - 2
     else tickLoop.wide = drift.angle > DRIFT_TICK_WIDE + 2 end
@@ -2875,6 +2891,9 @@ local function settingsUI()
     if S.dm_streakCombo then preloadStreakSounds() end
   end
   if ui.checkbox('Swap left / right tick (if it sounds mirrored)', S.dm_tickSwap) then S.dm_tickSwap = not S.dm_tickSwap end
+  local nowTick = tickLoop.cur and tickLoop.cur:gsub('%.wav$', '') or 'off'
+  ui.text(string.format('Tick now: %s   angle %.0f°   %s', nowTick, drift.angle, drift.side > 0 and 'drifting left' or 'drifting right'))
+  ui.text(string.format('Widest so far: left %.0f°, right %.0f°  (side tick above %d°)', tickLoop.maxL, tickLoop.maxR, DRIFT_TICK_WIDE + 2))
   if ui.checkbox('PB sound + NEW PB when you beat your best chain', S.pbSound) then S.pbSound = not S.pbSound end
   local dv, dc = ui.slider('##driftVol', S.dm_volume * 100, 0, 100, 'Drift volume: %.0f%%')
   if dc then S.dm_volume = dv / 100 end
@@ -2912,6 +2931,7 @@ local function settingsUI()
     ui.text('Not set up on this server.')
   else
     if ui.checkbox('Send my best 1/4 mile and drift chains', S.lb_send) then S.lb_send = not S.lb_send end
+    if ui.checkbox('Reminder every 5 minutes (Press L to see leaderboards!)', S.lb_remind) then S.lb_remind = not S.lb_remind end
     if LB.status ~= '' then ui.text('Status: ' .. LB.status) end
   end
   ui.separator()
@@ -3044,7 +3064,20 @@ local function drawWelcome(screen)
   if a <= 0 then return end
   local k = screen.y / 1080
   local th = theme()
-  local w, h = 640 * k, 300 * k
+  local rows = {
+    { key = btnName(BTN.hide, 'H'), icon = 'eye',   text = 'Hide or show the HUD' },
+    { key = btnName(BTN.settings, 'J'), icon = 'gear',  text = 'Settings: themes, opacity, layout' },
+    { key = btnName(BTN.drag, 'K'), icon = 'watch', text = 'Show or hide the drag timer' },
+  }
+  if HUD_EDITION == 'drift' then
+    rows[3] = { key = btnName(BTN.walk, 'F'), icon = 'eye', text = 'Step out of the car and walk around' }
+  end
+  if LB.url ~= '' then
+    local what = HUD_EDITION == 'drift' and 'best drift chains' or 'best 1/4 mile and drift'
+    if HUD_EDITION == 'drift' then rows[3] = nil end
+    rows[#rows + 1] = { key = btnName(BTN.board, 'L'), icon = 'board', text = 'Leaderboards: ' .. what }
+  end
+  local w, h = 640 * k, (114 + #rows * 62) * k
   local x, y = (screen.x - w) * 0.5, screen.y * 0.30   -- below the shift light and shift text
   local accent = th.accent
   local function c(r, g, b, m) return rgbm(r, g, b, m * a) end
@@ -3059,15 +3092,6 @@ local function drawWelcome(screen)
   ui.dwriteDrawText(sub, 15 * k, vec2(x + (w - sw) * 0.5, y + 66 * k), c(1, 1, 1, 0.55))
   ui.popDWriteFont()
 
-  local rows = {
-    { key = btnName(BTN.hide, 'H'), icon = 'eye',   text = 'Hide or show the HUD' },
-    { key = btnName(BTN.settings, 'J'), icon = 'gear',  text = 'Settings: themes, opacity, layout' },
-    { key = btnName(BTN.drag, 'K'), icon = 'watch', text = 'Show or hide the drag timer' },
-  }
-  if HUD_EDITION == 'drift' then
-    rows[3] = LB.url ~= '' and { key = btnName(BTN.board, 'L'), icon = 'watch', text = 'Leaderboard: best drift chains' }
-                            or { key = btnName(BTN.walk, 'F'), icon = 'eye', text = 'Step out of the car and walk around' }
-  end
   local ry = y + 104 * k
   for _, row in ipairs(rows) do
     local kx, ks = x + 70 * k, 46 * k
@@ -3097,6 +3121,12 @@ local function drawWelcome(screen)
       end
       ui.drawCircleFilled(ic, gr * 0.75, col, 20)
       ui.drawCircleFilled(ic, gr * 0.32, c(0.03, 0.03, 0.05, 0.9), 16)
+    elseif row.icon == 'board' then          -- podium: 2nd, 1st, 3rd
+      local bw = 8 * k
+      ui.drawRectFilled(vec2(ic.x - bw * 1.5, ic.y - 2 * k), vec2(ic.x - bw * 0.5, ic.y + 14 * k), col, 1)
+      ui.drawRectFilled(vec2(ic.x - bw * 0.5, ic.y - 10 * k), vec2(ic.x + bw * 0.5, ic.y + 14 * k), col, 1)
+      ui.drawRectFilled(vec2(ic.x + bw * 0.5, ic.y + 3 * k), vec2(ic.x + bw * 1.5, ic.y + 14 * k), col, 1)
+      ui.drawCircleFilled(vec2(ic.x, ic.y - 16 * k), 4 * k, col, 12)
     else
       ui.drawCircle(vec2(ic.x, ic.y + 2 * k), 12 * k, col, 24, 2.5 * k)
       ui.drawRectFilled(vec2(ic.x - 3 * k, ic.y - 15 * k), vec2(ic.x + 3 * k, ic.y - 11 * k), col, 1)
@@ -3160,6 +3190,27 @@ function script.update(dt)
   end
 end
 
+-- "Press L to see leaderboards!" every few minutes, bottom centre, fades in and out
+local function drawLbReminder(screen)
+  local t = LB.remindShow
+  if t <= 0 or LB.open then return end
+  local age = DK.LB_REMIND_SHOW - t
+  local a = math.min(1, age / 0.4, t / 0.8)
+  local k = screen.y / 1080
+  local th = theme()
+  local msg = 'Press ' .. btnName(BTN.board, 'L') .. ' to see leaderboards!'
+  local pop = age < 0.15 and lerp(1.2, 1, age / 0.15) or 1
+  local size = 30 * k * pop
+  local c = vec2(screen.x * 0.5, screen.y * 0.86)
+  ui.pushDWriteFont(FONT)
+  local sz = ui.measureDWriteText(msg, size)
+  ui.popDWriteFont()
+  ui.drawRectFilled(vec2(c.x - sz.x * 0.5 - 22 * k, c.y - sz.y * 0.5 - 10 * k), vec2(c.x + sz.x * 0.5 + 22 * k, c.y + sz.y * 0.5 + 10 * k),
+    rgbm(0.03, 0.03, 0.05, 0.5 * a), 10 * k)
+  text(msg, size, vec2(c.x + 2 * k, c.y + 2 * k), rgbm(0, 0, 0, 0.6 * a), 0.5)
+  text(msg, size, c, fade(th.accent, a), 0.5, th.glow and fade(th.accent, a))
+end
+
 -- 3D: other players walking around
 function script.draw3D()
   local ok, err = pcall(WSYNC.draw)
@@ -3172,6 +3223,7 @@ function script.drawUI()
   clicked = ui.mouseClicked(ui.MouseButton.Left)
   if settingsOpen then drawSettingsWindow(screen) end
   if welcome.t > 0 then pcall(drawWelcome, screen) end
+  pcall(drawLbReminder, screen)
   pcall(WALK.drawUI, screen, settingsOpen)
   if WALK.active() then return end           -- walking: gauges are hidden, only the walking hint shows
   if S.hidden and not editMode then return end
