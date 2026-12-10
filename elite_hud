@@ -109,7 +109,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-10.16'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.17'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1468,6 +1468,7 @@ function DK.meshWorldBox(one)
 end
 
 -- finds the clip objects on this track once; drift.clipDiag says what each name pattern found (shown in J)
+DK.CLIP_R_SCALE = 0.75   -- clip object radius = 75% of its mesh box (the box is bigger than the round post)
 local function resolveClipObjects()
   drift.objs, drift.clipDiag = {}, {}
   drift.probe = DK.meshProbe()
@@ -1493,7 +1494,7 @@ local function resolveClipObjects()
           elseif not seen[id] then
             seen[id] = true
             d.used = d.used + 1
-            drift.objs[#drift.objs + 1] = { x = cx, z = cz, y0 = mn.y, y1 = mx.y, r = (hx + hz) * 0.5 }
+            drift.objs[#drift.objs + 1] = { x = cx, z = cz, y0 = mn.y, y1 = mx.y, r = (hx + hz) * 0.5 * DK.CLIP_R_SCALE }
           end
         end
       end
