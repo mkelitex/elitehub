@@ -98,6 +98,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
+local HUD_BUILD = '2026-12-10.4'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1315,12 +1316,32 @@ end
 -- ac.findMeshes() alone only looks inside this script's own node (empty for an online script),
 -- so search from the track's root, then the static geometry, then the whole scene
 DK.CLIP_ROOTS = { 'trackRoot:yes', 'staticRoot:yes', 'sceneRoot:yes' }
+-- CSP name filters use ? for "anything" (same as INI configs); * is turned into ? and also tried as typed
 function DK.findTrackMeshes(pat)
-  for _, root in ipairs(DK.CLIP_ROOTS) do
-    local ok, ref = pcall(function () return ac.findNodes(root):findMeshes(pat) end)
-    if ok and ref and ref:size() > 0 then return ref, root end
+  local q = pat:gsub('%*', '?')
+  local tries = { q }
+  if q ~= pat then tries[2] = pat end
+  for _, f in ipairs(tries) do
+    for _, root in ipairs(DK.CLIP_ROOTS) do
+      local ok, ref = pcall(function () return ac.findNodes(root):findMeshes(f) end)
+      if ok and ref and ref:size() > 0 then return ref, root end
+    end
+    local ok, ref = pcall(ac.findMeshes, f)
+    if ok and ref and ref:size() > 0 then return ref, 'script' end
   end
-  return ac.findMeshes(pat), 'script'
+  return ac.findMeshes(q), 'none'
+end
+
+-- how many meshes each place can see at all (J readout, to tell a name problem from a search problem)
+function DK.meshProbe()
+  local parts = {}
+  for _, root in ipairs(DK.CLIP_ROOTS) do
+    local ok, n = pcall(function () return ac.findNodes(root):findMeshes('?'):size() end)
+    parts[#parts + 1] = root:gsub('Root:yes', '') .. ' ' .. (ok and tostring(n) or 'error')
+  end
+  local ok, n = pcall(function () return ac.findMeshes('?'):size() end)
+  parts[#parts + 1] = 'script ' .. (ok and tostring(n) or 'error')
+  return table.concat(parts, ', ')
 end
 
 -- world box of one mesh: the track's static box when it has one (KN5 exported in track mode),
@@ -1348,6 +1369,7 @@ end
 -- finds the clip objects on this track once; drift.clipDiag says what each name pattern found (shown in J)
 local function resolveClipObjects()
   drift.objs, drift.clipDiag = {}, {}
+  drift.probe = DK.meshProbe()
   local seen = {}
   for _, pat in ipairs(DRIFT_CLIP_MESHES) do
     local d = { pat = pat, found = 0, used = 0, big = 0, nobox = 0, first = nil }
@@ -2964,6 +2986,7 @@ local function settingsUI()
     ui.text(line)
     if d.err then ui.text('    error: ' .. d.err) end
   end
+  if drift.probe then ui.text('Meshes visible: ' .. drift.probe) end
   if ui.button('Rescan clip objects') then pcall(resolveClipObjects) end
   -- try any name: shows how many meshes CSP finds for it on this track
   ui.text('Find meshes by name (* = anything):')
@@ -3119,7 +3142,7 @@ local function drawSettingsWindow(screen)
   -- ui.toolWindow is the SDK's own wrapper (begin + content + end); it draws its own background
   ui.toolWindow('mkeliteHudSettings', pos, size, false, true, function ()
     local ok, err = pcall(function ()
-      ui.text('MkElite Street HUD  ·  press J to close')
+      ui.text('MkElite Street HUD  ·  press J to close  ·  build ' .. HUD_BUILD)
       ui.separator()
       settingsUI()
       ui.separator()
