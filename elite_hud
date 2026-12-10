@@ -98,7 +98,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-10.6'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.7'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1176,9 +1176,11 @@ DK.COMBO_FAST       = 3.0
 DK.COMBO_STEP       = 0.075
 DK.COMBO_FULL_KMH   = 120
 DK.CLIP_GAP, DK.PERFECT_GAP = 0.6, 0.3   -- metres: 2 ft clip, 1 ft perfect clip
-DK.TOUCH_GAP        = 0.0    -- the object has to actually reach the car's body box to count as touching
+DK.TOUCH_GAP        = -0.08  -- the object has to be 8 cm inside the car's body box to count as a hit
+                             -- (the box is close to the real body, not exact: this keeps near misses clean)
 DK.BODY_SIDE        = 0.12   -- body side past the tyre contact line (half a tyre + fender)
-DK.BODY_END         = 0.85   -- bumper past the axle line, front and rear
+DK.BODY_END         = 0.80   -- bumper past the axle line, front and rear
+DK.BODY_ROUND       = 0.30   -- corner radius of the body box, like rounded bumper corners
 DK.CLIP_EXIT        = 1.5    -- a pass ends once the car is this far from the object again
 DK.CRASH_KMH        = 25     -- losing this much speed within DK.CRASH_WINDOW = crash
 DK.CRASH_WINDOW     = 0.2
@@ -1427,9 +1429,11 @@ local function clipGap(car, o)
   local dx, dz = o.x - px, o.z - pz
   local lx = dx * fz - dz * fx
   local lz = dx * fx + dz * fz
-  local ex = math.max(math.abs(lx) - drift.halfW, 0)
-  local ez = math.max(math.abs(lz) - drift.halfL, 0)
-  return math.sqrt(ex * ex + ez * ez) - o.r
+  -- rounded rectangle: sides are exact, corners are cut round with BODY_ROUND
+  local rc = math.min(DK.BODY_ROUND, drift.halfW, drift.halfL)
+  local ex = math.max(math.abs(lx) - (drift.halfW - rc), 0)
+  local ez = math.max(math.abs(lz) - (drift.halfL - rc), 0)
+  return math.sqrt(ex * ex + ez * ez) - rc - o.r
 end
 
 local function resetChain()
@@ -3370,12 +3374,19 @@ function DK.drawClipDebug()
   local cy = drift.cy or car.position.y
   local hw, hl = drift.halfW, drift.halfL
   local yel = rgbm(1, 0.85, 0.1, 1)
+  local rc = math.min(DK.BODY_ROUND, hw, hl)
   for _, h in ipairs({ 0.05, 0.6 }) do
-    local c = {}
-    for i, sgn in ipairs({ { 1, 1 }, { 1, -1 }, { -1, -1 }, { -1, 1 } }) do
-      c[i] = vec3(cx + fx * hl * sgn[1] + rx * hw * sgn[2], cy + h, cz + fz * hl * sgn[1] + rz * hw * sgn[2])
+    -- rounded rectangle: 4 corner arcs of 6 segments each, joined by the straight sides
+    local pts = {}
+    for _, cn in ipairs({ { 1, 1, 0 }, { -1, 1, 90 }, { -1, -1, 180 }, { 1, -1, 270 } }) do
+      local ax, az = (hl - rc) * cn[1], (hw - rc) * cn[2]
+      for i = 0, 6 do
+        local a = math.rad(cn[3] + i * 15)
+        local lf, ls = ax + math.cos(a) * rc, az + math.sin(a) * rc
+        pts[#pts + 1] = vec3(cx + fx * lf + rx * ls, cy + h, cz + fz * lf + rz * ls)
+      end
     end
-    for i = 1, 4 do DK.line(c[i], c[i % 4 + 1], yel) end
+    for i = 1, #pts do DK.line(pts[i], pts[i % #pts + 1], yel) end
   end
   for _, o in ipairs(drift.objs or {}) do
     local dx, dz = o.x - cx, o.z - cz
