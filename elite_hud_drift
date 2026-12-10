@@ -83,14 +83,15 @@ local DRIFT_COMBO_SOUNDS = {
   [10] = 'drift_combo_x10.wav',
 }
 -- combo milestones: pop-up, and (from x10) a rating sound that plays instead of the combo sound
+-- (the 4th value: which drag streak sound plays instead when "streak sounds for drift ratings" is on)
 local DRIFT_MILESTONES = {
   { 5,  'Great Drift!',      nil },
-  { 10, 'Awesome Drift!',    'drift_rating_x2.wav' },
-  { 15, 'Incredible Drift!', 'drift_rating_x3.wav' },
-  { 20, 'Insane Drift!',     'drift_rating_x4.wav' },
-  { 30, 'Drift King!',       'drift_rating_x5.wav' },
-  { 50, 'Drift Legend!',     'drift_rating_x6.wav' },
-  { 99, 'Drift Legend!',     'drift_rating_x7.wav' },
+  { 10, 'Awesome Drift!',    'drift_rating_x2.wav', 2 },
+  { 15, 'Incredible Drift!', 'drift_rating_x3.wav', 3 },
+  { 20, 'Insane Drift!',     'drift_rating_x4.wav', 4 },
+  { 30, 'Drift King!',       'drift_rating_x5.wav', 5 },
+  { 50, 'Drift Legend!',     'drift_rating_x6.wav', 6 },
+  { 99, 'Drift Legend!',     'drift_rating_x7.wav', 7 },
 }
 local DRIFT_BIG_BANK_MULT = 3
 -- beat your own 1/4 mile best or best drift chain (from DRIFT_SOUND_SOURCE)
@@ -108,7 +109,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-10.11'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.12'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -249,7 +250,7 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   lb_send = true,
   lb_remind = true,       -- 'Press L to see leaderboards!' every 5 minutes         -- send my best 1/4 mile and drift chains to the server leaderboard
   pbSound = true,         -- sound + NEW PB when you beat your own 1/4 mile best or best drift chain
-  dm_streakCombo = false, -- drift: use the drag streak sounds (streak_2..10) for the multiplier
+  dm_streakCombo = true,  -- drift: rating sounds (x10 ... x99) use the drag streak sounds (streak_2 ... streak_7)
   dm_debug = false,       -- drift: draw the car box and clip rings on the road (for checking clips)
   dm_tickSwap = false,    -- drift: swap the left / right tick if it sounds mirrored         -- drift: points tick sound (needs drift sounds on)
   dm_tandem = true,       -- drift: tandem (points x2, x3 ... drifting next to other cars)
@@ -548,8 +549,13 @@ end
 local function preloadStreakSounds() preloadFiles(STREAK_SOUNDS) end
 local tickHooks = {}   -- filled in by the drift section (the looping tick players live there)
 local function preloadDriftSounds()
+  -- every drift sound is loaded up front: creating a player the first time a sound plays can stutter
   preloadFiles(DRIFT_SOUNDS, DRIFT_SOUND_SOURCE)
   preloadFiles(DRIFT_COMBO_SOUNDS, DRIFT_SOUND_SOURCE)
+  local ratings = {}
+  for _, m in ipairs(DRIFT_MILESTONES) do if m[3] then ratings[#ratings + 1] = m[3] end end
+  preloadFiles(ratings, DRIFT_SOUND_SOURCE)
+  preloadFiles({ NEW_PB_SOUND }, DRIFT_SOUND_SOURCE)
   if tickHooks.preload then tickHooks.preload() end
   if S.dm_streakCombo then preloadStreakSounds() end
 end
@@ -1284,8 +1290,7 @@ local function playDriftTestStep(name)
   if name == 'pb' then playFile(NEW_PB_SOUND, S.dm_volume, 'test: new PB', 'pb', false, DRIFT_SOUND_SOURCE)
   elseif name:find('^combo') then
     local lvl = tonumber(name:sub(6))
-    if S.dm_streakCombo then playFile(STREAK_SOUNDS[lvl], S.dm_volume, 'test: combo x' .. lvl, 'drift_combo', false, SOUND_SOURCE)
-    else playFile(DRIFT_COMBO_SOUNDS[lvl], S.dm_volume, 'test: combo x' .. lvl, 'drift_combo', false, DRIFT_SOUND_SOURCE) end
+    playFile(DRIFT_COMBO_SOUNDS[lvl], S.dm_volume, 'test: combo x' .. lvl, 'drift_combo', false, DRIFT_SOUND_SOURCE)
   else playFile(DRIFT_SOUNDS[name], S.dm_volume, 'test: drift ' .. name, 'drift_' .. name, false, DRIFT_SOUND_SOURCE) end
 end
 local function updateDriftTest(dt)
@@ -1299,10 +1304,6 @@ end
 
 local function comboSound(mult)
   if not S.dm_sounds or mult < 2 then return end
-  if S.dm_streakCombo then          -- same sounds as the perfect-shift streak, streak_2 .. streak_10
-    playFile(STREAK_SOUNDS[math.min(mult, 10)], S.dm_volume, 'drift combo x' .. mult, 'drift_combo', false, SOUND_SOURCE)
-    return
-  end
   local file
   for lvl = math.min(mult, 10), 2, -1 do if DRIFT_COMBO_SOUNDS[lvl] then file = DRIFT_COMBO_SOUNDS[lvl]; break end end
   playFile(file, S.dm_volume, 'drift combo x' .. mult, 'drift_combo', false, DRIFT_SOUND_SOURCE)
@@ -1336,7 +1337,13 @@ function DK.multUp(before, after, headline, col, prefix, timed)
   if ms then
     driftPopup(ms[2], COL.green, sub)
     if ms[3] then
-      if S.dm_sounds then playFile(ms[3], S.dm_volume, 'drift rating x' .. ms[1], 'drift_combo', false, DRIFT_SOUND_SOURCE) end
+      if S.dm_sounds then
+        if S.dm_streakCombo and STREAK_SOUNDS[ms[4]] then   -- the drag streak sounds for the ratings
+          playFile(STREAK_SOUNDS[ms[4]], S.dm_volume, 'drift rating x' .. ms[1], 'drift_combo', false, SOUND_SOURCE)
+        else
+          playFile(ms[3], S.dm_volume, 'drift rating x' .. ms[1], 'drift_combo', false, DRIFT_SOUND_SOURCE)
+        end
+      end
     elseif after > before then comboSound(after) end
     return
   end
@@ -3281,7 +3288,7 @@ local function settingsUI()
   end
   ui.sameLine(210)
   if ui.checkbox('Points tick sound', S.dm_tick) then S.dm_tick = not S.dm_tick end
-  if ui.checkbox('Use drag streak sounds for the multiplier', S.dm_streakCombo) then
+  if ui.checkbox('Use drag streak sounds for drift ratings (x10 ... x99)', S.dm_streakCombo) then
     S.dm_streakCombo = not S.dm_streakCombo
     if S.dm_streakCombo then preloadStreakSounds() end
   end
@@ -3780,6 +3787,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.driftTest = driftTest
   H.edition = HUD_EDITION
   H.tickLoop = tickLoop
+  H.preloadDriftSounds = preloadDriftSounds
   H.lbCycle = lbCycle
   H.soundStatus = function () return table.concat(soundLog, ' | ') end
 end
