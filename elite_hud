@@ -58,11 +58,15 @@ local DRIFT_SOUNDS = {
   clip     = 'drift_clip.wav',     -- CLIP!
   perfect  = 'drift_perfect.wav',  -- PERFECT CLIP!
   fail     = 'drift_fail.wav',     -- chain lost
-  tickMid  = 'out_lp_tick_mn.wav', -- points tick, angle up to DRIFT_TICK_WIDE (both speakers)
-  tickL    = 'out_lp_tick_l.wav',  -- points tick past DRIFT_TICK_WIDE, drifting right
-  tickR    = 'out_lp_tick_r.wav',  -- points tick past DRIFT_TICK_WIDE, drifting left
 }
-local DRIFT_TICK_WIDE = 50         -- degrees: above this the tick moves to one speaker
+-- points tick: loops without a gap the whole time you are drifting, stops when the drift does
+local DRIFT_TICK_LOOPS = {
+  mid = 'out_lp_tick_mn.wav',      -- angle up to DRIFT_TICK_WIDE (both speakers)
+  l   = 'out_lp_tick_l.wav',       -- past DRIFT_TICK_WIDE, drifting right
+  r   = 'out_lp_tick_r.wav',       -- past DRIFT_TICK_WIDE, drifting left
+}
+local DRIFT_TICK_WIDE = 50         -- degrees: above this the tick moves to one speaker (2 degrees either side
+                                   -- of it before switching, so it doesn't flicker right at 50)
 -- multiplier went up: one sound per level; x6 to x10 use the last one
 local DRIFT_COMBO_SOUNDS = {
   [2] = 'drift_combo_x2.wav',
@@ -73,7 +77,6 @@ local DRIFT_COMBO_SOUNDS = {
 local DRIFT_BIG_BANK_MULT = 3
 -- beat your own 1/4 mile best or best drift chain (from DRIFT_SOUND_SOURCE)
 local NEW_PB_SOUND = 'new_pb.wav'
-local DRIFT_TICK_EVERY = 0.2      -- seconds between ticks while drifting
 
 -- DRIFT SERVER SWITCH: on a drift server, add FORCE_DRIFT_MODE = 1 to this script's section in
 -- the server's csp_extra_options.ini:
@@ -519,9 +522,11 @@ local function preloadFiles(list, source)
   end
 end
 local function preloadStreakSounds() preloadFiles(STREAK_SOUNDS) end
+local tickHooks = {}   -- filled in by the drift section (the looping tick players live there)
 local function preloadDriftSounds()
   preloadFiles(DRIFT_SOUNDS, DRIFT_SOUND_SOURCE)
   preloadFiles(DRIFT_COMBO_SOUNDS, DRIFT_SOUND_SOURCE)
+  if tickHooks.preload then tickHooks.preload() end
   if S.dm_streakCombo then preloadStreakSounds() end
 end
 
@@ -1164,18 +1169,59 @@ local function fmtInt(n)
 end
 
 local function driftSound(kind)
-  if not S.dm_sounds or (kind == 'tick' and not S.dm_tick) then return end
-  local channel = 'drift_' .. kind
-  if kind == 'tick' then
-    if drift.angle <= DRIFT_TICK_WIDE then
-      kind = 'tickMid'
+  if not S.dm_sounds then return end
+  playFile(DRIFT_SOUNDS[kind], S.dm_volume, 'drift ' .. kind, 'drift_' .. kind, false, DRIFT_SOUND_SOURCE)
+end
+
+-- the looping tick: one looping player per file (web), or a looping FMOD event (local folder)
+local tickLoop = { cur = nil, wide = false, players = {} }
+local function tickPlayer(file)
+  local p = tickLoop.players[file]
+  if p ~= nil then return p or nil end
+  local ok, res = pcall(function ()
+    local path = absPath(file, DRIFT_SOUND_SOURCE)
+    if isURL(path) then
+      local pl = ui.MediaPlayer(path)
+      pl:setAutoPlay(false)
+      pl:setLooping(true)
+      return { start = function (v) pl:setVolume(v); pl:setCurrentTime(0); pl:play() end,
+               volume = function (v) pl:setVolume(v) end,
+               stop = function () pl:pause() end }
+    end
+    local ev = ac.AudioEvent.fromFile({ filename = path, use3D = false, loop = true }, false)
+    return { start = function (v) ev.volume = v; ev:start() end,
+             volume = function (v) ev.volume = v end,
+             stop = function () ev:stop() end }
+  end)
+  tickLoop.players[file] = ok and res or false
+  return ok and res or nil
+end
+tickHooks.preload = function () for _, f in pairs(DRIFT_TICK_LOOPS) do tickPlayer(f) end end
+
+-- called every frame: which loop should be playing right now (nil = none)
+local function updateTickLoop(drifting)
+  local want = nil
+  if drifting and S.dm_sounds and S.dm_tick then
+    if tickLoop.wide then tickLoop.wide = drift.angle > DRIFT_TICK_WIDE - 2
+    else tickLoop.wide = drift.angle > DRIFT_TICK_WIDE + 2 end
+    if not tickLoop.wide then
+      want = DRIFT_TICK_LOOPS.mid
     else
       local left = drift.side > 0
       if S.dm_tickSwap then left = not left end
-      kind = left and 'tickR' or 'tickL'     -- drifting left = louder on the right, and the other way round
+      want = left and DRIFT_TICK_LOOPS.r or DRIFT_TICK_LOOPS.l   -- drifting left = louder on the right, and the other way round
     end
   end
-  playFile(DRIFT_SOUNDS[kind], S.dm_volume, 'drift ' .. kind, channel, channel == 'drift_tick', DRIFT_SOUND_SOURCE)
+  if want ~= tickLoop.cur then
+    local old = tickLoop.cur and tickPlayer(tickLoop.cur)
+    if old then pcall(old.stop) end
+    tickLoop.cur = want
+    local new = want and tickPlayer(want)
+    if new then pcall(new.start, S.dm_volume) end
+  elseif want then
+    local p = tickPlayer(want)
+    if p then pcall(p.volume, S.dm_volume) end
+  end
 end
 
 -- "Test drift sounds" in J: plays the main drift sounds one after another, even with drift sounds off
@@ -1347,7 +1393,7 @@ end
 
 local function updateDrift(car, dt)
   drift.popT = math.max(0, drift.popT - dt)
-  if not driftOn() then resetChain(); return end
+  if not driftOn() then resetChain(); updateTickLoop(false); return end
   if drift.objs == nil then
     resolveClipObjects()
     local ok, sz = pcall(function () return car.aabbSize end)
@@ -1368,10 +1414,8 @@ local function updateDrift(car, dt)
   elseif drift.live and drift.angle > DK.DRIFT_SPIN_ANGLE and kmh > 10 then
     loseChain('Spun Out!')
   elseif drifting then
-    if not drift.live then driftSound('activate'); drift.tickT = DRIFT_TICK_EVERY end
+    if not drift.live then driftSound('activate') end
     drift.live, drift.calm = true, 0
-    drift.tickT = drift.tickT - dt
-    if drift.tickT <= 0 then drift.tickT = DRIFT_TICK_EVERY; driftSound('tick') end
     local angleF = math.min(drift.angle, DK.DRIFT_FULL_ANGLE) / DK.DRIFT_FULL_ANGLE
     drift.chain = drift.chain + kmh * angleF * drift.mult * DK.DRIFT_PTS_RATE * dt
     -- combo builds while the drift keeps going: faster with more angle and speed
@@ -1391,6 +1435,7 @@ local function updateDrift(car, dt)
     if drift.calm >= DK.DRIFT_BANK_TIME then bankChain() end
   end
   updateClips(car, drifting and drift.live)
+  updateTickLoop(drifting and drift.live)
 end
 
 local draw = {}
@@ -3180,6 +3225,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.WSYNC = WSYNC
   H.driftTest = driftTest
   H.edition = HUD_EDITION
+  H.tickLoop = tickLoop
   H.lbCycle = lbCycle
   H.soundStatus = function () return table.concat(soundLog, ' | ') end
 end
