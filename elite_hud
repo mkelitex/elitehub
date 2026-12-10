@@ -1135,6 +1135,13 @@ DK.DRIFT_FULL_ANGLE = 45     -- points per second top out at this angle
 DK.DRIFT_PTS_RATE   = 2      -- points per second per km/h at full angle, x multiplier
 DK.DRIFT_BANK_TIME  = 1.5    -- seconds out of a drift before the chain is banked
 DK.DRIFT_MAX_MULT   = 10
+-- the combo also builds on its own while you keep drifting: one level every COMBO_SLOW seconds for a
+-- shallow / slow drift, down to every COMBO_FAST seconds at full angle and COMBO_FULL_KMH or faster.
+-- Clips still jump it up extra (+1, perfect +2).
+DK.COMBO_TIME       = true
+DK.COMBO_SLOW       = 3.0
+DK.COMBO_FAST       = 2.0
+DK.COMBO_FULL_KMH   = 120
 DK.CLIP_GAP, DK.PERFECT_GAP = 0.6, 0.3   -- metres: 2 ft clip, 1 ft perfect clip
 DK.TOUCH_GAP        = 0.02   -- this close counts as touching the object
 DK.CLIP_EXIT        = 1.5    -- a pass ends once the car is this far from the object again
@@ -1142,7 +1149,7 @@ DK.CRASH_KMH        = 25     -- losing this much speed within DK.CRASH_WINDOW = 
 DK.CRASH_WINDOW     = 0.2
 DK.DRIFT_POP_TIME   = 1.8
 local drift = { live = false, chain = 0, mult = 1, calm = 0, angle = 0, banked = 0, clock = 0,
-                hist = {}, objs = nil, tickT = 0, side = 0, chainT = 0, pop = '', popT = 0, popCol = nil, halfW = 0.95, halfL = 2.25 }
+                hist = {}, objs = nil, tickT = 0, side = 0, chainT = 0, comboProg = 0, pop = '', popT = 0, popCol = nil, halfW = 0.95, halfL = 2.25 }
 
 local function fmtInt(n)
   local s = tostring(math.floor(n + 0.5))
@@ -1264,7 +1271,9 @@ local function clipGap(car, o)
   return math.sqrt(ex * ex + ez * ez) - o.r
 end
 
-local function resetChain() drift.live, drift.chain, drift.mult, drift.calm, drift.tickT, drift.chainT = false, 0, 1, 0, 0, 0 end
+local function resetChain()
+  drift.live, drift.chain, drift.mult, drift.calm, drift.tickT, drift.chainT, drift.comboProg = false, 0, 1, 0, 0, 0, 0
+end
 
 local function loseChain(label)
   if drift.live and drift.chain >= 1 then
@@ -1357,7 +1366,19 @@ local function updateDrift(car, dt)
     drift.live, drift.calm = true, 0
     drift.tickT = drift.tickT - dt
     if drift.tickT <= 0 then drift.tickT = DRIFT_TICK_EVERY; driftSound('tick') end
-    drift.chain = drift.chain + kmh * math.min(drift.angle, DK.DRIFT_FULL_ANGLE) / DK.DRIFT_FULL_ANGLE * drift.mult * DK.DRIFT_PTS_RATE * dt
+    local angleF = math.min(drift.angle, DK.DRIFT_FULL_ANGLE) / DK.DRIFT_FULL_ANGLE
+    drift.chain = drift.chain + kmh * angleF * drift.mult * DK.DRIFT_PTS_RATE * dt
+    -- combo builds while the drift keeps going: faster with more angle and speed
+    if DK.COMBO_TIME and drift.mult < DK.DRIFT_MAX_MULT then
+      local q = angleF * math.min(1, kmh / DK.COMBO_FULL_KMH)
+      drift.comboProg = drift.comboProg + dt / (DK.COMBO_SLOW - (DK.COMBO_SLOW - DK.COMBO_FAST) * q)
+      if drift.comboProg >= 1 then
+        drift.comboProg = drift.comboProg - 1
+        drift.mult = drift.mult + 1
+        if drift.popT <= 0.5 then driftPopup('Combo x' .. drift.mult .. '!', COL.run) end
+        comboSound(drift.mult)
+      end
+    end
   elseif drift.live then
     drift.calm = drift.calm + dt
     if drift.calm >= DK.DRIFT_BANK_TIME then bankChain() end
@@ -1648,6 +1669,9 @@ function draw.drift(o, k, _, editing)
   local b1 = vec2(cx - bw * 0.5, o.y + 54 * k)
   D.rectF(b1, vec2(b1.x + bw, b1.y + bh), mult > 1 and COL.run or rgbm(0.35, 0.35, 0.4, 0.9), 5 * k)
   text('x' .. mult, 22 * k, vec2(cx, b1.y + bh * 0.5), rgbm(0.06, 0.05, 0.03, 1), 0.5)
+  -- thin line under the badge: progress to the next combo level
+  local prog = editing and 0.6 or (mult < DK.DRIFT_MAX_MULT and drift.comboProg or 1)
+  if prog > 0.01 then D.rectF(vec2(b1.x, b1.y + bh + 2 * k), vec2(b1.x + bw * clamp(prog, 0, 1), b1.y + bh + 5 * k), COL.run, 1 * k) end
 
   -- angle bar (fills at 90 degrees)
   local a = editing and 35 or drift.angle
