@@ -13,7 +13,7 @@ SQLite file. Run it on the same Ubuntu box as AssettoServer.
     python3 elite_lb.py top drag ks_nissan_gtr  top 20 for a car, with record ids
     python3 elite_lb.py find mkelite            every record of a player (name or Steam ID)
     python3 elite_lb.py remove 12 15            delete records by id
-    python3 elite_lb.py reset drift             wipe a whole board (drag, drift or all)
+    python3 elite_lb.py reset drift             wipe a whole board (drag, drift, tandem or all)
     python3 elite_lb.py reset drag --car ks_nissan_gtr   wipe one car on one board
     python3 elite_lb.py ban "Some Cheater" --reason "fake times"   delete their records + block them
     python3 elite_lb.py unban "Some Cheater"
@@ -35,13 +35,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 VERSION = 1
-BOARDS = ('drag', 'drift')
-LOWER_IS_BETTER = {'drag': True, 'drift': False}
+BOARDS = ('drag', 'drift', 'tandem')
+LOWER_IS_BETTER = {'drag': True, 'drift': False, 'tandem': False}
 
 # sanity limits: anything outside these is rejected as impossible
 DRAG_MIN_S, DRAG_MAX_S = 4.0, 60.0        # 1/4 mile time
 TRAP_MAX_KMH = 600.0
-DRIFT_MAX_PTS_PER_S = 8000.0              # HUD formula tops out at 400 km/h x full angle x2 x10
+DRIFT_MAX_PTS_PER_S = 80000.0             # HUD formula tops out at 400 km/h x full angle x2 x99 combo
+DRIFT_MAX_CLIP_BONUS = 250000.0           # clip bonuses on top (2,500 each, 100 clips)
+TANDEM_MAX_CARS = 8                       # tandem multiplies points by the number of cars (up to this)
 DRIFT_MAX_CHAIN_S = 900.0
 SUBMIT_GAP_S = 1.0                        # per player and board, between submissions (a drift bank takes 1.5 s)
 VERIFY_CACHE_S = 5.0                      # how long a fetched AssettoServer player list is reused
@@ -182,7 +184,8 @@ class Service:
                 dur = float(d.get('duration'))
             except (TypeError, ValueError):
                 return 422, {'ok': False, 'error': 'missing duration'}
-            if not (0 < dur <= DRIFT_MAX_CHAIN_S) or not (0 < value <= dur * DRIFT_MAX_PTS_PER_S):
+            cars = TANDEM_MAX_CARS if board == 'tandem' else 1
+            if not (0 < dur <= DRIFT_MAX_CHAIN_S) or not (0 < value <= (dur * DRIFT_MAX_PTS_PER_S + DRIFT_MAX_CLIP_BONUS) * cars):
                 return 422, {'ok': False, 'error': 'impossible score'}
             value = float(int(value + 0.5))
 

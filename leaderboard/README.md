@@ -1,6 +1,6 @@
 # MkElite leaderboard
 
-Best 1/4 mile time and best drift chain, per car, for the `elite_hud` script.
+Best 1/4 mile time, best drift chain and best tandem drift chain, per car, for the `elite_hud` and `elite_hud_drift` scripts.
 It is one Python file (standard library only) plus one SQLite database file, so there is nothing to install with pip.
 
 ## Install on the Ubuntu server
@@ -55,6 +55,8 @@ sudo elite-lb top drag ks_nissan_gtr        # top 20 with record ids
 sudo elite-lb find mkelite                  # all records of a player (name or Steam ID)
 sudo elite-lb remove 12 15                  # delete records by id
 sudo elite-lb reset drift                   # wipe the drift board (asks to type yes)
+sudo elite-lb reset tandem                  # wipe the tandem drift board
+sudo elite-lb top tandem ks_nissan_gtr      # top tandem drift chains for a car
 sudo elite-lb reset drag --car ks_nissan_gtr  # wipe one car on one board
 sudo elite-lb reset all                     # wipe everything
 sudo elite-lb ban "Some Cheater" --reason "fake times"   # removes their records, blocks new ones

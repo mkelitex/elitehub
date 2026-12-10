@@ -65,7 +65,8 @@ local DRIFT_SOUNDS = {
   bankBig  = 'drift_bank02.wav',   -- chain banked at x3 multiplier or higher (DRIFT_BIG_BANK_MULT)
   clip     = 'drift_clip.wav',     -- CLIP!
   perfect  = 'drift_perfect.wav',  -- PERFECT CLIP!
-  fail     = 'drift_fail.wav',     -- chain lost
+  fail     = 'drift_fail.wav',     -- chain lost by spinning out
+  whack    = 'fe_offerwhack.wav',  -- hard crash or hitting a clip object
 }
 -- points tick: loops without a gap the whole time you are drifting, stops when the drift does
 local DRIFT_TICK_LOOPS = {
@@ -75,12 +76,21 @@ local DRIFT_TICK_LOOPS = {
 }
 local DRIFT_TICK_WIDE = 50         -- degrees: above this the tick moves to one speaker (2 degrees either side
                                    -- of it before switching, so it doesn't flicker right at 50)
--- multiplier went up: one sound per level; x6 to x10 use the last one
+-- multiplier went up: one sound per level up to x10; x11 to x99 use the x10 sound
 local DRIFT_COMBO_SOUNDS = {
-  [2] = 'drift_combo_x2.wav',
-  [3] = 'drift_combo_x3.wav',
-  [4] = 'drift_combo_x4.wav',
-  [5] = 'drift_combo_x5.wav',
+  [2] = 'drift_combo_x2.wav', [3] = 'drift_combo_x3.wav', [4] = 'drift_combo_x4.wav', [5] = 'drift_combo_x5.wav',
+  [6] = 'drift_combo_x6.wav', [7] = 'drift_combo_x7.wav', [8] = 'drift_combo_x8.wav', [9] = 'drift_combo_x9.wav',
+  [10] = 'drift_combo_x10.wav',
+}
+-- combo milestones: pop-up, and (from x10) a rating sound that plays instead of the combo sound
+local DRIFT_MILESTONES = {
+  { 5,  'Great Drift!',      nil },
+  { 10, 'Awesome Drift!',    'drift_rating_x2.wav' },
+  { 15, 'Incredible Drift!', 'drift_rating_x3.wav' },
+  { 20, 'Insane Drift!',     'drift_rating_x4.wav' },
+  { 30, 'Drift King!',       'drift_rating_x5.wav' },
+  { 50, 'Drift Legend!',     'drift_rating_x6.wav' },
+  { 99, 'Drift Legend!',     'drift_rating_x7.wav' },
 }
 local DRIFT_BIG_BANK_MULT = 3
 -- beat your own 1/4 mile best or best drift chain (from DRIFT_SOUND_SOURCE)
@@ -98,7 +108,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-10.9'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.10'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -228,6 +238,7 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   walk_invertY = false,
   walk_invertX = false,
   walk_swapLR = false,    -- walking: swap A/D if strafing comes out mirrored
+  walk_hints = true,      -- walking: tips line at the bottom (F get in, Shift run, scroll zoom ...)
   throttleFade = false,   -- opacity follows the throttle instead
   fadeMin = 0.30,         -- opacity with no throttle
   fadeMax = 0.80,         -- opacity at 100% throttle
@@ -241,6 +252,8 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   dm_streakCombo = false, -- drift: use the drag streak sounds (streak_2..10) for the multiplier
   dm_debug = false,       -- drift: draw the car box and clip rings on the road (for checking clips)
   dm_tickSwap = false,    -- drift: swap the left / right tick if it sounds mirrored         -- drift: points tick sound (needs drift sounds on)
+  dm_tandem = true,       -- drift: tandem (points x2, x3 ... drifting next to other cars)
+  dm_bestTandem = 0,      -- best banked tandem chain
   dm_best = 0 }           -- best banked chain
 for _, m in ipairs(MODULES) do
   defaults['on_' .. m.id] = true
@@ -753,14 +766,14 @@ local function lbSubmit(board, value, extra, duration)
   local id = lbId()
   if id.car == '' or id.name == '' then return end
   local known = LB.known[board]
-  if known and not ((board == 'drag' and value < known) or (board == 'drift' and value > known)) then return end
+  if known and not ((board == 'drag' and value < known) or (board ~= 'drag' and value > known)) then return end
   lbRequest('POST', '/submit', { board = board, car = id.car, carName = id.carName, name = id.name, playerId = id.pid,
                                  value = value, extra = extra, duration = duration, track = id.track },
     function (err, status, data)
       if data and data.ok then
         LB.known[board] = data.best
         LB.status = ''
-        if LB.open == board then LB.refresh = 0 end
+        if LB.open == board or (LB.open == 'drift' and board == 'tandem') then LB.refresh = 0 end
       else
         LB.status = lbError(err, status, data)
       end
@@ -794,7 +807,11 @@ local function lbUpdate(dt)
   end
   if LB.open then
     LB.refresh = LB.refresh - dt
-    if LB.refresh <= 0 then LB.refresh = DK.LB_REFRESH; lbFetch(LB.open) end
+    if LB.refresh <= 0 then
+      LB.refresh = DK.LB_REFRESH
+      lbFetch(LB.open)
+      if LB.open == 'drift' then lbFetch('tandem') end
+    end
   end
   lbPump(dt)
 end
@@ -1030,6 +1047,7 @@ local BTN = {
   right    = makeButton('__MKELITE_WALK_RIGHT', 0x44),     -- D
   run      = makeButton('__MKELITE_WALK_RUN', 0x10),       -- Shift (hold)
   sprint   = makeButton('__MKELITE_WALK_SPRINT', 0),       -- not set: pick one in settings
+  jump     = makeButton('__MKELITE_WALK_JUMP', 0x20),      -- Space
   board    = makeButton('__MKELITE_HUD_LEADERBOARD', 0x4C), -- L
 }
 
@@ -1165,7 +1183,7 @@ DK.DRIFT_MIN_KMH    = 30
 DK.DRIFT_FULL_ANGLE = 45     -- points per second top out at this angle
 DK.DRIFT_PTS_RATE   = 2      -- points per second per km/h at full angle, x multiplier
 DK.DRIFT_BANK_TIME  = 1.5    -- seconds out of a drift before the chain is banked
-DK.DRIFT_MAX_MULT   = 10
+DK.DRIFT_MAX_MULT   = 99
 -- the combo also builds on its own while you keep drifting. Reaching x2 takes COMBO_SLOW seconds for a
 -- shallow / slow drift, down to COMBO_FAST seconds at full angle and COMBO_FULL_KMH or faster.
 -- Every level after that takes COMBO_STEP longer than the one before (x3 +7.5%, x4 +15.6%, ... x10 +78%).
@@ -1305,7 +1323,64 @@ local function hypeFor(points)
 end
 local function comboLabel(mult) return mult >= DK.DRIFT_MAX_MULT and ('Combo x' .. mult .. ' MAX') or ('Combo x' .. mult) end
 
+-- the combo went from 'before' to 'after': a milestone (x5, x10 ... x99) gets its own pop-up and rating
+-- sound; otherwise the given pop-up (clip / timed) and the combo sound
+function DK.multUp(before, after, headline, col, prefix, timed)
+  local ms
+  for _, m in ipairs(DRIFT_MILESTONES) do if before < m[1] and after >= m[1] then ms = m end end
+  local sub = (prefix or '') .. comboLabel(after)
+  if ms then
+    driftPopup(ms[2], COL.green, sub)
+    if ms[3] then
+      if S.dm_sounds then playFile(ms[3], S.dm_volume, 'drift rating x' .. ms[1], 'drift_combo', false, DRIFT_SOUND_SOURCE) end
+    elseif after > before then comboSound(after) end
+    return
+  end
+  if headline and not (timed and drift.popT > 0.5) then driftPopup(headline, col, (not timed) and sub or nil) end
+  if after > before then comboSound(after) end
+end
+
+-- hard crash / object hit sound, at most once a second
+function DK.whack()
+  if drift.clock - (drift.whackT or -10) < 1 then return end
+  drift.whackT = drift.clock
+  driftSound('whack')
+end
+
 -- slip angle in degrees between where the car points and where it is going (0 when barely moving)
+-- TANDEM: other cars drifting within TANDEM_DIST of you (centre to centre, about 1-10 ft between the
+-- bodies of normal cars) multiply your points by the number of cars drifting together; a chain that
+-- goes tandem banks as a tandem score. Other cars' movement already comes with the normal online data.
+DK.TANDEM_DIST = 7.5
+DK.TANDEM_HOLD = 1.0    -- s a partner still counts after a short gap
+function DK.carIsDrifting(c)
+  local v, l = c.velocity, c.look
+  if not v or not l or (c.speedKmh or 0) <= DK.DRIFT_MIN_KMH then return false end
+  local hs = math.sqrt(v.x * v.x + v.z * v.z)
+  local hl = math.sqrt(l.x * l.x + l.z * l.z)
+  if hs < 1 or hl < 1e-6 then return false end
+  local a = math.deg(math.acos(clamp((v.x * l.x + v.z * l.z) / (hs * hl), -1, 1)))
+  return a > DK.DRIFT_MIN_ANGLE and a <= DK.DRIFT_SPIN_ANGLE
+end
+function DK.updateTandem(car)
+  drift.partners = drift.partners or {}
+  local p = car.position
+  local n = 0
+  local okS, sim = pcall(ac.getSim)
+  local count = okS and sim and sim.carsCount or 1
+  for i = 1, count - 1 do
+    local c = ac.getCar(i)
+    if c and c.isConnected ~= false and c.position then
+      local dx, dz = c.position.x - p.x, c.position.z - p.z
+      if dx * dx + dz * dz <= DK.TANDEM_DIST * DK.TANDEM_DIST and DK.carIsDrifting(c) then drift.partners[i] = drift.clock end
+    end
+  end
+  for i, t in pairs(drift.partners) do
+    if drift.clock - t <= DK.TANDEM_HOLD then n = n + 1 else drift.partners[i] = nil end
+  end
+  return 1 + n
+end
+
 local function driftAngle(car)
   local v, l = car.velocity, car.look
   if not v or not l then return 0 end
@@ -1539,30 +1614,36 @@ end
 
 local function resetChain()
   drift.live, drift.chain, drift.mult, drift.calm, drift.tickT, drift.chainT, drift.comboProg = false, 0, 1, 0, 0, 0, 0
+  drift.tandemChain, drift.tandemN = false, 1
 end
 
 local function loseChain(label)
+  local hard = label == 'Chain Lost!' or label == 'Hit Object!'
   if drift.live and drift.chain >= 1 then
     driftPopup(label, COL.red, '-' .. fmtInt(drift.chain))
-    driftSound('fail')
+    if not hard then driftSound('fail') end
   end
+  if hard then DK.whack() end
   resetChain()
 end
 
 local function bankChain()
   if drift.chain >= 1 then
     drift.banked = drift.banked + drift.chain
-    local prevBest = S.dm_best or 0
+    local tandem = drift.tandemChain == true
+    local key = tandem and 'dm_bestTandem' or 'dm_best'      -- tandem chains have their own best
+    local prevBest = S[key] or 0
     if drift.chain > prevBest then
-      S.dm_best = math.floor(drift.chain + 0.5)
+      S[key] = math.floor(drift.chain + 0.5)
       if prevBest > 0 and S.pbSound then       -- an earlier best was beaten
         playFile(NEW_PB_SOUND, S.dm_volume, 'new drift PB', 'pb', false, DRIFT_SOUND_SOURCE)
-        pbFx.drift = PB_FX_TIME
+        pbFx.drift, pbFx.driftTandem = PB_FX_TIME, tandem
       end
     end
-    driftPopup(hypeFor(drift.chain), COL.green, '+' .. fmtInt(drift.chain))
+    drift.lastTandem = tandem
+    driftPopup(hypeFor(drift.chain), COL.green, '+' .. fmtInt(drift.chain) .. (tandem and '  ·  TANDEM' or ''))
     driftSound(drift.mult >= DRIFT_BIG_BANK_MULT and 'bankBig' or 'bank')
-    lbSubmit('drift', drift.chain, drift.mult, drift.chainT)
+    lbSubmit(tandem and 'tandem' or 'drift', drift.chain, drift.mult, drift.chainT)
   end
   resetChain()
 end
@@ -1575,16 +1656,14 @@ local function finishPass(o)
     local before = drift.mult
     drift.mult = math.min(DK.DRIFT_MAX_MULT, drift.mult + 2)
     drift.chain = drift.chain + DRIFT_PERFECT_BONUS
-    driftPopup('Perfect CLIP!', COL.green, '+' .. fmtInt(DRIFT_PERFECT_BONUS) .. '  ·  ' .. comboLabel(drift.mult))
     driftSound('perfect')
-    if drift.mult > before then comboSound(drift.mult) end
+    DK.multUp(before, drift.mult, 'Perfect CLIP!', COL.green, '+' .. fmtInt(DRIFT_PERFECT_BONUS) .. '  ·  ')
   elseif ps.dmin <= DK.CLIP_GAP then
     local before = drift.mult
     drift.mult = math.min(DK.DRIFT_MAX_MULT, drift.mult + 1)
     drift.chain = drift.chain + DRIFT_CLIP_BONUS
-    driftPopup('Nice CLIP!', COL.run, '+' .. fmtInt(DRIFT_CLIP_BONUS) .. '  ·  ' .. comboLabel(drift.mult))
     driftSound('clip')
-    if drift.mult > before then comboSound(drift.mult) end
+    DK.multUp(before, drift.mult, 'Nice CLIP!', COL.run, '+' .. fmtInt(DRIFT_CLIP_BONUS) .. '  ·  ')
   end
 end
 
@@ -1601,7 +1680,7 @@ local function updateClips(car, drifting)
         drift.lastHit = { gap = gap, ox = o.x, oz = o.z, r = o.r, cx = drift.cx or p.x, cz = drift.cz or p.z,
                           hw = drift.halfW, hl = drift.halfL, live = drift.live,
                           from = drift.outline and 'outline' or (drift.cx and 'tyres' or 'fallback') }
-        if drift.live then loseChain('Hit Object!') end
+        if drift.live then loseChain('Hit Object!') else DK.whack() end
       end
       if drifting then o.pass.dmin = math.min(o.pass.dmin, gap) end
     elseif o.pass then
@@ -1625,10 +1704,18 @@ local function updateDrift(car, dt)
   h[#h + 1] = { t = drift.clock, v = kmh }
   while #h > 1 and drift.clock - h[1].t > DK.CRASH_WINDOW do table.remove(h, 1) end
   local crashed = h[1].v - kmh > DK.CRASH_KMH
+  -- teleport (back to pits, reset): a big jump in one frame is not a crash
+  local pos = car.position
+  if drift.lastPos and (pos.x - drift.lastPos.x) ^ 2 + (pos.z - drift.lastPos.z) ^ 2 > 25 then
+    crashed = false
+    drift.hist = { { t = drift.clock, v = kmh } }
+  end
+  drift.lastPos = { x = pos.x, z = pos.z }
 
   drift.angle = driftAngle(car)
   local drifting = drift.angle > DK.DRIFT_MIN_ANGLE and drift.angle <= DK.DRIFT_SPIN_ANGLE and kmh > DK.DRIFT_MIN_KMH
   if drift.live then drift.chainT = drift.chainT + dt end
+  if crashed and not drift.live and kmh > 1 then DK.whack() end   -- a hard hit with no chain going still sounds
   if drift.live and crashed then
     loseChain('Chain Lost!')
   elseif drift.live and drift.angle > DK.DRIFT_SPIN_ANGLE and kmh > 10 then
@@ -1637,7 +1724,9 @@ local function updateDrift(car, dt)
     if not drift.live then driftSound('activate') end
     drift.live, drift.calm = true, 0
     local angleF = math.min(drift.angle, DK.DRIFT_FULL_ANGLE) / DK.DRIFT_FULL_ANGLE
-    drift.chain = drift.chain + kmh * angleF * drift.mult * DK.DRIFT_PTS_RATE * dt
+    drift.tandemN = S.dm_tandem and DK.updateTandem(car) or 1
+    if drift.tandemN >= 2 then drift.tandemChain = true end
+    drift.chain = drift.chain + kmh * angleF * drift.mult * DK.DRIFT_PTS_RATE * dt * drift.tandemN
     -- combo builds while the drift keeps going: faster with more angle and speed
     if DK.COMBO_TIME and drift.mult < DK.DRIFT_MAX_MULT then
       local q = angleF * math.min(1, kmh / DK.COMBO_FULL_KMH)
@@ -1646,13 +1735,15 @@ local function updateDrift(car, dt)
       if drift.comboProg >= 1 then
         drift.comboProg = drift.comboProg - 1
         drift.mult = drift.mult + 1
-        if drift.popT <= 0.5 then driftPopup('Combo x' .. drift.mult .. '!', COL.run) end
-        comboSound(drift.mult)
+        DK.multUp(drift.mult - 1, drift.mult, 'Combo x' .. drift.mult .. '!', COL.run, nil, true)
       end
     end
   elseif drift.live then
+    drift.tandemN = 1
     drift.calm = drift.calm + dt
     if drift.calm >= DK.DRIFT_BANK_TIME then bankChain() end
+  else
+    drift.tandemN = 1
   end
   local okF, fcx, fcz, fhw, fhl = pcall(DK.carFootprint, car)
   if okF and fcx then drift.cx, drift.cz, drift.halfW, drift.halfL = fcx, fcz, fhw, fhl
@@ -1976,15 +2067,25 @@ function draw.drift(o, k, _, editing)
   local fs = 14 * k
   ui.dwriteDrawText('BANKED  ' .. fmtInt(drift.banked), fs, vec2(x1, o.y + 102 * k), A(th.unit))
   local fxT = pbFx.drift
+  -- during / right after a tandem chain the tandem best shows, otherwise the solo best
+  local showTandem = (drift.tandemN or 1) >= 2 or (drift.tandemChain == true) or (not drift.live and drift.lastTandem)
+  if fxT > 0 then showTandem = pbFx.driftTandem == true end
+  local bestVal = showTandem and (S.dm_bestTandem or 0) or (S.dm_best or 0)
   if fxT <= 0 then
-    local best = 'BEST  ' .. fmtInt(S.dm_best or 0)
+    local best = (showTandem and 'TANDEM BEST  ' or 'BEST  ') .. fmtInt(bestVal)
     ui.dwriteDrawText(best, fs, vec2(x2 - ui.measureDWriteText(best, fs).x, o.y + 102 * k), A(th.unit))
   end
   ui.popDWriteFont()
   if fxT > 0 then                               -- NEW PB: shakes and glows, then settles
     local sx, ga = pbShake(fxT, k)
-    local label = 'NEW PB  ' .. fmtInt(S.dm_best or 0)
+    local label = (showTandem and 'NEW TANDEM PB  ' or 'NEW PB  ') .. fmtInt(bestVal)
     text(label, 18 * k, vec2(x2 + sx, o.y + 111 * k), fade(COL.green, ga), 1, fade(COL.green, ga))
+  end
+  -- TANDEM Active x3 above the score while drifting with others
+  local tn = editing and 2 or (drift.tandemN or 1)
+  if tn >= 2 then
+    local pulse = 0.75 + 0.25 * math.sin(os.clock() * 6)
+    text('TANDEM Active x' .. tn, 22 * k, vec2(cx, o.y - 12 * k), fade(th.accent, pulse), 0.5, th.glow and fade(th.accent, pulse))
   end
 
   -- pop-up, same look as "Perfect SHIFT!" / "Streak x3": pops in big, settles, fades out
@@ -2009,42 +2110,36 @@ function draw.drift(o, k, _, editing)
 end
 
 -- Leaderboard: top 10 for your car, your own rank underneath
-function draw.board(o, k, _, editing)
+-- one list of the board: title, car, top 10 (your row highlighted), your rank underneath
+function DK.boardColumn(x, o, k, board, title, editing)
   local th = theme()
-  local board = LB.open or 'drift'
-  if not LB.open then board = driftOn() and 'drift' or 'drag' end
   local data = LB.data[board]
-  local W, H = 340 * k, 330 * k
-  D.rectF(o, vec2(o.x + W, o.y + H), th.plate, 6 * k)
-  D.rectF(o, vec2(o.x + W, o.y + 3 * k), th.accent, 0)
-
-  ui.pushDWriteFont(DT_FONT_BOLD)
-  ui.dwriteDrawText(board == 'drag' and 'DRAG  ·  1/4 MILE' or 'DRIFT  ·  BEST CHAIN', 20 * k, vec2(o.x + 14 * k, o.y + 10 * k), A(th.accent))
+  local W = 340 * k
+  ui.dwriteDrawText(title, 20 * k, vec2(x + 14 * k, o.y + 10 * k), A(th.accent))
   local id = lbId()
   local carName = (data and data.carName ~= '' and data.carName) or id.carName
-  ui.dwriteDrawText(tostring(carName):upper(), 13 * k, vec2(o.x + 14 * k, o.y + 34 * k), A(th.unit))
-
+  ui.dwriteDrawText(tostring(carName):upper(), 13 * k, vec2(x + 14 * k, o.y + 34 * k), A(th.unit))
   local rows = data and data.rows or {}
   if editing and #rows == 0 then
-    rows = { { rank = 1, name = 'Fastest Driver', value = board == 'drag' and 10.512 or 48210 },
-             { rank = 2, name = id.name ~= '' and id.name or 'You', value = board == 'drag' and 11.204 or 31555, you = true },
-             { rank = 3, name = 'Third Place', value = board == 'drag' and 11.876 or 20990 } }
+    local v = board == 'drag' and { 10.512, 11.204, 11.876 } or (board == 'tandem' and { 355002, 277533, 120400 } or { 55034, 44422, 20990 })
+    rows = { { rank = 1, name = 'Fastest Driver', value = v[1] },
+             { rank = 2, name = id.name ~= '' and id.name or 'You', value = v[2], you = true },
+             { rank = 3, name = 'Third Place', value = v[3] } }
   end
   local fs = 15 * k
   for i, r in ipairs(rows) do
     if i > 10 then break end
     local y = o.y + (56 + (i - 1) * 25) * k
-    if r.you then D.rectF(vec2(o.x + 6 * k, y - 2 * k), vec2(o.x + W - 6 * k, y + 21 * k), fade(COL.green, 0.18), 3 * k) end
+    if r.you then D.rectF(vec2(x + 6 * k, y - 2 * k), vec2(x + W - 6 * k, y + 21 * k), fade(COL.green, 0.18), 3 * k) end
     local col = r.you and COL.green or (r.rank == 1 and th.accent or th.text)
     local rk = '#' .. tostring(r.rank)
-    ui.dwriteDrawText(rk, fs, vec2(o.x + 46 * k - ui.measureDWriteText(rk, fs).x, y), A(col))
+    ui.dwriteDrawText(rk, fs, vec2(x + 46 * k - ui.measureDWriteText(rk, fs).x, y), A(col))
     local nm = tostring(r.name or '')
     if #nm > 20 then nm = nm:sub(1, 19):gsub('[\192-\255][\128-\191]*$', '') .. '…' end
-    ui.dwriteDrawText(nm, fs, vec2(o.x + 56 * k, y), A(col))
+    ui.dwriteDrawText(nm, fs, vec2(x + 56 * k, y), A(col))
     local val = board == 'drag' and string.format('%.3f', r.value or 0) or fmtInt(r.value or 0)
-    ui.dwriteDrawText(val, fs, vec2(o.x + W - 14 * k - ui.measureDWriteText(val, fs).x, y), A(col))
+    ui.dwriteDrawText(val, fs, vec2(x + W - 14 * k - ui.measureDWriteText(val, fs).x, y), A(col))
   end
-
   local foot
   if LB.status ~= '' then foot = LB.status
   elseif not data and not editing then foot = 'Loading...'
@@ -2054,7 +2149,31 @@ function draw.board(o, k, _, editing)
     foot = string.format('YOU  #%d of %d  ·  %s', data.you.rank, data.total, v)
   elseif data then foot = string.format('%d drivers  ·  no record from you yet', data.total) end
   if foot then
-    ui.dwriteDrawText(foot, 13 * k, vec2(o.x + 14 * k, o.y + 308 * k), A(LB.status ~= '' and COL.invalid or th.unit))
+    ui.dwriteDrawText(foot, 13 * k, vec2(x + 14 * k, o.y + 308 * k), A(LB.status ~= '' and COL.invalid or th.unit))
+  end
+end
+
+-- which lists the board shows: drag alone, or drift and tandem side by side
+function DK.boardView()
+  local board = LB.open
+  if not board then board = driftOn() and 'drift' or 'drag' end
+  return board
+end
+
+-- Leaderboard: top 10 for your car; on the drift board, Drift and Tandem Drift side by side
+function draw.board(o, k, _, editing)
+  local th = theme()
+  local view = DK.boardView()
+  local W, H = (view == 'drift' and 680 or 340) * k, 330 * k
+  D.rectF(o, vec2(o.x + W, o.y + H), th.plate, 6 * k)
+  D.rectF(o, vec2(o.x + W, o.y + 3 * k), th.accent, 0)
+  ui.pushDWriteFont(DT_FONT_BOLD)
+  if view == 'drift' then
+    DK.boardColumn(o.x, o, k, 'drift', 'DRIFT', editing)
+    D.rectF(vec2(o.x + 340 * k, o.y + 12 * k), vec2(o.x + 341 * k, o.y + H - 12 * k), fade(th.unit, 0.35), 0)
+    DK.boardColumn(o.x + 340 * k, o, k, 'tandem', 'TANDEM DRIFT', editing)
+  else
+    DK.boardColumn(o.x, o, k, 'drag', 'DRAG  ·  1/4 MILE', editing)
   end
   ui.popDWriteFont()
 end
@@ -2219,6 +2338,7 @@ end
 local drag = nil   -- { id, mode = 'move'|'size', startMouse, startX, startY, startS }
 
 local function moduleH(m) return m.id == 'drag' and dragHeight() or m.h end
+function DK.moduleW(m) return (m.id == 'board' and DK.boardView() == 'drift') and 680 or m.w end
 local function moduleShown(m)
   if not S['on_' .. m.id] then return false end
   if m.id == 'drift' then return driftOn() end
@@ -2230,7 +2350,7 @@ local function moduleRect(m, screen)
   local base = screen.y / 1080
   local k = S['s_' .. m.id] * base
   local o = vec2(S['x_' .. m.id] * screen.x, S['y_' .. m.id] * screen.y)
-  return o, k, vec2(o.x + m.w * k, o.y + moduleH(m) * k)
+  return o, k, vec2(o.x + DK.moduleW(m) * k, o.y + moduleH(m) * k)
 end
 
 local function handleEdit(screen)
@@ -2243,7 +2363,7 @@ local function handleEdit(screen)
       S['x_' .. drag.id] = clamp(drag.startX + d.x / screen.x, -0.2, 1.0)
       S['y_' .. drag.id] = clamp(drag.startY + d.y / screen.y, -0.2, 1.0)
     else
-      local w0 = drag.m.w * drag.startS * base
+      local w0 = DK.moduleW(drag.m) * drag.startS * base
       S['s_' .. drag.id] = clamp(drag.startS * (w0 + d.x) / w0, 0.3, 4)
     end
     return
@@ -2724,6 +2844,9 @@ local WALK_OK, WALK = pcall(function ()
   local EDGE_SPEED   = 2.4    -- rad/s at the very edge (scaled by mouse sensitivity)
   local LOCK_ANGLE   = math.rad(12)   -- a car must be within this angle of screen centre to lock on
   local LOCK_RANGE   = 400    -- m
+  local DOUBLE_CLICK = 0.35   -- s between two right clicks to keep the lock on without holding
+  local JUMP_SPEED   = 4.2    -- m/s up when jumping (about 0.9 m high)
+  local GRAVITY      = 9.81
   local function wrapAngle(a) return (a + math.pi) % (2 * math.pi) - math.pi end
 
   local st = { active = false, x = 0, y = 0, z = 0, yaw = 0, pitch = 0, vx = 0, vz = 0,
@@ -2767,6 +2890,7 @@ local WALK_OK, WALK = pcall(function ()
     st.vx, st.vz, st.phase, st.holdF = 0, 0, 0, 0
     st.fov, st.fovTarget = W.fov, W.fov
     st.active, st.rollWarned, st.lastMouse, st.warped, st.edgeStuck = true, false, nil, false, 0
+    st.air, st.vy, st.sticky, st.rmbLastT, st.lockIdx = false, 0, false, nil, nil
     say('F near the car to get back in  ·  hold F to return from anywhere', 4)
   end
 
@@ -2814,7 +2938,15 @@ local WALK_OK, WALK = pcall(function ()
     -- lock-on: hold right mouse button while a car is near the centre of the screen
     local okR, rmb = pcall(function () return ac.getUI().isMouseRightKeyDown end)
     rmb = okR and rmb == true
-    if rmb and not st.rmbWas and not typing then
+    local pressed = rmb and not st.rmbWas and not typing
+    local doubleClick = pressed and st.rmbLastT and (st.t - st.rmbLastT) < DOUBLE_CLICK
+    if pressed then st.rmbLastT = st.t end
+    if pressed and st.sticky and not doubleClick then
+      st.sticky, st.lockIdx, pressed = false, nil, false        -- kept lock: one click lets go
+    elseif doubleClick and st.sticky then
+      st.sticky, st.lockIdx, pressed = false, nil, false
+    end
+    if pressed then
       local best, bestA = nil, LOCK_ANGLE
       local lookX, lookY, lookZ = math.sin(st.yaw) * math.cos(st.pitch), math.sin(st.pitch), math.cos(st.yaw) * math.cos(st.pitch)
       local eyeY = st.y + W.eye
@@ -2834,13 +2966,14 @@ local WALK_OK, WALK = pcall(function ()
         st.lockIdx = best
         local okN, name = pcall(ac.getDriverName, best)
         st.lockName = okN and name or ('car ' .. best)
+        if doubleClick then st.sticky = true; st.rmbLastT = nil end   -- double click: stays locked
       end
     end
-    if not rmb then st.lockIdx = nil end
+    if not rmb and not st.sticky then st.lockIdx = nil end
     st.rmbWas = rmb
     if st.lockIdx then
       local c = ac.getCar(st.lockIdx)
-      if not c or c.isConnected == false then st.lockIdx = nil
+      if not c or c.isConnected == false then st.lockIdx, st.sticky = nil, false
       else
         local dx, dy, dz = c.position.x - st.x, c.position.y + 0.8 - (st.y + W.eye), c.position.z - st.z
         local yawT = math.atan2(dx, dz)
@@ -2873,14 +3006,27 @@ local WALK_OK, WALK = pcall(function ()
       st.vx, st.vz, mx, mz = 0, 0, 0, 0
     end
     local nx, nz = st.x + mx, st.z + mz
-    local gy = ground(nx, st.y, nz)
-    if gy and gy - st.y <= STEP_UP then
+    -- jump: only from the ground; gravity brings you back down onto whatever is below
+    if not st.air and BTN.jump:pressed() and not typing then st.air, st.vy = true, JUMP_SPEED end
+    if st.air then
+      local gy = ground(nx, st.y + 0.3, nz)
+      if gy and gy > st.y + 0.3 then nx, nz, st.vx, st.vz = st.x, st.z, 0, 0 end   -- something higher in the way
       st.x, st.z = nx, nz
-      st.y = st.y + (gy - st.y) * math.min(1, dt * (gy > st.y and 14 or 20))
-    elseif not gy then
-      st.x, st.z = nx, nz                  -- no surface found: keep height
+      st.vy = st.vy - GRAVITY * dt
+      st.y = st.y + st.vy * dt
+      local floor = ground(st.x, st.y + 0.3, st.z)
+      if floor and st.y <= floor and st.vy <= 0 then st.y, st.vy, st.air = floor, 0, false end
+      if not floor and st.vy < -30 then st.vy = -30 end
     else
-      st.vx, st.vz = 0, 0                   -- too high to step up
+      local gy = ground(nx, st.y, nz)
+      if gy and gy - st.y <= STEP_UP then
+        st.x, st.z = nx, nz
+        st.y = st.y + (gy - st.y) * math.min(1, dt * (gy > st.y and 14 or 20))
+      elseif not gy then
+        st.x, st.z = nx, nz                  -- no surface found: keep height
+      else
+        st.vx, st.vz = 0, 0                   -- too high to step up
+      end
     end
 
     -- head bob: footsteps get stronger and faster from walk to run to sprint
@@ -2963,14 +3109,14 @@ local WALK_OK, WALK = pcall(function ()
       if wheel ~= 0 then st.fovTarget = clampv(st.fovTarget - wheel * 5, FOV_MIN, FOV_MAX) end
       pcall(function () ui.setMouseCursor(ui.MouseCursor.None) end)
     end
-    if st.lockIdx then
-      text('LOCKED: ' .. tostring(st.lockName), 22, vec2(screen.x * 0.5, screen.y * 0.56), rgbm(1, 1, 1, 0.85), 0.5)
-    else
+    if not st.lockIdx then
       ui.drawCircle(vec2(screen.x * 0.5, screen.y * 0.5), 3, rgbm(1, 1, 1, 0.35), 12, 1.2)   -- small centre dot for aiming
     end
-    local hint = string.format('WALKING  ·  %s get in (near car)  ·  hold %s run  ·  scroll zoom  ·  hold right mouse on a car to lock on',
-      btnName(BTN.walk, 'F'), btnName(BTN.run, 'Shift'))
-    text(hint, 18, vec2(screen.x * 0.5, screen.y * 0.94), rgbm(1, 1, 1, 0.55), 0.5)
+    if W.hints then
+      local hint = string.format('WALKING  ·  %s get in (near car)  ·  hold %s run  ·  %s jump  ·  scroll zoom  ·  right mouse on a car: lock on (double click keeps it)',
+        btnName(BTN.walk, 'F'), btnName(BTN.run, 'Shift'), btnName(BTN.jump, 'Space'))
+      text(hint, 18, vec2(screen.x * 0.5, screen.y * 0.94), rgbm(1, 1, 1, 0.55), 0.5)
+    end
     if st.msgT > 0 and st.msg then text(st.msg, 22, vec2(screen.x * 0.5, screen.y * 0.82), rgbm(1, 1, 1, math.min(1, st.msgT)), 0.5) end
   end
 
@@ -2995,6 +3141,7 @@ local WALK_OK, WALK = pcall(function ()
     ui.sameLine(230)
     if ui.checkbox('Invert mouse left/right', W.invertX) then W.invertX = not W.invertX end
     if ui.checkbox('Swap A/D (if strafing feels mirrored)', W.swapLR) then W.swapLR = not W.swapLR end
+    if ui.checkbox('Show walking tips at the bottom of the screen', W.hints) then W.hints = not W.hints end
   end
 
   api.test = { st = st, W = W, start = start, stop = stop, cam = function () return cam end }
@@ -3138,6 +3285,7 @@ local function settingsUI()
   ui.text(string.format('Tick now: %s   angle %.0f°   %s', nowTick, drift.angle, drift.side > 0 and 'drifting left' or 'drifting right'))
   ui.text(string.format('Widest so far: left %.0f°, right %.0f°  (side tick above %d°)', tickLoop.maxL, tickLoop.maxR, DRIFT_TICK_WIDE + 2))
   if ui.checkbox('PB sound + NEW PB when you beat your best chain', S.pbSound) then S.pbSound = not S.pbSound end
+  if ui.checkbox('Tandem drifting (points x2, x3 ... drifting next to other cars)', S.dm_tandem) then S.dm_tandem = not S.dm_tandem end
   local dv, dc = ui.slider('##driftVol', S.dm_volume * 100, 0, 100, 'Drift volume: %.0f%%')
   if dc then S.dm_volume = dv / 100 end
   if ui.button('Test drift sounds') then preloadDriftSounds(); driftTest.i, driftTest.t = 1, 0.3 end
@@ -3185,7 +3333,7 @@ local function settingsUI()
     drift.findRes = okF and res or ('error: ' .. tostring(res))
   end
   if drift.findRes then ui.textWrapped(drift.findRes) end
-  if ui.button('Reset best chain') then S.dm_best = 0 end
+  if ui.button('Reset best chain') then S.dm_best, S.dm_bestTandem = 0, 0 end
   ui.separator()
 
   ui.text('Theme: ' .. theme().name)
@@ -3251,6 +3399,7 @@ local function settingsUI()
   keyRow('Walk right', BTN.right)
   keyRow('Run (hold)', BTN.run)
   keyRow('Sprint (hold)', BTN.sprint)
+  keyRow('Jump (walking)', BTN.jump)
   ui.separator()
 
   ui.text('Tyre dust')
@@ -3304,7 +3453,7 @@ local function settingsUI()
     if armed then
       -- every setting back to default; personal bests are kept (they have their own reset button)
       for key, v in pairs(defaults) do
-        if not key:find('^dtpb_') and key ~= 'dm_best' then S[key] = v end
+        if not key:find('^dtpb_') and key ~= 'dm_best' and key ~= 'dm_bestTandem' then S[key] = v end
       end
       S.layoutVer = LAYOUT_VERSION
       editMode, resetArmedUntil = false, nil
