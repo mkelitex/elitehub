@@ -44,13 +44,18 @@ local STREAK_SOUNDS = {
 }
 ---------------------------------------------------------------------------
 -- DRIFT MODE  (off by default; players switch it on in settings, or the server forces it)
--- Clip objects: names of small track meshes (cones, posts, signs). Drifting past one within 2 ft
--- (0.6 m) without touching it adds +1 to the multiplier, within 1 ft (0.3 m) is a PERFECT CLIP (+2).
--- Touching it loses the chain. Wildcards work: 'CONE_*' matches CONE_1, CONE_22 ...
---   example: local DRIFT_CLIP_MESHES = { 'CONE_*', 'POLE_01', 'POLE_02' }
+-- CLIP OBJECTS: put the names of your clip meshes in DRIFT_CLIP_MESHES below, in quotes, separated by
+-- commas. Drifting past one within 2 ft (0.6 m) without touching it = Nice CLIP! (+1 combo level,
+-- +DRIFT_CLIP_BONUS points); within 1 ft (0.3 m) = Perfect CLIP! (+2 levels, +DRIFT_PERFECT_BONUS).
+-- Touching it loses the chain. A * matches anything: 'DRIFTCLIP_*' = DRIFTCLIP_01, DRIFTCLIP_02 ...
+--   local DRIFT_CLIP_MESHES = { 'DRIFTCLIP_*' }                          -- every mesh named DRIFTCLIP_...
+--   local DRIFT_CLIP_MESHES = { 'blabla01', 'blabla05', 'POST_A' }      -- exact names
+-- Names that aren't on the current track are simply ignored. J shows how many were found.
 -- Drift sounds come from DRIFT_SOUND_SOURCE (driftsounds folder), off by default. A missing file just stays silent.
 ---------------------------------------------------------------------------
 local DRIFT_CLIP_MESHES = {}
+local DRIFT_CLIP_BONUS    = 2500   -- points added to the chain for a Nice CLIP!
+local DRIFT_PERFECT_BONUS = 2500   -- points added to the chain for a Perfect CLIP!
 local DRIFT_SOUNDS = {
   activate = 'drift_activate.wav', -- a new drift chain starts
   bank     = 'drift_bank01.wav',   -- chain banked
@@ -1376,13 +1381,15 @@ local function finishPass(o)
   if ps.dmin <= DK.PERFECT_GAP then
     local before = drift.mult
     drift.mult = math.min(DK.DRIFT_MAX_MULT, drift.mult + 2)
-    driftPopup('Perfect CLIP!', COL.green, comboLabel(drift.mult))
+    drift.chain = drift.chain + DRIFT_PERFECT_BONUS
+    driftPopup('Perfect CLIP!', COL.green, '+' .. fmtInt(DRIFT_PERFECT_BONUS) .. '  ·  ' .. comboLabel(drift.mult))
     driftSound('perfect')
     if drift.mult > before then comboSound(drift.mult) end
   elseif ps.dmin <= DK.CLIP_GAP then
     local before = drift.mult
     drift.mult = math.min(DK.DRIFT_MAX_MULT, drift.mult + 1)
-    driftPopup('Nice CLIP!', COL.run, comboLabel(drift.mult))
+    drift.chain = drift.chain + DRIFT_CLIP_BONUS
+    driftPopup('Nice CLIP!', COL.run, '+' .. fmtInt(DRIFT_CLIP_BONUS) .. '  ·  ' .. comboLabel(drift.mult))
     driftSound('clip')
     if drift.mult > before then comboSound(drift.mult) end
   end
