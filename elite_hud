@@ -109,7 +109,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-10.15'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.16'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -247,7 +247,7 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   dm_sounds = false,      -- drift sounds (DRIFT_SOUNDS files)
   dm_volume = 0.25,       -- drift sound volume
   dm_tick = true,
-  winX = false, winY = false,  -- J window position (share of the screen), false = centred
+  winX = -1, winY = -1,   -- J window position (share of the screen), -1 = centred
   lb_send = true,
   lb_remind = true,       -- 'Press L to see leaderboards!' every 5 minutes         -- send my best 1/4 mile and drift chains to the server leaderboard
   pbSound = true,         -- sound + NEW PB when you beat your own 1/4 mile best or best drift chain
@@ -1528,6 +1528,10 @@ DK.SCAN_REACH_S = 2.5                                  -- and this far to each s
 DK.SCAN_STEP_F  = 0.08
 DK.SCAN_STEP_S  = 0.10
 DK.SCAN_PER_FRAME = 150      -- rays per frame: the scan is spread over ~half a second so it never stutters
+DK.SCAN_MAX_KMH   = 2        -- only scan while (nearly) stopped: a moving car is drawn a moment behind its
+                             -- physics position, which made a moving scan jagged
+DK.SCAN_OUT_SIDE  = 0.7      -- a ray result further out than this past the tyre box's side ...
+DK.SCAN_OUT_END   = 4.0      -- ... or this far past the axles (a bus overhangs ~3 m) is not the body: ignored
 function DK.scanCarOutline(car)
   local node = ac.findNodes('carRoot:0')
   if not node or node:size() == 0 then return nil, 'car node not found' end
@@ -1546,6 +1550,11 @@ function DK.scanCarOutline(car)
     local cy = drift.cy or (car.position.y - 0.3)
     local best = -1
     local sf, ss = (df == 0) and at or 0, (ds == 0) and at or 0      -- station offset along the other axis
+    -- with the tyres measured, rays aimed outside the body's width / length don't count
+    local sideLim = (drift.halfW - DK.BODY_SIDE) + DK.SCAN_OUT_SIDE + 0.12
+    local endLim = (drift.halfL - DK.BODY_END) + DK.SCAN_OUT_END
+    local useLim = drift.cx ~= nil
+    if useLim and ((df ~= 0 and math.abs(at) > sideLim) or (ds ~= 0 and math.abs(at) > endLim)) then return -1 end
     for _, h in ipairs(DK.SCAN_HEIGHTS) do
       local of, os = sf + df * R, ss + ds * R
       local origin = vec3(cx + fx * of + rx * os, cy + h, cz + fz * of + rz * os)
@@ -1553,6 +1562,8 @@ function DK.scanCarOutline(car)
       local d = node:raycast(render.createRay(origin, dir, R), false, nil, nil, nil, -1)
       if d and d >= 0 and d < R then best = math.max(best, R - d) end
     end
+    -- nothing on a car sticks out that far: an odd hit (not the body) is ignored
+    if useLim and best >= 0 and ((ds ~= 0 and best > sideLim) or (df ~= 0 and best > endLim)) then best = -1 end
     return best
   end
   -- four profiles, each a line of points in order: right / left side along the length (f, s),
@@ -1774,7 +1785,10 @@ local function updateDrift(car, dt)
     drift.scanCo = coroutine.create(DK.scanCarOutline)
     drift.scanFirst = true
   end
-  if drift.scanCo then                -- a slice of the scan each frame until it's done
+  if drift.scanCo and (car.speedKmh or 0) > DK.SCAN_MAX_KMH then
+    drift.scanWaiting = true            -- moving: wait until the car stops
+  elseif drift.scanCo then              -- a slice of the scan each frame until it's done
+    drift.scanWaiting = false
     local okS, out, why
     if drift.scanFirst then drift.scanFirst = false; okS, out, why = coroutine.resume(drift.scanCo, car)
     else okS, out, why = coroutine.resume(drift.scanCo) end
@@ -3330,7 +3344,7 @@ local function settingsUI()
     ui.text(string.format('Car outline: scanned, %.2f m wide, %.2f m long (%d points)', drift.outline.width, drift.outline.length,
       drift.outline.hits))
   elseif drift.scanCo then
-    ui.text('Car outline: scanning...')
+    ui.text(drift.scanWaiting and 'Car outline: waiting for the car to stop to scan' or 'Car outline: scanning...')
   elseif drift.scanTried then
     ui.text('Car outline: scan failed, using the tyre box')
     if drift.scanNote then ui.text('  ' .. tostring(drift.scanNote):sub(1, 58)) end
@@ -3495,7 +3509,7 @@ local function drawSettingsWindow(screen)
   local size = vec2(460, math.min(screen.y - 40, 720))
   local pos = vec2(math.floor(screen.x * 0.5 - size.x * 0.5), math.floor((screen.y - size.y) * 0.4))
   -- drag the title line to move the window; the spot is saved (as a share of the screen) and kept on it
-  if S.winX and S.winY then pos = vec2(math.floor(S.winX * screen.x), math.floor(S.winY * screen.y)) end
+  if (S.winX or -1) >= 0 and (S.winY or -1) >= 0 then pos = vec2(math.floor(S.winX * screen.x), math.floor(S.winY * screen.y)) end
   local m = ui.mousePos()
   local onTitle = m.x >= pos.x and m.x <= pos.x + size.x and m.y >= pos.y and m.y <= pos.y + 28
   if not DK.winDrag and onTitle and ui.mouseClicked(ui.MouseButton.Left) then DK.winDrag = m - pos end
