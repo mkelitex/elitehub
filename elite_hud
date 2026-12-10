@@ -98,7 +98,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-10.4'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.5'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1175,7 +1175,9 @@ DK.COMBO_FAST       = 3.0
 DK.COMBO_STEP       = 0.075
 DK.COMBO_FULL_KMH   = 120
 DK.CLIP_GAP, DK.PERFECT_GAP = 0.6, 0.3   -- metres: 2 ft clip, 1 ft perfect clip
-DK.TOUCH_GAP        = 0.02   -- this close counts as touching the object
+DK.TOUCH_GAP        = 0.0    -- the object has to actually reach the car's body box to count as touching
+DK.BODY_SIDE        = 0.12   -- body side past the tyre contact line (half a tyre + fender)
+DK.BODY_END         = 0.85   -- bumper past the axle line, front and rear
 DK.CLIP_EXIT        = 1.5    -- a pass ends once the car is this far from the object again
 DK.CRASH_KMH        = 25     -- losing this much speed within DK.CRASH_WINDOW = crash
 DK.CRASH_WINDOW     = 0.2
@@ -1401,12 +1403,26 @@ local function resolveClipObjects()
   end
 end
 
+-- the car's body box from where its four tyres touch the road (turns with the car, fits every model):
+-- half width = half the track + BODY_SIDE, half length = half the wheelbase + BODY_END
+function DK.carFootprint(car)
+  local w = car.wheels
+  local p = { w[0].contactPoint, w[1].contactPoint, w[2].contactPoint, w[3].contactPoint }
+  local function d(a, b) return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2) end
+  local track = (d(p[1], p[2]) + d(p[3], p[4])) * 0.5
+  local base = (d(p[1], p[3]) + d(p[2], p[4])) * 0.5
+  if track < 0.9 or track > 2.5 or base < 1.5 or base > 4.5 then return nil end
+  return (p[1].x + p[2].x + p[3].x + p[4].x) * 0.25, (p[1].z + p[2].z + p[3].z + p[4].z) * 0.25,
+         track * 0.5 + DK.BODY_SIDE, base * 0.5 + DK.BODY_END
+end
+
 -- gap in metres between the car's body box and the object (negative = overlapping)
 local function clipGap(car, o)
-  local p, l = car.position, car.look
+  local l = car.look
+  local px, pz = drift.cx or car.position.x, drift.cz or car.position.z
   local ll = math.sqrt(l.x * l.x + l.z * l.z)
   local fx, fz = l.x / ll, l.z / ll
-  local dx, dz = o.x - p.x, o.z - p.z
+  local dx, dz = o.x - px, o.z - pz
   local lx = dx * fz - dz * fx
   local lz = dx * fx + dz * fz
   local ex = math.max(math.abs(lx) - drift.halfW, 0)
@@ -1487,10 +1503,11 @@ end
 local function updateDrift(car, dt)
   drift.popT = math.max(0, drift.popT - dt)
   if not driftOn() then resetChain(); updateTickLoop(false); return end
+  -- replays and pause: nothing counts, no sounds (the chain carries on when you're back)
+  local sim = ac.getSim()
+  if sim.isReplayActive or sim.isPaused then updateTickLoop(false); drift.hist = {}; return end
   if drift.objs == nil then
     resolveClipObjects()
-    local ok, sz = pcall(function () return car.aabbSize end)
-    if ok and sz and (sz.x or 0) > 1 and (sz.z or 0) > 2 then drift.halfW, drift.halfL = sz.x * 0.5, sz.z * 0.5 end
   end
   local kmh = car.speedKmh or 0
   drift.clock = drift.clock + dt
@@ -1527,6 +1544,9 @@ local function updateDrift(car, dt)
     drift.calm = drift.calm + dt
     if drift.calm >= DK.DRIFT_BANK_TIME then bankChain() end
   end
+  local okF, fcx, fcz, fhw, fhl = pcall(DK.carFootprint, car)
+  if okF and fcx then drift.cx, drift.cz, drift.halfW, drift.halfL = fcx, fcz, fhw, fhl
+  else drift.cx, drift.cz = nil, nil end
   updateClips(car, drifting and drift.live)
   updateTickLoop(drifting and drift.live)
 end
