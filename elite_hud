@@ -57,8 +57,11 @@ local DRIFT_SOUNDS = {
   clip     = 'drift_clip.wav',     -- CLIP!
   perfect  = 'drift_perfect.wav',  -- PERFECT CLIP!
   fail     = 'drift_fail.wav',     -- chain lost
-  tick     = 'drift_tick.wav',     -- repeats while points rack up
+  tickMid  = 'out_lp_tick_mn.wav', -- points tick, angle up to DRIFT_TICK_WIDE (both speakers)
+  tickL    = 'out_lp_tick_l.wav',  -- points tick past DRIFT_TICK_WIDE, drifting right
+  tickR    = 'out_lp_tick_r.wav',  -- points tick past DRIFT_TICK_WIDE, drifting left
 }
+local DRIFT_TICK_WIDE = 50         -- degrees: above this the tick moves to one speaker
 -- multiplier went up: one sound per level; x6 to x10 use the last one
 local DRIFT_COMBO_SOUNDS = {
   [2] = 'drift_combo_x2.wav',
@@ -67,7 +70,7 @@ local DRIFT_COMBO_SOUNDS = {
   [5] = 'drift_combo_x5.wav',
 }
 local DRIFT_BIG_BANK_MULT = 3
--- drag timer: beat your own 1/4 mile best (from DRIFT_SOUND_SOURCE)
+-- beat your own 1/4 mile best or best drift chain (from DRIFT_SOUND_SOURCE)
 local NEW_PB_SOUND = 'new_pb.wav'
 local DRIFT_TICK_EVERY = 0.2      -- seconds between ticks while drifting
 
@@ -201,7 +204,9 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   dm_sounds = false,      -- drift sounds (DRIFT_SOUNDS files)
   dm_volume = 0.25,       -- drift sound volume
   dm_tick = true,
-  pbSound = true,         -- drag timer: sound when you beat your own 1/4 mile best         -- drift: points tick sound (needs drift sounds on)
+  pbSound = true,         -- sound + NEW PB when you beat your own 1/4 mile best or best drift chain
+  dm_streakCombo = false, -- drift: use the drag streak sounds (streak_2..10) for the multiplier
+  dm_tickSwap = false,    -- drift: swap the left / right tick if it sounds mirrored         -- drift: points tick sound (needs drift sounds on)
   dm_best = 0 }           -- best banked chain
 for _, m in ipairs(MODULES) do
   defaults['on_' .. m.id] = true
@@ -493,6 +498,7 @@ local function preloadStreakSounds() preloadFiles(STREAK_SOUNDS) end
 local function preloadDriftSounds()
   preloadFiles(DRIFT_SOUNDS, DRIFT_SOUND_SOURCE)
   preloadFiles(DRIFT_COMBO_SOUNDS, DRIFT_SOUND_SOURCE)
+  if S.dm_streakCombo then preloadStreakSounds() end
 end
 
 local function playStreak(count)
@@ -619,6 +625,9 @@ local function timeFraction(v0, v1, r)
   return clamp01((math.sqrt(disc) - v0) / a)
 end
 
+local PB_FX_TIME = 3.0            -- seconds NEW PB shakes and glows
+local pbFx = { quarter = 0, drift = 0 }
+
 local function setResult(row, time, trapKmh, slopePct)
   for id, res in pairs(T.results) do
     if res.pull ~= T.pull then T.results[id] = nil end
@@ -634,6 +643,7 @@ local function setResult(row, time, trapKmh, slopePct)
       -- only when an earlier best was beaten (the first run ever is not a "new" PB to celebrate)
       if best and row.id == '1/4' and S.pbSound then
         playFile(NEW_PB_SOUND, S.streakVolume, 'new 1/4 mile PB', 'pb', false, DRIFT_SOUND_SOURCE)
+        pbFx.quarter = PB_FX_TIME
       end
     end
   end
@@ -985,7 +995,7 @@ local CRASH_KMH        = 25     -- losing this much speed within CRASH_WINDOW = 
 local CRASH_WINDOW     = 0.2
 local DRIFT_POP_TIME   = 1.8
 local drift = { live = false, chain = 0, mult = 1, calm = 0, angle = 0, banked = 0, clock = 0,
-                hist = {}, objs = nil, tickT = 0, pop = '', popT = 0, popCol = nil, halfW = 0.95, halfL = 2.25 }
+                hist = {}, objs = nil, tickT = 0, side = 0, pop = '', popT = 0, popCol = nil, halfW = 0.95, halfL = 2.25 }
 
 local function fmtInt(n)
   local s = tostring(math.floor(n + 0.5))
@@ -995,11 +1005,25 @@ end
 
 local function driftSound(kind)
   if not S.dm_sounds or (kind == 'tick' and not S.dm_tick) then return end
-  playFile(DRIFT_SOUNDS[kind], S.dm_volume, 'drift ' .. kind, 'drift_' .. kind, kind == 'tick', DRIFT_SOUND_SOURCE)
+  local channel = 'drift_' .. kind
+  if kind == 'tick' then
+    if drift.angle <= DRIFT_TICK_WIDE then
+      kind = 'tickMid'
+    else
+      local left = drift.side > 0
+      if S.dm_tickSwap then left = not left end
+      kind = left and 'tickR' or 'tickL'     -- drifting left = louder on the right, and the other way round
+    end
+  end
+  playFile(DRIFT_SOUNDS[kind], S.dm_volume, 'drift ' .. kind, channel, channel == 'drift_tick', DRIFT_SOUND_SOURCE)
 end
 
 local function comboSound(mult)
   if not S.dm_sounds or mult < 2 then return end
+  if S.dm_streakCombo then          -- same sounds as the perfect-shift streak, streak_2 .. streak_10
+    playFile(STREAK_SOUNDS[math.min(mult, 10)], S.dm_volume, 'drift combo x' .. mult, 'drift_combo', false, SOUND_SOURCE)
+    return
+  end
   local file
   for lvl = math.min(mult, 10), 2, -1 do if DRIFT_COMBO_SOUNDS[lvl] then file = DRIFT_COMBO_SOUNDS[lvl]; break end end
   playFile(file, S.dm_volume, 'drift combo x' .. mult, 'drift_combo', false, DRIFT_SOUND_SOURCE)
@@ -1014,6 +1038,8 @@ local function driftAngle(car)
   local hs = math.sqrt(v.x * v.x + v.z * v.z)
   local hl = math.sqrt(l.x * l.x + l.z * l.z)
   if hs < 1 or hl < 1e-6 then return 0 end
+  -- +1: sliding towards the car's right (nose points left = drifting left), -1: drifting right
+  drift.side = (v.x * -l.z + v.z * l.x) >= 0 and 1 or -1
   return math.deg(math.acos(clamp((v.x * l.x + v.z * l.z) / (hs * hl), -1, 1)))
 end
 
@@ -1066,7 +1092,14 @@ end
 local function bankChain()
   if drift.chain >= 1 then
     drift.banked = drift.banked + drift.chain
-    if drift.chain > (S.dm_best or 0) then S.dm_best = math.floor(drift.chain + 0.5) end
+    local prevBest = S.dm_best or 0
+    if drift.chain > prevBest then
+      S.dm_best = math.floor(drift.chain + 0.5)
+      if prevBest > 0 and S.pbSound then       -- an earlier best was beaten
+        playFile(NEW_PB_SOUND, S.dm_volume, 'new drift PB', 'pb', false, DRIFT_SOUND_SOURCE)
+        pbFx.drift = PB_FX_TIME
+      end
+    end
     driftPopup('CHAIN BANKED  +' .. fmtInt(drift.chain), COL.green)
     driftSound(drift.mult >= DRIFT_BIG_BANK_MULT and 'bankBig' or 'bank')
   end
@@ -1405,6 +1438,13 @@ function draw.rating(o, k, _, editing)
   end
 end
 
+-- NEW PB effect: horizontal shake that dies down over the first second, glow that fades at the end
+local function pbShake(t, k)
+  local age = PB_FX_TIME - t
+  local amp = math.max(0, 1 - age) * 5 * k
+  return math.sin(age * 55) * amp, clamp(t / 0.5, 0, 1)
+end
+
 -- Drift score: chain points, multiplier, angle bar, banked / best, pop-ups below
 function draw.drift(o, k, _, editing)
   local th = theme()
@@ -1433,9 +1473,17 @@ function draw.drift(o, k, _, editing)
   ui.pushDWriteFont(DT_FONT_BOLD)
   local fs = 14 * k
   ui.dwriteDrawText('BANKED  ' .. fmtInt(drift.banked), fs, vec2(x1, o.y + 102 * k), A(th.unit))
-  local best = 'BEST  ' .. fmtInt(S.dm_best or 0)
-  ui.dwriteDrawText(best, fs, vec2(x2 - ui.measureDWriteText(best, fs).x, o.y + 102 * k), A(th.unit))
+  local fxT = pbFx.drift
+  if fxT <= 0 then
+    local best = 'BEST  ' .. fmtInt(S.dm_best or 0)
+    ui.dwriteDrawText(best, fs, vec2(x2 - ui.measureDWriteText(best, fs).x, o.y + 102 * k), A(th.unit))
+  end
   ui.popDWriteFont()
+  if fxT > 0 then                               -- NEW PB: shakes and glows, then settles
+    local sx, ga = pbShake(fxT, k)
+    local label = 'NEW PB  ' .. fmtInt(S.dm_best or 0)
+    text(label, 18 * k, vec2(x2 + sx, o.y + 111 * k), fade(COL.green, ga), 1, fade(COL.green, ga))
+  end
 
   -- pop-up: CLIP! / PERFECT CLIP! / CHAIN BANKED / CHAIN LOST
   if drift.popT > 0 and drift.popCol then
@@ -1579,7 +1627,13 @@ function draw.drag(o, k, car, editing)
       elseif tracker and tracker.active then
         val, col = string.format('%.1f', T.clock - tracker.t), th.accent
       end
-      text(val, 62 * k, vec2(o.x + 196 * k, o.y + (y + 40) * k), col, 1, res and th.glow and fade(col, 0.8) or nil)
+      local fxT = row.id == '1/4' and res and res.newPB and pbFx.quarter or 0
+      if fxT > 0 then                         -- NEW PB: the time shakes and glows green
+        local sx, ga = pbShake(fxT, k)
+        text(val, 62 * k, vec2(o.x + 196 * k + sx, o.y + (y + 40) * k), COL.green, 1, fade(COL.green, ga))
+      else
+        text(val, 62 * k, vec2(o.x + 196 * k, o.y + (y + 40) * k), col, 1, res and th.glow and fade(col, 0.8) or nil)
+      end
       text(row.tag, 18 * k, vec2(o.x + 206 * k, o.y + (y + 32) * k), th.unit, 0)
       local sub
       if res and res.trap then sub = string.format('%.0f %s', TRAP_UNIT == 'kmh' and res.trap or res.trap / MPH_KMH, TRAP_UNIT == 'kmh' and 'KM/H' or 'MPH')
@@ -1587,7 +1641,10 @@ function draw.drag(o, k, car, editing)
         local best = pbTime(row)
         if best then sub = string.format('PB %.2f', best) end
       end
-      if sub then text(sub, 14 * k, vec2(o.x + 206 * k, o.y + (y + 54) * k), fade(th.text, 0.6), 0) end
+      if fxT > 0 then
+        local sx, ga = pbShake(fxT, k)
+        text('NEW PB', 16 * k, vec2(o.x + 206 * k + sx, o.y + (y + 54) * k), COL.green, 0, fade(COL.green, ga))
+      elseif sub then text(sub, 14 * k, vec2(o.x + 206 * k, o.y + (y + 54) * k), fade(th.text, 0.6), 0) end
       y = y + DRAG_PLATE
     end
   end
@@ -2384,6 +2441,12 @@ local function settingsUI()
   end
   ui.sameLine(210)
   if ui.checkbox('Points tick sound', S.dm_tick) then S.dm_tick = not S.dm_tick end
+  if ui.checkbox('Use drag streak sounds for the multiplier', S.dm_streakCombo) then
+    S.dm_streakCombo = not S.dm_streakCombo
+    if S.dm_streakCombo then preloadStreakSounds() end
+  end
+  if ui.checkbox('Swap left / right tick (if it sounds mirrored)', S.dm_tickSwap) then S.dm_tickSwap = not S.dm_tickSwap end
+  if ui.checkbox('PB sound + NEW PB when you beat your best chain', S.pbSound) then S.pbSound = not S.pbSound end
   local dv, dc = ui.slider('##driftVol', S.dm_volume * 100, 0, 100, 'Drift volume: %.0f%%')
   if dc then S.dm_volume = dv / 100 end
   ui.text(string.format('Clip objects on this track: %d', drift.objs and #drift.objs or 0))
@@ -2472,7 +2535,7 @@ local function settingsUI()
     local key = 'dts_' .. row.key
     if ui.checkbox(row.label .. '##dts', S[key]) then S[key] = not S[key] end
   end
-  if ui.checkbox('Sound when you beat your 1/4 mile best', S.pbSound) then S.pbSound = not S.pbSound end
+  if ui.checkbox('PB sound + NEW PB when you beat your 1/4 mile best', S.pbSound) then S.pbSound = not S.pbSound end
   if ui.button('Reset personal bests') then
     for _, row in ipairs(ROWS) do
       S['dtpb_' .. row.key .. '_t'] = -1
@@ -2616,6 +2679,7 @@ function script.update(dt)
   updateShift(car, dt)
   updateBoostFx(car, dt)
   pcall(updateRace, dt)
+  pbFx.quarter, pbFx.drift = math.max(0, pbFx.quarter - dt), math.max(0, pbFx.drift - dt)
   local okDrift, errDrift = pcall(updateDrift, car, dt)
   if not okDrift and not loggedErr.drift then loggedErr.drift = true; ac.log('MkElite HUD: drift failed: ' .. tostring(errDrift)) end
   gasSmooth = gasSmooth + ((car.gas or 0) - gasSmooth) * math.min(1, dt * 10)   -- ~0.1 s smoothing
@@ -2699,5 +2763,6 @@ if rawget(_G, '__MKHUD_TEST') then
   H.forceDrift = FORCE_DRIFT
   H.clipGap = clipGap
   H.fmtInt = fmtInt
+  H.pbFx = pbFx
   H.soundStatus = function () return table.concat(soundLog, ' | ') end
 end
