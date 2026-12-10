@@ -108,7 +108,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-10.10'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.11'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -750,12 +750,16 @@ local function lbFetch(board)
   if id.car == '' then return end
   lbRequest('GET', string.format('/top?board=%s&car=%s&limit=10&player=%s', board, urlenc(id.car), urlenc(id.pid)), nil,
     function (err, status, data)
+      -- each list has its own status, so one list failing doesn't blank the other
+      LB.boardStatus = LB.boardStatus or {}
       if data and data.ok then
         LB.data[board] = data
         if data.you then LB.known[board] = data.you.value end
-        LB.status = ''
+        LB.status, LB.boardStatus[board] = '', nil
       else
-        LB.status = lbError(err, status, data)
+        local e = lbError(err, status, data)
+        if board == 'tandem' and e == 'bad board or car' then e = 'Server needs the leaderboard update' end
+        if status and status >= 400 and status < 500 then LB.boardStatus[board] = e else LB.status = e end
       end
     end)
 end
@@ -2141,7 +2145,8 @@ function DK.boardColumn(x, o, k, board, title, editing)
     ui.dwriteDrawText(val, fs, vec2(x + W - 14 * k - ui.measureDWriteText(val, fs).x, y), A(col))
   end
   local foot
-  if LB.status ~= '' then foot = LB.status
+  local bst = LB.status ~= '' and LB.status or (LB.boardStatus and LB.boardStatus[board])
+  if bst then foot = bst
   elseif not data and not editing then foot = 'Loading...'
   elseif data and #data.rows == 0 then foot = 'No records for this car yet'
   elseif data and data.you then
@@ -2149,7 +2154,7 @@ function DK.boardColumn(x, o, k, board, title, editing)
     foot = string.format('YOU  #%d of %d  ·  %s', data.you.rank, data.total, v)
   elseif data then foot = string.format('%d drivers  ·  no record from you yet', data.total) end
   if foot then
-    ui.dwriteDrawText(foot, 13 * k, vec2(x + 14 * k, o.y + 308 * k), A(LB.status ~= '' and COL.invalid or th.unit))
+    ui.dwriteDrawText(foot, 13 * k, vec2(x + 14 * k, o.y + 308 * k), A(bst and COL.invalid or th.unit))
   end
 end
 
