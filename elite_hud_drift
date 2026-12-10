@@ -82,20 +82,27 @@ local DRIFT_TICK_EVERY = 0.2      -- seconds between ticks while drifting
 --   FORCE_DRIFT_MODE = 1
 -- Then drift mode is always on, shift light / shift text / drag timer / drag strip start off,
 -- and players' settings on that server are kept apart from their settings on other servers.
+-- EDITION: 'street' = elite_hud (drag / street servers), 'drift' = elite_hud_drift (drift server).
+-- elite_hud_drift is this exact file with only this line changed, so both always have the same features.
+-- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
+-- start off, and its saved settings are kept apart from elite_hud's.
+local HUD_EDITION = 'drift'
+
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
---   LEADERBOARD_URL = 'http://YOUR.SERVER.IP:8090'
+--   LEADERBOARD_URL = 'http://YOUR.SERVER.IP:8095'
 local LEADERBOARD_URL = ''
 
 local FORCE_DRIFT = false
 pcall(function ()
   local cfg = ac.configValues({ FORCE_DRIFT_MODE = 0, LEADERBOARD_URL = '' })
   local v = cfg and cfg.FORCE_DRIFT_MODE
-  FORCE_DRIFT = v == true or v == 'true' or (tonumber(v) or 0) ~= 0
+  FORCE_DRIFT = v == true or v == 'true' or (tonumber(v) or 0) ~= 0 or HUD_EDITION == 'drift'
   local u = cfg and cfg.LEADERBOARD_URL
   if type(u) == 'string' then u = u:gsub('^%s*[\'"]?', ''):gsub('[\'"]?%s*$', '') end
   if type(u) == 'string' and u:match('^https?://') then LEADERBOARD_URL = u end
 end)
+if HUD_EDITION == 'drift' then FORCE_DRIFT = true end
 LEADERBOARD_URL = LEADERBOARD_URL:gsub('/+$', '')
 
 local STREAK_RESET_TIME = 3.0    -- streak resets after this many seconds off the throttle
@@ -237,6 +244,7 @@ if FORCE_DRIFT then
   defaults.dm_enabled = true
   defaults.on_shift, defaults.on_rating, defaults.on_drag, defaults.on_race = false, false, false, false
   defaults.streakSounds, defaults.raceWinSounds = false, false
+  defaults.dm_sounds = true
 end
 local S = ac.storage(defaults, FORCE_DRIFT and 'driftsrv_' or nil)
 local function driftOn() return FORCE_DRIFT or S.dm_enabled == true end
@@ -641,8 +649,9 @@ end
 -- Server leaderboard client: sends improved bests, fetches the top 10 for your car.
 -- One request at a time (CSP allows two), nothing at all when LEADERBOARD_URL is empty.
 ---------------------------------------------------------------------------
-local LB_REFRESH = 30             -- seconds between refreshes while the board is open
-local LB_TIMEOUT = 15             -- give up on a request after this long
+local DK = {}   -- drift / leaderboard tuning numbers (kept in one table: Lua allows 200 locals per script)
+DK.LB_REFRESH = 30             -- seconds between refreshes while the board is open
+DK.LB_TIMEOUT = 15             -- give up on a request after this long
 local LB = { url = LEADERBOARD_URL, open = nil, data = {}, known = {}, queue = {}, busy = false, busyT = 0,
              refresh = 0, status = '', id = nil }
 
@@ -674,7 +683,7 @@ end
 local function lbPump(dt)
   if LB.busy then
     LB.busyT = LB.busyT + dt
-    if LB.busyT > LB_TIMEOUT then LB.busy = false; LB.status = 'Leaderboard not responding' end
+    if LB.busyT > DK.LB_TIMEOUT then LB.busy = false; LB.status = 'Leaderboard not responding' end
     return
   end
   local q = table.remove(LB.queue, 1)
@@ -754,7 +763,7 @@ local function lbUpdate(dt)
   if LB.url == '' then return end
   if LB.open then
     LB.refresh = LB.refresh - dt
-    if LB.refresh <= 0 then LB.refresh = LB_REFRESH; lbFetch(LB.open) end
+    if LB.refresh <= 0 then LB.refresh = DK.LB_REFRESH; lbFetch(LB.open) end
   end
   lbPump(dt)
 end
@@ -1119,19 +1128,19 @@ end
 -- Drift mode: points = speed x angle x multiplier while sliding; the multiplier only goes up by
 -- clipping objects; the chain banks after a short straight, a spin / crash / touched object loses it
 ---------------------------------------------------------------------------
-local DRIFT_MIN_ANGLE  = 10     -- degrees of slip that count as drifting
-local DRIFT_SPIN_ANGLE = 110    -- past this the car has spun: chain lost
-local DRIFT_MIN_KMH    = 30
-local DRIFT_FULL_ANGLE = 45     -- points per second top out at this angle
-local DRIFT_PTS_RATE   = 2      -- points per second per km/h at full angle, x multiplier
-local DRIFT_BANK_TIME  = 1.5    -- seconds out of a drift before the chain is banked
-local DRIFT_MAX_MULT   = 10
-local CLIP_GAP, PERFECT_GAP = 0.6, 0.3   -- metres: 2 ft clip, 1 ft perfect clip
-local TOUCH_GAP        = 0.02   -- this close counts as touching the object
-local CLIP_EXIT        = 1.5    -- a pass ends once the car is this far from the object again
-local CRASH_KMH        = 25     -- losing this much speed within CRASH_WINDOW = crash
-local CRASH_WINDOW     = 0.2
-local DRIFT_POP_TIME   = 1.8
+DK.DRIFT_MIN_ANGLE  = 10     -- degrees of slip that count as drifting
+DK.DRIFT_SPIN_ANGLE = 110    -- past this the car has spun: chain lost
+DK.DRIFT_MIN_KMH    = 30
+DK.DRIFT_FULL_ANGLE = 45     -- points per second top out at this angle
+DK.DRIFT_PTS_RATE   = 2      -- points per second per km/h at full angle, x multiplier
+DK.DRIFT_BANK_TIME  = 1.5    -- seconds out of a drift before the chain is banked
+DK.DRIFT_MAX_MULT   = 10
+DK.CLIP_GAP, DK.PERFECT_GAP = 0.6, 0.3   -- metres: 2 ft clip, 1 ft perfect clip
+DK.TOUCH_GAP        = 0.02   -- this close counts as touching the object
+DK.CLIP_EXIT        = 1.5    -- a pass ends once the car is this far from the object again
+DK.CRASH_KMH        = 25     -- losing this much speed within DK.CRASH_WINDOW = crash
+DK.CRASH_WINDOW     = 0.2
+DK.DRIFT_POP_TIME   = 1.8
 local drift = { live = false, chain = 0, mult = 1, calm = 0, angle = 0, banked = 0, clock = 0,
                 hist = {}, objs = nil, tickT = 0, side = 0, chainT = 0, pop = '', popT = 0, popCol = nil, halfW = 0.95, halfL = 2.25 }
 
@@ -1156,6 +1165,27 @@ local function driftSound(kind)
   playFile(DRIFT_SOUNDS[kind], S.dm_volume, 'drift ' .. kind, channel, channel == 'drift_tick', DRIFT_SOUND_SOURCE)
 end
 
+-- "Test drift sounds" in J: plays the main drift sounds one after another, even with drift sounds off
+DK.DRIFT_TEST_SEQ = { 'activate', 'combo2', 'combo3', 'bank', 'pb' }
+DK.DRIFT_TEST_GAP = 0.9
+local driftTest = { i = 0, t = 0 }
+local function playDriftTestStep(name)
+  if name == 'pb' then playFile(NEW_PB_SOUND, S.dm_volume, 'test: new PB', 'pb', false, DRIFT_SOUND_SOURCE)
+  elseif name:find('^combo') then
+    local lvl = tonumber(name:sub(6))
+    if S.dm_streakCombo then playFile(STREAK_SOUNDS[lvl], S.dm_volume, 'test: combo x' .. lvl, 'drift_combo', false, SOUND_SOURCE)
+    else playFile(DRIFT_COMBO_SOUNDS[lvl], S.dm_volume, 'test: combo x' .. lvl, 'drift_combo', false, DRIFT_SOUND_SOURCE) end
+  else playFile(DRIFT_SOUNDS[name], S.dm_volume, 'test: drift ' .. name, 'drift_' .. name, false, DRIFT_SOUND_SOURCE) end
+end
+local function updateDriftTest(dt)
+  if driftTest.i == 0 then return end
+  driftTest.t = driftTest.t - dt
+  if driftTest.t > 0 then return end
+  playDriftTestStep(DK.DRIFT_TEST_SEQ[driftTest.i])
+  driftTest.i = driftTest.i < #DK.DRIFT_TEST_SEQ and driftTest.i + 1 or 0
+  driftTest.t = DK.DRIFT_TEST_GAP
+end
+
 local function comboSound(mult)
   if not S.dm_sounds or mult < 2 then return end
   if S.dm_streakCombo then          -- same sounds as the perfect-shift streak, streak_2 .. streak_10
@@ -1167,7 +1197,24 @@ local function comboSound(mult)
   playFile(file, S.dm_volume, 'drift combo x' .. mult, 'drift_combo', false, DRIFT_SOUND_SOURCE)
 end
 
-local function driftPopup(label, col) drift.pop, drift.popCol, drift.popT = label, col, DRIFT_POP_TIME end
+-- pop-up like "Perfect SHIFT!": big headline, optional second line like "Streak x3"
+local function driftPopup(label, col, sub)
+  drift.pop, drift.popCol, drift.popSub, drift.popT = label, col, sub, DK.DRIFT_POP_TIME
+end
+
+-- a little hype for banked chains, by size
+local DRIFT_HYPE = {
+  { 50000, 'LEGENDARY!' },
+  { 20000, 'Insane Drift!' },
+  { 7500,  'Awesome Drift!' },
+  { 2500,  'Great Drift!' },
+  { 0,     'Nice Drift!' },
+}
+local function hypeFor(points)
+  for _, h in ipairs(DRIFT_HYPE) do if points >= h[1] then return h[2] end end
+  return 'Nice Drift!'
+end
+local function comboLabel(mult) return mult >= DK.DRIFT_MAX_MULT and ('Combo x' .. mult .. ' MAX') or ('Combo x' .. mult) end
 
 -- slip angle in degrees between where the car points and where it is going (0 when barely moving)
 local function driftAngle(car)
@@ -1221,7 +1268,7 @@ local function resetChain() drift.live, drift.chain, drift.mult, drift.calm, dri
 
 local function loseChain(label)
   if drift.live and drift.chain >= 1 then
-    driftPopup(label .. '  -' .. fmtInt(drift.chain), COL.red)
+    driftPopup(label, COL.red, '-' .. fmtInt(drift.chain))
     driftSound('fail')
   end
   resetChain()
@@ -1238,7 +1285,7 @@ local function bankChain()
         pbFx.drift = PB_FX_TIME
       end
     end
-    driftPopup('CHAIN BANKED  +' .. fmtInt(drift.chain), COL.green)
+    driftPopup(hypeFor(drift.chain), COL.green, '+' .. fmtInt(drift.chain))
     driftSound(drift.mult >= DRIFT_BIG_BANK_MULT and 'bankBig' or 'bank')
     lbSubmit('drift', drift.chain, drift.mult, drift.chainT)
   end
@@ -1249,16 +1296,16 @@ local function finishPass(o)
   local ps = o.pass
   o.pass = nil
   if ps.touched or not drift.live then return end
-  if ps.dmin <= PERFECT_GAP then
+  if ps.dmin <= DK.PERFECT_GAP then
     local before = drift.mult
-    drift.mult = math.min(DRIFT_MAX_MULT, drift.mult + 2)
-    driftPopup('PERFECT CLIP!  x' .. drift.mult, COL.green)
+    drift.mult = math.min(DK.DRIFT_MAX_MULT, drift.mult + 2)
+    driftPopup('Perfect CLIP!', COL.green, comboLabel(drift.mult))
     driftSound('perfect')
     if drift.mult > before then comboSound(drift.mult) end
-  elseif ps.dmin <= CLIP_GAP then
+  elseif ps.dmin <= DK.CLIP_GAP then
     local before = drift.mult
-    drift.mult = math.min(DRIFT_MAX_MULT, drift.mult + 1)
-    driftPopup('CLIP!  x' .. drift.mult, COL.run)
+    drift.mult = math.min(DK.DRIFT_MAX_MULT, drift.mult + 1)
+    driftPopup('Nice CLIP!', COL.run, comboLabel(drift.mult))
     driftSound('clip')
     if drift.mult > before then comboSound(drift.mult) end
   end
@@ -1270,11 +1317,11 @@ local function updateClips(car, drifting)
     local dx, dz = o.x - p.x, o.z - p.z
     local near = dx * dx + dz * dz < 100 and o.y1 > p.y - 1 and o.y0 < p.y + 2.5
     local gap = near and clipGap(car, o) or math.huge
-    if gap < CLIP_EXIT then
+    if gap < DK.CLIP_EXIT then
       o.pass = o.pass or { dmin = math.huge, touched = false }
-      if gap <= TOUCH_GAP and not o.pass.touched then
+      if gap <= DK.TOUCH_GAP and not o.pass.touched then
         o.pass.touched = true
-        if drift.live then loseChain('HIT OBJECT') end
+        if drift.live then loseChain('Hit Object!') end
       end
       if drifting then o.pass.dmin = math.min(o.pass.dmin, gap) end
     elseif o.pass then
@@ -1295,25 +1342,25 @@ local function updateDrift(car, dt)
   drift.clock = drift.clock + dt
   local h = drift.hist
   h[#h + 1] = { t = drift.clock, v = kmh }
-  while #h > 1 and drift.clock - h[1].t > CRASH_WINDOW do table.remove(h, 1) end
-  local crashed = h[1].v - kmh > CRASH_KMH
+  while #h > 1 and drift.clock - h[1].t > DK.CRASH_WINDOW do table.remove(h, 1) end
+  local crashed = h[1].v - kmh > DK.CRASH_KMH
 
   drift.angle = driftAngle(car)
-  local drifting = drift.angle > DRIFT_MIN_ANGLE and drift.angle <= DRIFT_SPIN_ANGLE and kmh > DRIFT_MIN_KMH
+  local drifting = drift.angle > DK.DRIFT_MIN_ANGLE and drift.angle <= DK.DRIFT_SPIN_ANGLE and kmh > DK.DRIFT_MIN_KMH
   if drift.live then drift.chainT = drift.chainT + dt end
   if drift.live and crashed then
-    loseChain('CHAIN LOST')
-  elseif drift.live and drift.angle > DRIFT_SPIN_ANGLE and kmh > 10 then
-    loseChain('SPUN OUT')
+    loseChain('Chain Lost!')
+  elseif drift.live and drift.angle > DK.DRIFT_SPIN_ANGLE and kmh > 10 then
+    loseChain('Spun Out!')
   elseif drifting then
     if not drift.live then driftSound('activate'); drift.tickT = DRIFT_TICK_EVERY end
     drift.live, drift.calm = true, 0
     drift.tickT = drift.tickT - dt
     if drift.tickT <= 0 then drift.tickT = DRIFT_TICK_EVERY; driftSound('tick') end
-    drift.chain = drift.chain + kmh * math.min(drift.angle, DRIFT_FULL_ANGLE) / DRIFT_FULL_ANGLE * drift.mult * DRIFT_PTS_RATE * dt
+    drift.chain = drift.chain + kmh * math.min(drift.angle, DK.DRIFT_FULL_ANGLE) / DK.DRIFT_FULL_ANGLE * drift.mult * DK.DRIFT_PTS_RATE * dt
   elseif drift.live then
     drift.calm = drift.calm + dt
-    if drift.calm >= DRIFT_BANK_TIME then bankChain() end
+    if drift.calm >= DK.DRIFT_BANK_TIME then bankChain() end
   end
   updateClips(car, drifting and drift.live)
 end
@@ -1625,14 +1672,24 @@ function draw.drift(o, k, _, editing)
     text(label, 18 * k, vec2(x2 + sx, o.y + 111 * k), fade(COL.green, ga), 1, fade(COL.green, ga))
   end
 
-  -- pop-up: CLIP! / PERFECT CLIP! / CHAIN BANKED / CHAIN LOST
-  if drift.popT > 0 and drift.popCol then
-    local pa = clamp(drift.popT / 0.4, 0, 1)
-    local age = DRIFT_POP_TIME - drift.popT
+  -- pop-up, same look as "Perfect SHIFT!" / "Streak x3": pops in big, settles, fades out
+  local popT, popCol, popText, popSub = drift.popT, drift.popCol, drift.pop, drift.popSub
+  if editing and popT <= 0 then popT, popCol, popText, popSub = DK.DRIFT_POP_TIME * 0.5, COL.green, 'Perfect CLIP!', 'Combo x3' end
+  if popT > 0 and popCol then
+    local pa = clamp(popT / 0.4, 0, 1)
+    local age = DK.DRIFT_POP_TIME - popT
     local pop = age < 0.15 and lerp(1.25, 1, age / 0.15) or 1
-    local pp = vec2(cx, o.y + 146 * k)
-    text(drift.pop, 30 * k * pop, vec2(pp.x + 2 * k, pp.y + 2 * k), rgbm(0, 0, 0, 0.6 * pa), 0.5)
-    text(drift.pop, 30 * k * pop, pp, fade(drift.popCol, pa), 0.5, th.glow and fade(drift.popCol, pa))
+    local pp = vec2(cx, o.y + 160 * k)
+    local size = 40 * k * pop
+    local glow = th.glow and fade(popCol, pa)
+    text(popText, size, vec2(pp.x + 2 * k, pp.y + 2 * k), rgbm(0, 0, 0, 0.6 * pa), 0.5)
+    text(popText, size, pp, fade(popCol, pa), 0.5, glow)
+    if popSub then
+      local sp = vec2(cx, pp.y + 42 * k)
+      local ssize = 28 * k * pop
+      text(popSub, ssize, vec2(sp.x + 2 * k, sp.y + 2 * k), rgbm(0, 0, 0, 0.6 * pa), 0.5)
+      text(popSub, ssize, sp, fade(th.text, pa), 0.5, th.glow and fade(th.glow, pa))
+    end
   end
 end
 
@@ -2615,6 +2672,106 @@ if not WALK_OK then
            settingsUI = function () ui.text('Walking unavailable: ' .. why) end, test = { unavailable = why } }
 end
 
+---------------------------------------------------------------------------
+-- Walking, multiplayer: while you walk, your position goes to the other players (UDP 10x a second when
+-- the server allows it, otherwise 4x a second), and everyone walking is drawn as a simple figure.
+-- Needs AssettoServer's EnableClientMessages (on by default). A proper driver model comes later.
+---------------------------------------------------------------------------
+local WSYNC_OK, WSYNC = pcall(function ()
+  local EXPIRE = 3.0                       -- s without an update: that walker is gone
+  local SMOOTH = 12                        -- higher = snaps to new positions faster
+  local peers = {}                         -- [car index] = { x, y, z, yaw, tx, ty, tz, tyaw, age }
+  local useUdp = false
+  pcall(function () useUdp = ac.getSim().directUDPMessagingAvailable == true end)
+  local rate = useUdp and 0.1 or 0.25
+
+  local function layout(key)
+    return { ac.StructItem.key(key), px = ac.StructItem.float(), py = ac.StructItem.float(), pz = ac.StructItem.float(),
+             yaw = ac.StructItem.float(), on = ac.StructItem.boolean() }
+  end
+  local function onMsg(sender, m)
+    if not sender or sender.index == 0 then return end      -- our own messages come back too
+    if not m.on then peers[sender.index] = nil; return end
+    local p = peers[sender.index]
+    if not p then p = { x = m.px, y = m.py, z = m.pz, yaw = m.yaw }; peers[sender.index] = p end
+    p.tx, p.ty, p.tz, p.tyaw, p.age = m.px, m.py, m.pz, m.yaw, 0
+  end
+  -- position stream (UDP if possible) and on/off notices (always TCP, so "stopped walking" is never lost)
+  local sendPos = ac.OnlineEvent(layout('mkeliteWalkPosV1'), onMsg, nil, useUdp or nil)
+  local sendState = ac.OnlineEvent(layout('mkeliteWalkStateV1'), onMsg)
+
+  local wasWalking, sendT = false, 0
+  local api = {}
+
+  function api.update(dt)
+    local st = WALK.test and WALK.test.st
+    local walking = st ~= nil and st.active == true
+    if walking then
+      local msg = { px = st.x, py = st.y, pz = st.z, yaw = st.yaw, on = true }
+      if not wasWalking then sendState(msg); sendT = rate end
+      sendT = sendT - dt
+      if sendT <= 1e-6 then sendT = math.max(0, sendT + rate); sendPos(msg) end
+    elseif wasWalking then
+      sendState({ px = st and st.x or 0, py = st and st.y or 0, pz = st and st.z or 0, yaw = 0, on = false })
+    end
+    wasWalking = walking
+
+    local k = 1 - math.exp(-dt * SMOOTH)
+    for idx, p in pairs(peers) do
+      p.age = p.age + dt
+      if p.age > EXPIRE then peers[idx] = nil
+      else
+        p.x, p.y, p.z = p.x + (p.tx - p.x) * k, p.y + (p.ty - p.y) * k, p.z + (p.tz - p.z) * k
+        local dy = (p.tyaw - p.yaw + math.pi) % (2 * math.pi) - math.pi
+        p.yaw = p.yaw + dy * k
+      end
+    end
+  end
+
+  -- a box turned to face yaw (forward = sin/cos of yaw, as walking uses), faces lit from above
+  local q = { vec3(), vec3(), vec3(), vec3(), vec3(), vec3(), vec3(), vec3() }
+  local function box(cx, cy, cz, hx, hy, hz, yaw, col)
+    local fx, fz = math.sin(yaw), math.cos(yaw)
+    local rx, rz = -fz, fx
+    local i = 0
+    for _, sy in ipairs({ -1, 1 }) do
+      for _, sf in ipairs({ -1, 1 }) do
+        for _, sr in ipairs({ -1, 1 }) do
+          i = i + 1
+          q[i]:set(cx + rx * hx * sr + fx * hz * sf, cy + hy * sy, cz + rz * hx * sr + fz * hz * sf)
+        end
+      end
+    end
+    -- corners: 1..4 bottom, 5..8 top; within each: (back,left) (back,right) (front,left) (front,right)
+    local top, side, dark = col, rgbm(col.r * 0.75, col.g * 0.75, col.b * 0.75, col.mult), rgbm(col.r * 0.5, col.g * 0.5, col.b * 0.5, col.mult)
+    render.quad(q[5], q[6], q[8], q[7], top)
+    render.quad(q[1], q[3], q[4], q[2], dark)
+    render.quad(q[3], q[7], q[8], q[4], side)     -- front
+    render.quad(q[1], q[2], q[6], q[5], side)     -- back
+    render.quad(q[1], q[5], q[7], q[3], dark)     -- left
+    render.quad(q[2], q[4], q[8], q[6], dark)     -- right
+  end
+
+  local BODY = rgbm(0.18, 0.55, 1.0, 1)
+  local HEAD = rgbm(0.95, 0.80, 0.65, 1)
+  function api.draw()
+    for _, p in pairs(peers) do
+      box(p.x, p.y + 0.45, p.z, 0.16, 0.45, 0.12, p.yaw, rgbm(0.15, 0.15, 0.18, 1))   -- legs
+      box(p.x, p.y + 1.20, p.z, 0.24, 0.32, 0.15, p.yaw, BODY)                          -- body
+      box(p.x, p.y + 1.66, p.z, 0.12, 0.13, 0.12, p.yaw, HEAD)                          -- head
+      box(p.x + math.sin(p.yaw) * 0.13, p.y + 1.68, p.z + math.cos(p.yaw) * 0.13, 0.08, 0.03, 0.02, p.yaw, rgbm(0.1, 0.1, 0.1, 1))   -- face side
+    end
+  end
+
+  function api.count() local n = 0 for _ in pairs(peers) do n = n + 1 end return n end
+  api.test = { peers = peers, useUdp = useUdp }
+  return api
+end)
+if not WSYNC_OK then
+  ac.log('MkElite HUD: walking sync unavailable: ' .. tostring(WSYNC))
+  WSYNC = { update = function () end, draw = function () end, count = function () return 0 end, test = {} }
+end
+
 local resetArmedUntil = nil
 local function settingsUI()
   ui.text('Modules')
@@ -2627,7 +2784,7 @@ local function settingsUI()
   ui.text('Drift mode')
   if FORCE_DRIFT then
     ui.text('Drift server: drift mode is always on here.')
-    ui.text('Your settings on this server are saved apart from other servers.')
+    ui.text('Settings here are saved apart from other servers.')
   elseif ui.checkbox('Drift mode (score, multiplier, clip combos)', S.dm_enabled) then
     S.dm_enabled = not S.dm_enabled
   end
@@ -2645,6 +2802,10 @@ local function settingsUI()
   if ui.checkbox('PB sound + NEW PB when you beat your best chain', S.pbSound) then S.pbSound = not S.pbSound end
   local dv, dc = ui.slider('##driftVol', S.dm_volume * 100, 0, 100, 'Drift volume: %.0f%%')
   if dc then S.dm_volume = dv / 100 end
+  if ui.button('Test drift sounds') then preloadDriftSounds(); driftTest.i, driftTest.t = 1, 0.3 end
+  ui.sameLine(0, 10)
+  ui.text('start, combo x2, x3, bank, new PB')
+  drawSoundLog()
   ui.text(string.format('Clip objects on this track: %d', drift.objs and #drift.objs or 0))
   if ui.button('Reset best chain') then S.dm_best = 0 end
   ui.separator()
@@ -2827,6 +2988,10 @@ local function drawWelcome(screen)
     { key = btnName(BTN.settings, 'J'), icon = 'gear',  text = 'Settings: themes, opacity, layout' },
     { key = btnName(BTN.drag, 'K'), icon = 'watch', text = 'Show or hide the drag timer' },
   }
+  if HUD_EDITION == 'drift' then
+    rows[3] = LB.url ~= '' and { key = btnName(BTN.board, 'L'), icon = 'watch', text = 'Leaderboard: best drift chains' }
+                            or { key = btnName(BTN.walk, 'F'), icon = 'eye', text = 'Step out of the car and walk around' }
+  end
   local ry = y + 104 * k
   for _, row in ipairs(rows) do
     local kx, ks = x + 70 * k, 46 * k
@@ -2887,6 +3052,9 @@ function script.update(dt)
   pcall(updateRace, dt)
   pbFx.quarter, pbFx.drift = math.max(0, pbFx.quarter - dt), math.max(0, pbFx.drift - dt)
   pcall(lbUpdate, dt)
+  pcall(updateDriftTest, dt)
+  local okWs, errWs = pcall(WSYNC.update, dt)
+  if not okWs and not loggedErr.wsync then loggedErr.wsync = true; ac.log('MkElite HUD: walking sync failed: ' .. tostring(errWs)) end
   local okDrift, errDrift = pcall(updateDrift, car, dt)
   if not okDrift and not loggedErr.drift then loggedErr.drift = true; ac.log('MkElite HUD: drift failed: ' .. tostring(errDrift)) end
   gasSmooth = gasSmooth + ((car.gas or 0) - gasSmooth) * math.min(1, dt * 10)   -- ~0.1 s smoothing
@@ -2914,6 +3082,12 @@ function script.update(dt)
     local pos = car.position
     dtStep(dt, car.speedKmh, pos.x, pos.y, pos.z)
   end
+end
+
+-- 3D: other players walking around
+function script.draw3D()
+  local ok, err = pcall(WSYNC.draw)
+  if not ok and not loggedErr.wdraw then loggedErr.wdraw = true; ac.log('MkElite HUD: walker drawing failed: ' .. tostring(err)) end
 end
 
 function script.drawUI()
@@ -2972,6 +3146,9 @@ if rawget(_G, '__MKHUD_TEST') then
   H.fmtInt = fmtInt
   H.pbFx = pbFx
   H.LB = LB
+  H.WSYNC = WSYNC
+  H.driftTest = driftTest
+  H.edition = HUD_EDITION
   H.lbCycle = lbCycle
   H.soundStatus = function () return table.concat(soundLog, ' | ') end
 end

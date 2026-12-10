@@ -10,12 +10,22 @@ cd ~/elitehub/leaderboard            # wherever this folder is on the server
 sudo bash install.sh
 ```
 
-The install script defaults to AssettoServer's HTTP port 8081 (`HTTP_PORT` in `server_cfg.ini`).
-If you run more than one server, for example drag and drift, list all of their ports:
+By default the leaderboard listens on port **8095**. A result is accepted only from players connected to one of these servers (`HTTP_PORT` in each `server_cfg.ini`):
+
+| Server | HTTP_PORT |
+|---|---|
+| Drift | 8083 |
+| Drag | 8090 |
+| Drag 2 | 8088 |
+| Drag 3 | 8089 |
+
+If you add a server or change a port, run the install again with the full list:
 
 ```bash
-sudo PORT=8090 VERIFY=http://127.0.0.1:8081,http://127.0.0.1:8082 bash install.sh
+sudo VERIFY=http://127.0.0.1:8083,http://127.0.0.1:8090,http://127.0.0.1:8088,http://127.0.0.1:8089,http://127.0.0.1:NEWPORT bash install.sh
 ```
+
+The leaderboard's own port can't be one of those (the install script stops if it is).
 
 The install script does the following:
 
@@ -28,7 +38,7 @@ The install script does the following:
 Add the following line to each server's `csp_extra_options.ini`, in the same section as `SCRIPT=`, then restart AssettoServer:
 
 ```ini
-LEADERBOARD_URL = 'http://YOUR.PUBLIC.IP:8090'
+LEADERBOARD_URL = 'http://YOUR.PUBLIC.IP:8095'
 ```
 
 Keep the quotes.

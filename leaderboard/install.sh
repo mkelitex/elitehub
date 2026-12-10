@@ -2,18 +2,22 @@
 # Installs the MkElite leaderboard as a service on Ubuntu.
 #   sudo bash install.sh
 # Optional settings (put in front of the command):
-#   PORT=8090                                         port the HUD connects to
-#   VERIFY=http://127.0.0.1:8081,http://127.0.0.1:8082 AssettoServer HTTP_PORT(s); only connected players can submit
+#   PORT=8095      port the HUD connects to (must not be one of the servers' HTTP_PORTs)
+#   VERIFY=...     AssettoServer HTTP_PORTs; only players connected to one of them can submit.
+#                  Default: Drift 8083, Drag 8090, Drag 2 8088, Drag 3 8089
 set -euo pipefail
 
-PORT="${PORT:-8090}"
-VERIFY="${VERIFY:-http://127.0.0.1:8081}"
+PORT="${PORT:-8095}"
+VERIFY="${VERIFY:-http://127.0.0.1:8083,http://127.0.0.1:8090,http://127.0.0.1:8088,http://127.0.0.1:8089}"
 DIR=/opt/elite-lb
 SVC_USER=elite-lb
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="$(command -v python3 || true)"
 
 if [ "$(id -u)" -ne 0 ]; then echo "Run with sudo: sudo bash install.sh"; exit 1; fi
+for u in ${VERIFY//,/ }; do
+  if [ "${u##*:}" = "$PORT" ]; then echo "PORT $PORT is already a server HTTP_PORT ($u). Pick another: sudo PORT=8095 bash install.sh"; exit 1; fi
+done
 [ -n "$PY" ] || { echo "python3 not found (apt install python3)"; exit 1; }
 
 id -u "$SVC_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
