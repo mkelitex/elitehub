@@ -98,7 +98,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-10.5'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.6'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -239,6 +239,7 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   lb_remind = true,       -- 'Press L to see leaderboards!' every 5 minutes         -- send my best 1/4 mile and drift chains to the server leaderboard
   pbSound = true,         -- sound + NEW PB when you beat your own 1/4 mile best or best drift chain
   dm_streakCombo = false, -- drift: use the drag streak sounds (streak_2..10) for the multiplier
+  dm_debug = false,       -- drift: draw the car box and clip rings on the road (for checking clips)
   dm_tickSwap = false,    -- drift: swap the left / right tick if it sounds mirrored         -- drift: points tick sound (needs drift sounds on)
   dm_best = 0 }           -- best banked chain
 for _, m in ipairs(MODULES) do
@@ -1412,6 +1413,7 @@ function DK.carFootprint(car)
   local track = (d(p[1], p[2]) + d(p[3], p[4])) * 0.5
   local base = (d(p[1], p[3]) + d(p[2], p[4])) * 0.5
   if track < 0.9 or track > 2.5 or base < 1.5 or base > 4.5 then return nil end
+  drift.cy = (p[1].y + p[2].y + p[3].y + p[4].y) * 0.25
   return (p[1].x + p[2].x + p[3].x + p[4].x) * 0.25, (p[1].z + p[2].z + p[3].z + p[4].z) * 0.25,
          track * 0.5 + DK.BODY_SIDE, base * 0.5 + DK.BODY_END
 end
@@ -1491,6 +1493,8 @@ local function updateClips(car, drifting)
       o.pass = o.pass or { dmin = math.huge, touched = false }
       if gap <= DK.TOUCH_GAP and not o.pass.touched then
         o.pass.touched = true
+        drift.lastHit = { gap = gap, ox = o.x, oz = o.z, r = o.r, cx = drift.cx or p.x, cz = drift.cz or p.z,
+                          hw = drift.halfW, hl = drift.halfL, from = drift.cx and 'tyres' or 'fallback', live = drift.live }
         if drift.live then loseChain('Hit Object!') end
       end
       if drifting then o.pass.dmin = math.min(o.pass.dmin, gap) end
@@ -3007,6 +3011,13 @@ local function settingsUI()
     if d.err then ui.text('    error: ' .. d.err) end
   end
   if drift.probe then ui.text('Meshes visible: ' .. drift.probe) end
+  if ui.checkbox('Show clip debug (car box + clip rings on the road)', S.dm_debug) then S.dm_debug = not S.dm_debug end
+  ui.text(string.format('Car box: %.2f m wide, %.2f m long (from %s)', drift.halfW * 2, drift.halfL * 2, drift.cx and 'tyres' or 'fallback'))
+  local hit = drift.lastHit
+  if hit then
+    ui.text(string.format('Last hit: gap %.2f m, object at %.1f, %.1f (r %.2f)', hit.gap, hit.ox, hit.oz, hit.r))
+    ui.text(string.format('  car at %.1f, %.1f, box %.2f x %.2f (%s)', hit.cx, hit.cz, hit.hw * 2, hit.hl * 2, hit.from))
+  end
   if ui.button('Rescan clip objects') then pcall(resolveClipObjects) end
   -- try any name: shows how many meshes CSP finds for it on this track
   ui.text('Find meshes by name (* = anything):')
@@ -3331,10 +3342,58 @@ local function drawLbReminder(screen)
   text(msg, size, c, fade(th.accent, a), 0.5, th.glow and fade(th.accent, a))
 end
 
--- 3D: other players walking around
+-- clip debug (J): the box the script uses for your car (yellow) and, around each clip object, the
+-- object itself (white), the 1 ft perfect ring (green) and the 2 ft clip ring (orange)
+function DK.line(a, b, col)
+  if render.debugLine then render.debugLine(a, b, col) return end
+  local up = vec3(0, 0.02, 0)
+  render.quad(a, b, b + up, a + up, col)
+end
+function DK.ring(x, y, z, r, col)
+  local prev
+  for i = 0, 24 do
+    local a = i / 24 * math.pi * 2
+    local pt = vec3(x + math.cos(a) * r, y, z + math.sin(a) * r)
+    if prev then DK.line(prev, pt, col) end
+    prev = pt
+  end
+end
+function DK.drawClipDebug()
+  if not S.dm_debug or not driftOn() then return end
+  local car = ac.getCar(0)
+  if not car then return end
+  local l = car.look
+  local ll = math.sqrt(l.x * l.x + l.z * l.z)
+  local fx, fz = l.x / ll, l.z / ll
+  local rx, rz = -fz, fx
+  local cx, cz = drift.cx or car.position.x, drift.cz or car.position.z
+  local cy = drift.cy or car.position.y
+  local hw, hl = drift.halfW, drift.halfL
+  local yel = rgbm(1, 0.85, 0.1, 1)
+  for _, h in ipairs({ 0.05, 0.6 }) do
+    local c = {}
+    for i, sgn in ipairs({ { 1, 1 }, { 1, -1 }, { -1, -1 }, { -1, 1 } }) do
+      c[i] = vec3(cx + fx * hl * sgn[1] + rx * hw * sgn[2], cy + h, cz + fz * hl * sgn[1] + rz * hw * sgn[2])
+    end
+    for i = 1, 4 do DK.line(c[i], c[i % 4 + 1], yel) end
+  end
+  for _, o in ipairs(drift.objs or {}) do
+    local dx, dz = o.x - cx, o.z - cz
+    if dx * dx + dz * dz < 625 then
+      local y = o.y0 + 0.05
+      DK.ring(o.x, y, o.z, o.r, rgbm(1, 1, 1, 1))
+      DK.ring(o.x, y, o.z, o.r + DK.PERFECT_GAP, rgbm(0.2, 1, 0.3, 1))
+      DK.ring(o.x, y, o.z, o.r + DK.CLIP_GAP, rgbm(1, 0.55, 0.1, 1))
+    end
+  end
+end
+
+-- 3D: other players walking around, clip debug
 function script.draw3D()
   local ok, err = pcall(WSYNC.draw)
   if not ok and not loggedErr.wdraw then loggedErr.wdraw = true; ac.log('MkElite HUD: walker drawing failed: ' .. tostring(err)) end
+  local ok2, err2 = pcall(DK.drawClipDebug)
+  if not ok2 and not loggedErr.cdraw then loggedErr.cdraw = true; ac.log('MkElite HUD: clip debug drawing failed: ' .. tostring(err2)) end
 end
 
 function script.drawUI()
