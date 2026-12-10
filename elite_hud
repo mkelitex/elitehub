@@ -109,7 +109,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-10.14'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.15'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -247,6 +247,7 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   dm_sounds = false,      -- drift sounds (DRIFT_SOUNDS files)
   dm_volume = 0.25,       -- drift sound volume
   dm_tick = true,
+  winX = false, winY = false,  -- J window position (share of the screen), false = centred
   lb_send = true,
   lb_remind = true,       -- 'Press L to see leaderboards!' every 5 minutes         -- send my best 1/4 mile and drift chains to the server leaderboard
   pbSound = true,         -- sound + NEW PB when you beat your own 1/4 mile best or best drift chain
@@ -2376,6 +2377,7 @@ end
 
 local function handleEdit(screen)
   local base = screen.y / 1080
+  if DK.winDrag then return end              -- moving the J window: leave the HUD layout alone
 
   if drag then
     if not ui.mouseDown(ui.MouseButton.Left) then drag = nil return end
@@ -3492,10 +3494,27 @@ local loggedErr = {}
 local function drawSettingsWindow(screen)
   local size = vec2(460, math.min(screen.y - 40, 720))
   local pos = vec2(math.floor(screen.x * 0.5 - size.x * 0.5), math.floor((screen.y - size.y) * 0.4))
+  -- drag the title line to move the window; the spot is saved (as a share of the screen) and kept on it
+  if S.winX and S.winY then pos = vec2(math.floor(S.winX * screen.x), math.floor(S.winY * screen.y)) end
+  local m = ui.mousePos()
+  local onTitle = m.x >= pos.x and m.x <= pos.x + size.x and m.y >= pos.y and m.y <= pos.y + 28
+  if not DK.winDrag and onTitle and ui.mouseClicked(ui.MouseButton.Left) then DK.winDrag = m - pos end
+  if DK.winDrag then
+    if ui.mouseDown(ui.MouseButton.Left) then
+      local np = m - DK.winDrag
+      np = vec2(clamp(np.x, 0, screen.x - size.x), clamp(np.y, 0, screen.y - 40))
+      pos = vec2(math.floor(np.x), math.floor(np.y))
+      S.winX, S.winY = pos.x / screen.x, pos.y / screen.y
+    else
+      DK.winDrag = nil
+    end
+  end
+  -- keep it on screen if the resolution changed
+  pos = vec2(clamp(pos.x, 0, math.max(0, screen.x - size.x)), clamp(pos.y, 0, math.max(0, screen.y - 40)))
   -- ui.toolWindow is the SDK's own wrapper (begin + content + end); it draws its own background
   ui.toolWindow('mkeliteHudSettings', pos, size, false, true, function ()
     local ok, err = pcall(function ()
-      ui.text('MkElite Street HUD  ·  press J to close  ·  build ' .. HUD_BUILD)
+      ui.text('MkElite HUD · drag here to move · J closes · build ' .. HUD_BUILD)
       ui.separator()
       settingsUI()
       ui.separator()
