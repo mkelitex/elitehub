@@ -98,7 +98,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-10.7'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.8'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1176,8 +1176,8 @@ DK.COMBO_FAST       = 3.0
 DK.COMBO_STEP       = 0.075
 DK.COMBO_FULL_KMH   = 120
 DK.CLIP_GAP, DK.PERFECT_GAP = 0.6, 0.3   -- metres: 2 ft clip, 1 ft perfect clip
-DK.TOUCH_GAP        = -0.08  -- the object has to be 8 cm inside the car's body box to count as a hit
-                             -- (the box is close to the real body, not exact: this keeps near misses clean)
+DK.TOUCH_GAP        = -0.08  -- tyre box (only if the outline scan fails): 8 cm inside it counts as a hit
+DK.TOUCH_GAP_SCAN   = -0.03  -- scanned outline (within ~3 cm of the real body): 3 cm inside it is a hit
 DK.BODY_SIDE        = 0.12   -- body side past the tyre contact line (half a tyre + fender)
 DK.BODY_END         = 0.80   -- bumper past the axle line, front and rear
 DK.BODY_ROUND       = 0.30   -- corner radius of the body box, like rounded bumper corners
@@ -1420,7 +1420,107 @@ function DK.carFootprint(car)
          track * 0.5 + DK.BODY_SIDE, base * 0.5 + DK.BODY_END
 end
 
--- gap in metres between the car's body box and the object (negative = overlapping)
+-- the car's real outline: parallel rays cast at the car's own meshes straight in from the right and left
+-- (every SCAN_STEP_F along the length) and from the front and back (every SCAN_STEP_S across the width),
+-- at several heights; each ray stops at the first surface, so the outline follows the nose, rounded
+-- corners, mirrors and arches of whatever car it is (kart, bus, anything). Stored in car coordinates
+-- (f = forward, s = right) around the tyre centre. Falls back to the tyre box if the scan fails.
+DK.SCAN_HEIGHTS = { 0.15, 0.35, 0.6, 0.9, 1.2, 1.5 }   -- metres above the road
+DK.SCAN_FROM    = 15                                   -- rays start this far out
+DK.SCAN_REACH_F = 9                                    -- scan this far forward / back (an 18 m vehicle)
+DK.SCAN_REACH_S = 2.5                                  -- and this far to each side
+DK.SCAN_STEP_F  = 0.08
+DK.SCAN_STEP_S  = 0.10
+DK.SCAN_PER_FRAME = 150      -- rays per frame: the scan is spread over ~half a second so it never stutters
+function DK.scanCarOutline(car)
+  local node = ac.findNodes('carRoot:0')
+  if not node or node:size() == 0 then return nil, 'car node not found' end
+  local R = DK.SCAN_FROM
+  local rays = 0
+  -- furthest surface met by rays coming in along car direction (df, ds), across stations 'at'
+  local function cast(df, ds, at)
+    rays = rays + #DK.SCAN_HEIGHTS
+    if rays >= DK.SCAN_PER_FRAME and coroutine.isyieldable() then rays = 0; coroutine.yield() end
+    -- the car's current position every time, so moving while the scan runs doesn't matter
+    local l = car.look
+    local ll = math.sqrt(l.x * l.x + l.z * l.z)
+    local fx, fz = l.x / ll, l.z / ll
+    local rx, rz = -fz, fx
+    local cx, cz = drift.cx or car.position.x, drift.cz or car.position.z
+    local cy = drift.cy or (car.position.y - 0.3)
+    local best = -1
+    local sf, ss = (df == 0) and at or 0, (ds == 0) and at or 0      -- station offset along the other axis
+    for _, h in ipairs(DK.SCAN_HEIGHTS) do
+      local of, os = sf + df * R, ss + ds * R
+      local origin = vec3(cx + fx * of + rx * os, cy + h, cz + fz * of + rz * os)
+      local dir = vec3(-(fx * df + rx * ds), 0, -(fz * df + rz * ds))
+      local d = node:raycast(render.createRay(origin, dir, R), false, nil, nil, nil, -1)
+      if d and d >= 0 and d < R then best = math.max(best, R - d) end
+    end
+    return best
+  end
+  -- four profiles, each a line of points in order: right / left side along the length (f, s),
+  -- front / back across the width (f, s)
+  local right, left, front, back = {}, {}, {}, {}
+  for f = -DK.SCAN_REACH_F, DK.SCAN_REACH_F + 1e-6, DK.SCAN_STEP_F do
+    local r = cast(0, 1, f)
+    if r >= 0 then right[#right + 1] = { f, r } end
+    local lft = cast(0, -1, f)
+    if lft >= 0 then left[#left + 1] = { f, -lft } end
+  end
+  for sv = -DK.SCAN_REACH_S, DK.SCAN_REACH_S + 1e-6, DK.SCAN_STEP_S do
+    local fr = cast(1, 0, sv)
+    if fr >= 0 then front[#front + 1] = { fr, sv } end
+    local bk = cast(-1, 0, sv)
+    if bk >= 0 then back[#back + 1] = { -bk, sv } end
+  end
+  local hits = #right + #left + #front + #back
+  if #right < 3 or #left < 3 or #front < 3 or #back < 3 then return nil, string.format('only %d rays hit the car', hits) end
+  local minF, maxF, minS, maxS = math.huge, -math.huge, math.huge, -math.huge
+  for _, list in ipairs({ right, left, front, back }) do
+    for _, p in ipairs(list) do
+      minF, maxF = math.min(minF, p[1]), math.max(maxF, p[1])
+      minS, maxS = math.min(minS, p[2]), math.max(maxS, p[2])
+    end
+  end
+  return { right = right, left = left, front = front, back = back, hits = hits, length = maxF - minF, width = maxS - minS }
+end
+
+-- value of a profile at position x (k = which coordinate runs along it: 1 = f, 2 = s), nil outside it
+function DK.profileAt(list, k, x)
+  local o = 3 - k
+  if x < list[1][k] or x > list[#list][k] then return nil end
+  for i = 1, #list - 1 do
+    local a, b = list[i], list[i + 1]
+    if x <= b[k] then
+      local t = b[k] > a[k] and (x - a[k]) / (b[k] - a[k]) or 0
+      return a[o] + (b[o] - a[o]) * t
+    end
+  end
+  return list[#list][o]
+end
+
+-- signed distance from a point (car coordinates) to the outline: negative = inside the car
+function DK.outlineGap(out, pf, ps)
+  local best = math.huge
+  for _, list in ipairs({ out.right, out.left, out.front, out.back }) do
+    for i = 1, #list - 1 do
+      local a, b = list[i], list[i + 1]
+      local ex, ey = b[1] - a[1], b[2] - a[2]
+      local L = ex * ex + ey * ey
+      local t = L > 0 and clamp(((pf - a[1]) * ex + (ps - a[2]) * ey) / L, 0, 1) or 0
+      local qx, qy = a[1] + ex * t, a[2] + ey * t
+      best = math.min(best, math.sqrt((pf - qx) ^ 2 + (ps - qy) ^ 2))
+    end
+  end
+  -- inside = between both sides at this point along the car, and between front and back at this point across it
+  local rs, ls = DK.profileAt(out.right, 1, pf), DK.profileAt(out.left, 1, pf)
+  local fr, bk = DK.profileAt(out.front, 2, ps), DK.profileAt(out.back, 2, ps)
+  local inside = rs and ls and fr and bk and ps <= rs and ps >= ls and pf <= fr and pf >= bk
+  return inside and -best or best
+end
+
+-- gap in metres between the car's body and the object (negative = overlapping)
 local function clipGap(car, o)
   local l = car.look
   local px, pz = drift.cx or car.position.x, drift.cz or car.position.z
@@ -1429,6 +1529,7 @@ local function clipGap(car, o)
   local dx, dz = o.x - px, o.z - pz
   local lx = dx * fz - dz * fx
   local lz = dx * fx + dz * fz
+  if drift.outline then return DK.outlineGap(drift.outline, lz, -lx) - o.r end   -- right = (-fz, fx)
   -- rounded rectangle: sides are exact, corners are cut round with BODY_ROUND
   local rc = math.min(DK.BODY_ROUND, drift.halfW, drift.halfL)
   local ex = math.max(math.abs(lx) - (drift.halfW - rc), 0)
@@ -1495,10 +1596,11 @@ local function updateClips(car, drifting)
     local gap = near and clipGap(car, o) or math.huge
     if gap < DK.CLIP_EXIT then
       o.pass = o.pass or { dmin = math.huge, touched = false }
-      if gap <= DK.TOUCH_GAP and not o.pass.touched then
+      if gap <= (drift.outline and DK.TOUCH_GAP_SCAN or DK.TOUCH_GAP) and not o.pass.touched then
         o.pass.touched = true
         drift.lastHit = { gap = gap, ox = o.x, oz = o.z, r = o.r, cx = drift.cx or p.x, cz = drift.cz or p.z,
-                          hw = drift.halfW, hl = drift.halfL, from = drift.cx and 'tyres' or 'fallback', live = drift.live }
+                          hw = drift.halfW, hl = drift.halfL, live = drift.live,
+                          from = drift.outline and 'outline' or (drift.cx and 'tyres' or 'fallback') }
         if drift.live then loseChain('Hit Object!') end
       end
       if drifting then o.pass.dmin = math.min(o.pass.dmin, gap) end
@@ -1555,6 +1657,22 @@ local function updateDrift(car, dt)
   local okF, fcx, fcz, fhw, fhl = pcall(DK.carFootprint, car)
   if okF and fcx then drift.cx, drift.cz, drift.halfW, drift.halfL = fcx, fcz, fhw, fhl
   else drift.cx, drift.cz = nil, nil end
+  if drift.outline == nil and not drift.scanTried then
+    drift.scanTried = true
+    drift.scanCo = coroutine.create(DK.scanCarOutline)
+    drift.scanFirst = true
+  end
+  if drift.scanCo then                -- a slice of the scan each frame until it's done
+    local okS, out, why
+    if drift.scanFirst then drift.scanFirst = false; okS, out, why = coroutine.resume(drift.scanCo, car)
+    else okS, out, why = coroutine.resume(drift.scanCo) end
+    if not okS then
+      drift.scanCo, drift.outline, drift.scanNote = nil, false, tostring(out)
+    elseif coroutine.status(drift.scanCo) == 'dead' then
+      drift.scanCo = nil
+      if out then drift.outline, drift.scanNote = out, nil else drift.outline, drift.scanNote = false, why end
+    end
+  end
   updateClips(car, drifting and drift.live)
   updateTickLoop(drifting and drift.live)
 end
@@ -3017,6 +3135,16 @@ local function settingsUI()
   if drift.probe then ui.text('Meshes visible: ' .. drift.probe) end
   if ui.checkbox('Show clip debug (car box + clip rings on the road)', S.dm_debug) then S.dm_debug = not S.dm_debug end
   ui.text(string.format('Car box: %.2f m wide, %.2f m long (from %s)', drift.halfW * 2, drift.halfL * 2, drift.cx and 'tyres' or 'fallback'))
+  if drift.outline then
+    ui.text(string.format('Car outline: scanned, %.2f m wide, %.2f m long (%d points)', drift.outline.width, drift.outline.length,
+      drift.outline.hits))
+  elseif drift.scanCo then
+    ui.text('Car outline: scanning...')
+  elseif drift.scanTried then
+    ui.text('Car outline: scan failed, using the tyre box')
+    if drift.scanNote then ui.text('  ' .. tostring(drift.scanNote):sub(1, 58)) end
+  end
+  if ui.button('Rescan car outline') then drift.outline, drift.scanTried, drift.scanCo = nil, false, nil end
   local hit = drift.lastHit
   if hit then
     ui.text(string.format('Last hit: gap %.2f m, object at %.1f, %.1f (r %.2f)', hit.gap, hit.ox, hit.oz, hit.r))
@@ -3374,8 +3502,20 @@ function DK.drawClipDebug()
   local cy = drift.cy or car.position.y
   local hw, hl = drift.halfW, drift.halfL
   local yel = rgbm(1, 0.85, 0.1, 1)
+  if drift.outline then
+    for _, list in ipairs({ drift.outline.right, drift.outline.left, drift.outline.front, drift.outline.back }) do
+      for _, h in ipairs({ 0.05, 0.6 }) do
+        for i = 1, #list - 1 do
+          local p1, p2 = list[i], list[i + 1]
+          DK.line(vec3(cx + fx * p1[1] + rx * p1[2], cy + h, cz + fz * p1[1] + rz * p1[2]),
+                  vec3(cx + fx * p2[1] + rx * p2[2], cy + h, cz + fz * p2[1] + rz * p2[2]), yel)
+        end
+      end
+    end
+  end
   local rc = math.min(DK.BODY_ROUND, hw, hl)
-  for _, h in ipairs({ 0.05, 0.6 }) do
+  local boxHeights = drift.outline and {} or { 0.05, 0.6 }
+  for _, h in ipairs(boxHeights) do
     -- rounded rectangle: 4 corner arcs of 6 segments each, joined by the straight sides
     local pts = {}
     for _, cn in ipairs({ { 1, 1, 0 }, { -1, 1, 90 }, { -1, -1, 180 }, { 1, -1, 270 } }) do
