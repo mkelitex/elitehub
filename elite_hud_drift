@@ -1135,12 +1135,14 @@ DK.DRIFT_FULL_ANGLE = 45     -- points per second top out at this angle
 DK.DRIFT_PTS_RATE   = 2      -- points per second per km/h at full angle, x multiplier
 DK.DRIFT_BANK_TIME  = 1.5    -- seconds out of a drift before the chain is banked
 DK.DRIFT_MAX_MULT   = 10
--- the combo also builds on its own while you keep drifting: one level every COMBO_SLOW seconds for a
--- shallow / slow drift, down to every COMBO_FAST seconds at full angle and COMBO_FULL_KMH or faster.
+-- the combo also builds on its own while you keep drifting. Reaching x2 takes COMBO_SLOW seconds for a
+-- shallow / slow drift, down to COMBO_FAST seconds at full angle and COMBO_FULL_KMH or faster.
+-- Every level after that takes COMBO_STEP longer than the one before (x3 +7.5%, x4 +15.6%, ... x10 +78%).
 -- Clips still jump it up extra (+1, perfect +2).
 DK.COMBO_TIME       = true
-DK.COMBO_SLOW       = 3.0
-DK.COMBO_FAST       = 2.0
+DK.COMBO_SLOW       = 4.5
+DK.COMBO_FAST       = 3.0
+DK.COMBO_STEP       = 0.075
 DK.COMBO_FULL_KMH   = 120
 DK.CLIP_GAP, DK.PERFECT_GAP = 0.6, 0.3   -- metres: 2 ft clip, 1 ft perfect clip
 DK.TOUCH_GAP        = 0.02   -- this close counts as touching the object
@@ -1371,7 +1373,8 @@ local function updateDrift(car, dt)
     -- combo builds while the drift keeps going: faster with more angle and speed
     if DK.COMBO_TIME and drift.mult < DK.DRIFT_MAX_MULT then
       local q = angleF * math.min(1, kmh / DK.COMBO_FULL_KMH)
-      drift.comboProg = drift.comboProg + dt / (DK.COMBO_SLOW - (DK.COMBO_SLOW - DK.COMBO_FAST) * q)
+      local base = DK.COMBO_SLOW - (DK.COMBO_SLOW - DK.COMBO_FAST) * q
+      drift.comboProg = drift.comboProg + dt / (base * (1 + DK.COMBO_STEP) ^ (drift.mult - 1))
       if drift.comboProg >= 1 then
         drift.comboProg = drift.comboProg - 1
         drift.mult = drift.mult + 1
