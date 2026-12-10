@@ -184,11 +184,12 @@ local MODULES = {
   { id = 'rating', name = 'Shift text (Perfect / Over Rev / Streak)', w = 360, h = 100,  x = 0.4068, y = 0.231, s = 1.0 },
   { id = 'drag',   name = 'Drag timer',         w = 280, h = 0,   x = 0.800,  y = 0.015, s = 1.0 },
   { id = 'race',   name = 'Drag strip (tree + results)', w = 260, h = 250, x = 0.285, y = 0.030, s = 1.0 },
-  { id = 'drift',  name = 'Drift score',        w = 360, h = 120, x = 0.4063, y = 0.010, s = 1.0 },
+  -- drift edition: lower, in the middle of the view; street edition: top, clear of the shift light below it
+  { id = 'drift',  name = 'Drift score',        w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'drift' and 0.200 or 0.010, s = 1.0 },
   { id = 'board',  name = 'Leaderboard (L)',    w = 340, h = 330, x = 0.010, y = 0.420, s = 1.0 },
 }
 
-local LAYOUT_VERSION = 5
+local LAYOUT_VERSION = 6
 
 local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer = 0,
   opacity = 1.0,          -- fixed HUD opacity
@@ -265,6 +266,9 @@ if (S.layoutVer or 0) < 4 then                 -- drag strip box moved up next t
 end
 if (S.layoutVer or 0) < 3 then                 -- new drag timer row defaults
   for _, row in ipairs(ROWS) do S['dts_' .. row.key] = row.on == true end
+end
+if (S.layoutVer or 0) < 6 and HUD_EDITION == 'drift' then   -- drift score moved lower on the drift server
+  S.x_drift, S.y_drift = 0.4063, 0.200
 end
 S.layoutVer = LAYOUT_VERSION
 
