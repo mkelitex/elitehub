@@ -98,7 +98,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-10.8'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.9'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -2766,7 +2766,7 @@ local WALK_OK, WALK = pcall(function ()
     st.yaw, st.pitch = math.atan2(lx, lz), 0
     st.vx, st.vz, st.phase, st.holdF = 0, 0, 0, 0
     st.fov, st.fovTarget = W.fov, W.fov
-    st.active, st.rollWarned, st.lastMouse = true, false, nil
+    st.active, st.rollWarned, st.lastMouse, st.warped, st.edgeStuck = true, false, nil, false, 0
     say('F near the car to get back in  ·  hold F to return from anywhere', 4)
   end
 
@@ -2918,10 +2918,29 @@ local WALK_OK, WALK = pcall(function ()
     if not settingsVisible then
       local dx, dy = 0, 0
       local m = ui.mousePos()
-      local ok, d = pcall(ui.mouseDelta)
-      if ok and d then dx, dy = d.x, d.y
-      else
-        if st.lastMouse then dx, dy = m.x - st.lastMouse.x, m.y - st.lastMouse.y end
+      local center = vec2(screen.x * 0.5, screen.y * 0.5)
+      -- best case: put the cursor back in the middle every frame and turn by how far it moved, so it never
+      -- reaches an edge. If CSP doesn't allow that here, fall back to turning at the screen edges.
+      local warping = st.warpOk ~= false and ac.setMousePosition ~= nil
+      if warping then
+        if st.warped then dx, dy = m.x - center.x, m.y - center.y end
+        local scale = 1
+        pcall(function () scale = ac.getUI().uiScale or 1 end)
+        local okW = pcall(ac.setMousePosition, vec2(center.x * scale, center.y * scale))
+        if not okW then st.warpOk, warping = false, false end
+        st.warped = okW
+        -- the cursor should be back near the middle each frame; if it sits at an edge for half a second,
+        -- moving it isn't allowed here: switch to edge turning
+        local atEdge = m.x <= 2 or m.y <= 2 or m.x >= screen.x - 2 or m.y >= screen.y - 2
+        st.edgeStuck = atEdge and (st.edgeStuck or 0) + 1 / 60 or 0
+        if st.edgeStuck > 0.5 then st.warpOk, warping, st.warped = false, false, false; dx, dy = 0, 0 end
+      end
+      if not warping then
+        local ok, d = pcall(ui.mouseDelta)
+        if ok and d then dx, dy = d.x, d.y
+        else
+          if st.lastMouse then dx, dy = m.x - st.lastMouse.x, m.y - st.lastMouse.y end
+        end
       end
       st.lastMouse = m
       local sens = 0.0022 * W.sens * (st.fov / 70)     -- slower when zoomed in
@@ -2932,6 +2951,7 @@ local WALK_OK, WALK = pcall(function ()
       pcall(function () dtUI = ac.getUI().dt or dtUI end)
       local ex, ey = 0, 0
       local zx, zy = screen.x * EDGE_ZONE, screen.y * EDGE_ZONE
+      if warping then zx, zy = -1, -1 end   -- cursor stays centred: no edge turning
       if m.x <= zx then ex = -(1 - m.x / zx) elseif m.x >= screen.x - zx then ex = 1 - (screen.x - m.x) / zx end
       if m.y <= zy then ey = -(1 - m.y / zy) elseif m.y >= screen.y - zy then ey = 1 - (screen.y - m.y) / zy end
       local edgeRate = EDGE_SPEED * W.sens * (st.fov / 70) * dtUI
@@ -3332,12 +3352,10 @@ local function drawWelcome(screen)
     { key = btnName(BTN.settings, 'J'), icon = 'gear',  text = 'Settings: themes, opacity, layout' },
     { key = btnName(BTN.drag, 'K'), icon = 'watch', text = 'Show or hide the drag timer' },
   }
-  if HUD_EDITION == 'drift' then
-    rows[3] = { key = btnName(BTN.walk, 'F'), icon = 'eye', text = 'Step out of the car and walk around' }
-  end
+  if HUD_EDITION == 'drift' then rows[3] = nil end     -- no drag timer on the drift server
+  rows[#rows + 1] = { key = btnName(BTN.walk, 'F'), icon = 'eye', text = 'Step out of the car and walk around' }
   if LB.url ~= '' then
     local what = HUD_EDITION == 'drift' and 'best drift chains' or 'best 1/4 mile and drift'
-    if HUD_EDITION == 'drift' then rows[3] = nil end
     rows[#rows + 1] = { key = btnName(BTN.board, 'L'), icon = 'board', text = 'Leaderboards: ' .. what }
   end
   local w, h = 640 * k, (114 + #rows * 62) * k
