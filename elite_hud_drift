@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-10.19'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-11.1'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1214,7 +1214,13 @@ end
 -- clipping objects; the chain banks after a short straight, a spin / crash / touched object loses it
 ---------------------------------------------------------------------------
 DK.DRIFT_MIN_ANGLE  = 10     -- degrees of slip that count as drifting
-DK.DRIFT_SPIN_ANGLE = 110    -- past this the car has spun: chain lost
+DK.DRIFT_SPIN_ANGLE = 110    -- past this the car is spinning: no points while it lasts
+DK.SPIN_OUT_KMH     = 15     -- spinning below this speed = Spun Out! (chain lost); faster it can be a 360
+DK.SPIN_HOLD_MAX    = 3      -- spinning (or going backwards) longer than this = Spun Out!
+DK.SPIN360_DEG      = 330    -- the car turned this far round within SPIN360_WINDOW = a 360
+DK.SPIN360_WINDOW   = 3
+DK.SPIN360_CONFIRM  = 1.0    -- ... and only counts after this long drifting again (no crash, no stop, no bank)
+DK.SPIN360_BONUS    = 10000
 DK.DRIFT_MIN_KMH    = 30
 DK.DRIFT_FULL_ANGLE = 45     -- points per second top out at this angle
 DK.DRIFT_PTS_RATE   = 2      -- points per second per km/h at full angle, x multiplier
@@ -1666,6 +1672,38 @@ end
 local function resetChain()
   drift.live, drift.chain, drift.mult, drift.calm, drift.tickT, drift.chainT, drift.comboProg = false, 0, 1, 0, 0, 0, 0
   drift.tandemChain, drift.tandemN = false, 1
+  drift.spin360, drift.spinT, drift.slipHist, drift.slipU, drift.slipLast = nil, 0, nil, nil, nil
+end
+
+-- 360s: the slip angle (car heading vs where it's going) followed round without wrapping. Turning 330+
+-- degrees one way within 3 s = a 360, pending until the drift carries on (see updateDrift).
+function DK.signedSlip(car)
+  local v, l = car.velocity, car.look
+  if not v or not l then return nil end
+  local vl = math.sqrt(v.x * v.x + v.z * v.z)
+  if vl < 1.5 then return nil end
+  return math.deg(math.atan2(l.x * v.z - l.z * v.x, l.x * v.x + l.z * v.z))
+end
+function DK.track360(car, kmh)
+  local sa = drift.live and kmh > DK.SPIN_OUT_KMH and DK.signedSlip(car) or nil
+  if not sa then drift.slipHist, drift.slipU, drift.slipLast = nil, nil, nil; return end
+  if drift.slipU == nil then drift.slipU = sa
+  else
+    local d = sa - drift.slipLast
+    if d > 180 then d = d - 360 elseif d < -180 then d = d + 360 end
+    drift.slipU = drift.slipU + d
+  end
+  drift.slipLast = sa
+  local h = drift.slipHist or {}
+  drift.slipHist = h
+  h[#h + 1] = { t = drift.clock, u = drift.slipU }
+  while #h > 1 and drift.clock - h[1].t > DK.SPIN360_WINDOW do table.remove(h, 1) end
+  local lo, hi = math.huge, -math.huge
+  for _, e in ipairs(h) do lo, hi = math.min(lo, e.u), math.max(hi, e.u) end
+  if drift.slipU - lo >= DK.SPIN360_DEG or hi - drift.slipU >= DK.SPIN360_DEG then
+    drift.spin360 = { drifted = 0 }
+    drift.slipHist = { { t = drift.clock, u = drift.slipU } }     -- count each 360 once
+  end
 end
 
 local function loseChain(label)
@@ -1767,10 +1805,15 @@ local function updateDrift(car, dt)
   local drifting = drift.angle > DK.DRIFT_MIN_ANGLE and drift.angle <= DK.DRIFT_SPIN_ANGLE and kmh > DK.DRIFT_MIN_KMH
   if drift.live then drift.chainT = drift.chainT + dt end
   if crashed and not drift.live and kmh > 1 then DK.whack() end   -- a hard hit with no chain going still sounds
+  if not crashed then DK.track360(car, kmh) end
+  local spinning = drift.live and drift.angle > DK.DRIFT_SPIN_ANGLE and kmh > 1
+  if spinning then drift.spinT = (drift.spinT or 0) + dt else drift.spinT = 0 end
   if drift.live and crashed then
     loseChain('Chain Lost!')
-  elseif drift.live and drift.angle > DK.DRIFT_SPIN_ANGLE and kmh > 10 then
+  elseif spinning and (kmh < DK.SPIN_OUT_KMH or drift.spinT > DK.SPIN_HOLD_MAX) then
     loseChain('Spun Out!')
+  elseif spinning then
+    drift.tandemN = 1                    -- mid-spin (maybe a 360): the chain holds, nothing scores
   elseif drifting then
     if not drift.live then driftSound('activate') end
     drift.live, drift.calm = true, 0
@@ -1778,6 +1821,16 @@ local function updateDrift(car, dt)
     drift.tandemN = S.dm_tandem and DK.updateTandem(car) or 1
     if drift.tandemN >= 2 then drift.tandemChain = true end
     drift.chain = drift.chain + kmh * angleF * drift.mult * DK.DRIFT_PTS_RATE * dt * drift.tandemN
+    if drift.spin360 then                -- back drifting after a 360: it counts once the drift carries on
+      drift.spin360.drifted = drift.spin360.drifted + dt
+      if drift.spin360.drifted >= DK.SPIN360_CONFIRM then
+        drift.spin360 = nil
+        drift.chain = drift.chain + DK.SPIN360_BONUS
+        drift.spins = (drift.spins or 0) + 1
+        driftPopup('360 Drift!', COL.green, '+' .. fmtInt(DK.SPIN360_BONUS))
+        driftSound('perfect')
+      end
+    end
     -- combo builds while the drift keeps going: faster with more angle and speed
     if DK.COMBO_TIME and drift.mult < DK.DRIFT_MAX_MULT then
       local q = angleF * math.min(1, kmh / DK.COMBO_FULL_KMH)
@@ -3678,7 +3731,7 @@ end
 
 ---------------------------------------------------------------------------
 -- SHOWCASE: parked with no input for SC_IDLE seconds = cinematic cameras around the car (like Forza / GTA),
--- a new shot every SC_SHOT seconds, any key / mouse / pedal / steering ends it. Wide orbits, low dollies,
+-- a new shot every SC_SHOT seconds, any key / mouse / pedal / steering ends it SC_EXIT seconds later. Wide orbits, low dollies,
 -- hero shots and close-ups of the wheels, exhausts (flames.ini, ext_config), headlights / tail lights
 -- (lights.ini meshes) and the steering wheel (STEER_HR node). Every shot gets random distances, heights,
 -- sides, speeds and lenses, and a shot whose camera would be blocked by (or touch) the track or another car
@@ -3686,6 +3739,9 @@ end
 ---------------------------------------------------------------------------
 DK.SC_IDLE, DK.SC_SHOT = 10, 4
 DK.SC_CLEAR = 0.35        -- m the camera keeps from the track and other cars
+DK.SC_PACE  = 0.10        -- every shot moves at this pace: camera speed = PACE x its distance to what it
+                          -- looks at (m/s), so wide and close shots drift across the screen alike. Steady, no easing.
+DK.SC_EXIT  = 1.5         -- s the showcase keeps going after a key / pedal / steering before the camera comes back
 DK.SC = { idle = 0, active = false, t = 0, hist = {}, keysWere = {} }
 function DK.scRand(a, b) return a + (b - a) * math.random() end
 function DK.scPick(list) return list[math.random(#list)] end
@@ -3818,42 +3874,45 @@ end
 -- the shots: each returns camera (pos, target) for t = 0 ... 1 of the shot
 function DK.scShots()
   local b, P = DK.SC.base, DK.SC.points
+  local V, T = DK.SC_PACE, DK.SC_SHOT
   local function W(f, s, h) return { x = b.cx + b.fx * f + b.rx * s, y = b.cy + h, z = b.cz + b.fz * f + b.rz * s } end
-  local function ease(t) return t * t * (3 - 2 * t) end
-  local function lerpP(a, c, t) return { x = a.x + (c.x - a.x) * t, y = a.y + (c.y - a.y) * t, z = a.z + (c.z - a.z) * t } end
   local function off(p, f, s, h) return { x = p.x + b.fx * f + b.rx * s, y = p.y + h, z = p.z + b.fz * f + b.rz * s } end
+  local function dist(a, c) return math.sqrt((a.x - c.x) ^ 2 + (a.y - c.y) ^ 2 + (a.z - c.z) ^ 2) end
   local function sideOf(p) local _, s = DK.scLocal(p); return s >= 0 and 1 or -1 end
   local S1 = function () return math.random() < 0.5 and -1 or 1 end
+  -- metres the camera travels in one shot when it is d metres from what it looks at
+  local function travel(d) return V * d * T end
   local K = {}
-  K.orbit = function ()
+  K.orbit = function ()   -- circles the car at the pace (angle per second = PACE)
     local r = math.max(b.hl * 1.5, 4.2) + DK.scRand(0, 2.5)
-    local h, a0 = DK.scRand(0.4, 1.8), DK.scRand(0, math.pi * 2)
-    local w = math.rad(DK.scRand(6, 14)) * S1()
+    local h, a0, dir = DK.scRand(0.4, 1.8), DK.scRand(0, math.pi * 2), S1()
     local th = DK.scRand(0.35, 0.6)
-    return { fov = DK.scRand(30, 45), pos = function (t) local a = a0 + w * t * DK.SC_SHOT; return W(math.cos(a) * r, math.sin(a) * r, h) end,
+    return { fov = DK.scRand(30, 45), pos = function (t) local a = a0 + dir * V * t * T; return W(math.cos(a) * r, math.sin(a) * r, h) end,
              tgt = function () return W(0, 0, th) end }
   end
-  K.dolly = function ()
+  K.dolly = function ()   -- slides along the side, the view moving with it
     local sd, d, h = S1(), b.hw + DK.scRand(1.6, 3.0), DK.scRand(0.25, 0.55)
-    local dir, len = S1(), b.hl + DK.scRand(0.8, 2.0)
-    return { fov = DK.scRand(28, 40), pos = function (t) return W(dir * len * (1 - 2 * ease(t)), sd * d, h) end,
-             tgt = function (t) return W(dir * len * (0.6 - 1.2 * ease(t)), 0, 0.45) end }
+    local dir, f0 = S1(), DK.scRand(-b.hl, b.hl)
+    local L = travel(d)
+    return { fov = DK.scRand(28, 40), pos = function (t) return W(f0 + dir * L * (t - 0.5), sd * d, h) end,
+             tgt = function (t) return W(f0 + dir * L * (t - 0.5), 0, 0.45) end }
   end
-  K.hero = function ()
-    local f, s, h = b.hl + DK.scRand(2.5, 5.0), DK.scRand(-1.6, 1.6), DK.scRand(0.25, 0.55)
-    local rise = DK.scRand(0.1, 0.35)
-    return { fov = DK.scRand(22, 32), pos = function (t) return W(f, s, h + rise * ease(t)) end, tgt = function () return W(0.3, 0, 0.45) end }
+  K.hero = function ()    -- low in front, crabbing sideways
+    local f, s0, h = b.hl + DK.scRand(2.5, 5.0), DK.scRand(-1.2, 1.2), DK.scRand(0.25, 0.55)
+    local L, dir = travel(dist(W(f, s0, h), W(0.3, 0, 0.45))), S1()
+    return { fov = DK.scRand(22, 32), pos = function (t) return W(f, s0 + dir * L * (t - 0.5), h) end, tgt = function () return W(0.3, 0, 0.45) end }
   end
-  K.rear = function ()
+  K.rear = function ()    -- rear three-quarter, pushing in
     local f, s, h = -(b.hl + DK.scRand(3.0, 5.0)), S1() * (b.hw + DK.scRand(1.2, 3.0)), DK.scRand(0.45, 1.2)
-    local push = DK.scRand(0.6, 1.4)
-    return { fov = DK.scRand(30, 40), pos = function (t) local k = 1 - push / math.sqrt(f * f + s * s) * ease(t); return W(f * k, s * k, h) end,
+    local d = math.sqrt(f * f + s * s)
+    local push = travel(dist(W(f, s, h), W(-0.4, 0, 0.5)))
+    return { fov = DK.scRand(30, 40), pos = function (t) local k = 1 - push / d * t; return W(f * k, s * k, h) end,
              tgt = function () return W(-0.4, 0, 0.5) end }
   end
-  K.crane = function ()
+  K.crane = function ()   -- high above, the picture turning at the pace (like the orbit)
     local r, a0 = DK.scRand(1.5, 3.5), DK.scRand(0, math.pi * 2)
-    local h, w = DK.scRand(4.0, 7.0), math.rad(DK.scRand(8, 15)) * S1()
-    return { fov = DK.scRand(40, 55), pos = function (t) local a = a0 + w * t * DK.SC_SHOT; return W(math.cos(a) * r, math.sin(a) * r, h) end,
+    local h, dir = DK.scRand(4.0, 7.0), S1()
+    return { fov = DK.scRand(40, 55), pos = function (t) local a = a0 + dir * V * t * T; return W(math.cos(a) * r, math.sin(a) * r, h) end,
              tgt = function () return W(0, 0, 0.3) end }
   end
   K.wheel = function ()
@@ -3863,33 +3922,34 @@ function DK.scShots()
     DK.SC.lastWheel = i
     local p = P.wheels[i]
     local sd = sideOf(p)
-    local out, f0, h = DK.scRand(0.9, 1.5), DK.scRand(-0.7, 0.7), DK.scRand(-0.1, 0.25)
-    local slide = DK.scRand(-0.35, 0.35)
-    return { close = true, fov = DK.scRand(28, 40), pos = function (t) return off(p, f0 + slide * ease(t), sd * out, h) end,
+    local out, f0, h = DK.scRand(0.9, 1.5), DK.scRand(-0.6, 0.6), DK.scRand(-0.1, 0.25)
+    local L, dir = travel(math.sqrt(out * out + f0 * f0 + h * h)), S1()
+    return { close = true, fov = DK.scRand(28, 40), pos = function (t) return off(p, f0 + dir * L * (t - 0.5), sd * out, h) end,
              tgt = function () return p end }
   end
   K.exhaust = function ()
     if #P.exhausts == 0 then return nil end
     local p = DK.scPick(P.exhausts)
-    local back, s, h = DK.scRand(0.8, 1.3), DK.scRand(-0.6, 0.6), DK.scRand(0.05, 0.3)
-    local push = DK.scRand(0.1, 0.3)
-    return { close = true, fov = DK.scRand(30, 40), pos = function (t) return off(p, -(back - push * ease(t)), s, h) end,
+    local s, h, dir = DK.scRand(-0.6, 0.6), DK.scRand(0.05, 0.3), S1()
+    local back = DK.scRand(0.9, 1.3)
+    local L = travel(math.sqrt(back * back + s * s + h * h))
+    return { close = true, fov = DK.scRand(30, 40), pos = function (t) return off(p, -back, s + dir * L * (t - 0.5), h) end,
              tgt = function () return p end }
   end
   K.headlight = function ()
     if #P.front == 0 then return nil end
     local p = DK.scPick(P.front)
     local fwd, s, h = DK.scRand(0.9, 1.4), sideOf(p) * DK.scRand(0.3, 0.8), DK.scRand(0, 0.2)
-    local slide = DK.scRand(-0.3, 0.3)
-    return { close = true, fov = DK.scRand(28, 38), pos = function (t) return off(p, fwd, s + slide * ease(t), h) end,
+    local L, dir = travel(math.sqrt(fwd * fwd + s * s + h * h)), S1()
+    return { close = true, fov = DK.scRand(28, 38), pos = function (t) return off(p, fwd, s + dir * L * (t - 0.5), h) end,
              tgt = function () return p end }
   end
   K.taillight = function ()
     if #P.rear == 0 then return nil end
     local p = DK.scPick(P.rear)
     local back, s, h = DK.scRand(0.9, 1.4), sideOf(p) * DK.scRand(0.3, 0.8), DK.scRand(0, 0.2)
-    local slide = DK.scRand(-0.3, 0.3)
-    return { close = true, fov = DK.scRand(28, 38), pos = function (t) return off(p, -back, s + slide * ease(t), h) end,
+    local L, dir = travel(math.sqrt(back * back + s * s + h * h)), S1()
+    return { close = true, fov = DK.scRand(28, 38), pos = function (t) return off(p, -back, s + dir * L * (t - 0.5), h) end,
              tgt = function () return p end }
   end
   K.interior = function ()
@@ -3897,11 +3957,12 @@ function DK.scShots()
     local e, sw = P.eyes, P.steer
     local _, es = DK.scLocal(e)
     local _, cs = DK.scLocal({ x = b.cx, y = 0, z = b.cz })
-    local across = (cs - es) * DK.scRand(0.4, 1.4)     -- towards the middle / passenger seat
+    local across = (cs - es) * DK.scRand(0.4, 1.2)     -- towards the middle / passenger seat
     local lift, back = DK.scRand(-0.05, 0.08), DK.scRand(-0.15, 0.1)
-    local drift2 = DK.scRand(-0.08, 0.08)
+    local start = off(e, back, across, lift)
+    local L, dir = travel(dist(start, sw)), S1()
     return { inside = true, close = true, fov = DK.scRand(42, 56),
-             pos = function (t) return off(e, back, across + drift2 * ease(t), lift) end, tgt = function () return sw end }
+             pos = function (t) return off(e, back, across + dir * L * (t - 0.5), lift) end, tgt = function () return sw end }
   end
   return K
 end
@@ -3986,7 +4047,7 @@ end
 function DK.scStop()
   local sc = DK.SC
   if sc.cam then pcall(function () sc.cam:dispose() end) end
-  sc.cam, sc.active, sc.shot = nil, false, nil
+  sc.cam, sc.active, sc.shot, sc.exitT = nil, false, nil, nil
 end
 
 -- any key, mouse button or movement, pedal or steering = input
@@ -4013,10 +4074,17 @@ function DK.updateShowcase(car, dt, typing)
   local sc = DK.SC
   if not S.sc_enabled then if sc.active then DK.scStop() end; sc.idle = 0; return end
   local sim = ac.getSim()
-  local busy = WALK.active() or settingsOpen or editMode or typing or sim.isReplayActive or sim.isPaused or (car.speedKmh or 0) > 1.5
+  local hardBusy = WALK.active() or settingsOpen or editMode or typing or sim.isReplayActive or sim.isPaused
+  local moving = (car.speedKmh or 0) > 1.5
+  local busy = hardBusy or moving
   local input = DK.scInput(car)
   if sc.active then
-    if input or busy then DK.scStop(); sc.idle = 0; return end
+    if hardBusy then DK.scStop(); sc.idle = 0; return end                -- walking, J, replay, pause: straight back
+    if (input or moving) and not sc.exitT then sc.exitT = DK.SC_EXIT end -- key / pedal / car moving: 1.5 s, then back
+    if sc.exitT then
+      sc.exitT = sc.exitT - dt
+      if sc.exitT <= 0 then DK.scStop(); sc.idle = 0; return end
+    end
     sc.t = sc.t + dt
     local cut = sc.t >= DK.SC_SHOT
     if not cut then   -- about to reach something, or the view got blocked: cut to the next shot now
