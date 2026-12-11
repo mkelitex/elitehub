@@ -10,22 +10,23 @@ cd ~/elitehub/leaderboard            # wherever this folder is on the server
 sudo bash install.sh
 ```
 
-By default the leaderboard listens on port **8095**. A result is accepted only from players connected to one of these servers (`HTTP_PORT` in each `server_cfg.ini`):
+By default the leaderboard listens on port **8095**. A result is accepted only from players connected to one of these servers (address and `HTTP_PORT` from each `server_cfg.ini`):
 
-| Server | HTTP_PORT |
+| Server | Address |
 |---|---|
-| Drift | 8083 |
-| Drag | 8090 |
-| Drag 2 | 8088 |
-| Drag 3 | 8089 |
+| Drift | http://154.53.44.125:8083 |
+| Drag | http://154.53.44.125:8090 |
+| Drag 2 | http://154.53.44.125:8088 |
+| Drag 3 | http://154.53.44.125:8089 |
+| Server on 144.126.154.106 | http://144.126.154.106:8095 |
 
 If you add a server or change a port, run the install again with the full list:
 
 ```bash
-sudo VERIFY=http://127.0.0.1:8083,http://127.0.0.1:8090,http://127.0.0.1:8088,http://127.0.0.1:8089,http://127.0.0.1:NEWPORT bash install.sh
+sudo VERIFY=http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://144.126.154.106:8095,http://IP:NEWPORT bash install.sh
 ```
 
-The leaderboard's own port can't be one of those (the install script stops if it is).
+The leaderboard's own port can't be a server's `HTTP_PORT` on the same machine (the install script stops if it is). Servers on other machines can use any port.
 
 The install script does the following:
 

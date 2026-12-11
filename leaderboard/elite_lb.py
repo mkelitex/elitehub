@@ -6,7 +6,7 @@ One file, Python 3.8+ standard library only (no pip installs). Data lives in a s
 SQLite file. Run it on the same Ubuntu box as AssettoServer.
 
   Run the service:
-    python3 elite_lb.py serve --port 8095 --verify http://127.0.0.1:8083,http://127.0.0.1:8090
+    python3 elite_lb.py serve --port 8095 --verify http://154.53.44.125:8083,http://154.53.44.125:8090
 
   Manage records (works while the service is running):
     python3 elite_lb.py cars                    cars that have records
@@ -444,7 +444,7 @@ def main(argv=None):
     s = sub.add_parser('serve', help='run the leaderboard service')
     s.add_argument('--host', default='0.0.0.0')
     s.add_argument('--port', type=int, default=8095)
-    s.add_argument('--verify', default='http://127.0.0.1:8083,http://127.0.0.1:8090,http://127.0.0.1:8088,http://127.0.0.1:8089',
+    s.add_argument('--verify', default='http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://144.126.154.106:8095',
                    help='AssettoServer HTTP address(es), comma separated; only connected players can submit. "" = off')
 
     s = sub.add_parser('cars', help='cars that have records')

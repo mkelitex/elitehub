@@ -3,20 +3,25 @@
 #   sudo bash install.sh
 # Optional settings (put in front of the command):
 #   PORT=8095      port the HUD connects to (must not be one of the servers' HTTP_PORTs)
-#   VERIFY=...     AssettoServer HTTP_PORTs; only players connected to one of them can submit.
-#                  Default: Drift 8083, Drag 8090, Drag 2 8088, Drag 3 8089
+#   VERIFY=...     AssettoServer addresses (http://IP:HTTP_PORT); only players connected to one of them can submit.
+#                  Default: 154.53.44.125 ports 8083, 8090, 8088, 8089 and 144.126.154.106 port 8095
 set -euo pipefail
 
 PORT="${PORT:-8095}"
-VERIFY="${VERIFY:-http://127.0.0.1:8083,http://127.0.0.1:8090,http://127.0.0.1:8088,http://127.0.0.1:8089}"
+VERIFY="${VERIFY:-http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://144.126.154.106:8095}"
 DIR=/opt/elite-lb
 SVC_USER=elite-lb
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="$(command -v python3 || true)"
 
 if [ "$(id -u)" -ne 0 ]; then echo "Run with sudo: sudo bash install.sh"; exit 1; fi
+# the leaderboard's port can't be a server's HTTP_PORT on this same machine (other machines don't matter)
+LOCAL_IPS=" 127.0.0.1 localhost $(hostname -I 2>/dev/null || true) "
 for u in ${VERIFY//,/ }; do
-  if [ "${u##*:}" = "$PORT" ]; then echo "PORT $PORT is already a server HTTP_PORT ($u). Pick another: sudo PORT=8095 bash install.sh"; exit 1; fi
+  hp="${u#*://}"; hp="${hp%%/*}"; host="${hp%:*}"; port="${hp##*:}"
+  if [ "$port" = "$PORT" ] && [[ "$LOCAL_IPS" == *" $host "* ]]; then
+    echo "PORT $PORT is already a server HTTP_PORT on this machine ($u). Pick another: sudo PORT=8096 bash install.sh"; exit 1
+  fi
 done
 [ -n "$PY" ] || { echo "python3 not found (apt install python3)"; exit 1; }
 
