@@ -104,12 +104,16 @@ local NEW_PB_SOUND = 'new_pb.wav'
 --   FORCE_DRIFT_MODE = 1
 -- Then drift mode is always on, shift light / shift text / drag timer / drag strip start off,
 -- and players' settings on that server are kept apart from their settings on other servers.
--- EDITION: 'street' = elite_hud (drag / street servers), 'drift' = elite_hud_drift (drift server).
--- elite_hud_drift is this exact file with only this line changed, so both always have the same features.
+-- EDITION: 'street' = elite_hud (drag / street servers), 'drift' = elite_hud_drift (drift server),
+-- 'cutup' = elite_hud_cutup (traffic / cut up server).
+-- elite_hud_drift and elite_hud_cutup are this exact file with only this line changed, so all three
+-- always have the same features.
+-- The cut up edition: cut up mode (near miss, overtake, oncoming) on by default with sounds, and its
+-- saved settings are kept apart from the other two.
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-10.17'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.18'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -209,6 +213,7 @@ local MODULES = {
   { id = 'race',   name = 'Drag strip (tree + results)', w = 260, h = 250, x = 0.285, y = 0.030, s = 1.0 },
   -- drift edition: lower, in the middle of the view; street edition: top, clear of the shift light below it
   { id = 'drift',  name = 'Drift score',        w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'drift' and 0.200 or 0.010, s = 1.0 },
+  { id = 'cutup',  name = 'Cut up score',       w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'cutup' and 0.200 or 0.010, s = 1.0 },
   { id = 'board',  name = 'Leaderboard (L)',    w = 340, h = 330, x = 0.010, y = 0.420, s = 1.0 },
 }
 
@@ -256,7 +261,12 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   dm_tickSwap = false,    -- drift: swap the left / right tick if it sounds mirrored         -- drift: points tick sound (needs drift sounds on)
   dm_tandem = true,       -- drift: tandem (points x2, x3 ... drifting next to other cars)
   dm_bestTandem = 0,      -- best banked tandem chain
-  dm_best = 0 }           -- best banked chain
+  dm_best = 0,            -- best banked chain
+  cu_enabled = false,     -- cut up mode (on by default in elite_hud_cutup)
+  cu_sounds = false,      -- cut up sounds (from the driftsounds folder)
+  cu_volume = 0.25,
+  cu_tick = true,         -- cut up: tick sound while driving oncoming
+  cu_best = 0 }           -- best cut up run
 for _, m in ipairs(MODULES) do
   defaults['on_' .. m.id] = true
   defaults['x_' .. m.id]  = m.x
@@ -276,7 +286,11 @@ if FORCE_DRIFT then
   defaults.streakSounds, defaults.raceWinSounds = false, false
   defaults.dm_sounds = true
 end
-local S = ac.storage(defaults, FORCE_DRIFT and 'driftsrv_' or nil)
+-- cut up server: cut up mode on, and its own set of saved settings ('cutupsrv_' keys)
+if HUD_EDITION == 'cutup' and not FORCE_DRIFT then
+  defaults.cu_enabled, defaults.cu_sounds = true, true
+end
+local S = ac.storage(defaults, FORCE_DRIFT and 'driftsrv_' or (HUD_EDITION == 'cutup' and 'cutupsrv_' or nil))
 local function driftOn() return FORCE_DRIFT or S.dm_enabled == true end
 
 -- players who joined before this version get the new RPM size and shorter perfect zone
@@ -303,7 +317,7 @@ S.layoutVer = LAYOUT_VERSION
 
 local function theme() return THEME_BY_ID[S.theme] or THEMES[1] end
 local STREAK_PRELOAD_PENDING = S.streakSounds
-local DRIFT_PRELOAD_PENDING = S.dm_sounds
+local DRIFT_PRELOAD_PENDING = S.dm_sounds or S.cu_sounds
 local PB_PRELOAD_PENDING = S.pbSound
 
 ---------------------------------------------------------------------------
@@ -411,6 +425,7 @@ local soundLog = { 'No streak sound played yet' }   -- shown in settings, one en
 local pendingCheck = nil       -- { t = seconds left, ev = audio event } to report if it is really playing
 
 local DK = {}   -- drift / leaderboard tuning numbers (kept in one table: Lua allows 200 locals per script)
+function DK.cutupOn() return not FORCE_DRIFT and S.cu_enabled == true and S.dm_enabled ~= true end
 
 -- never show where files are hosted: any web address becomes just the file name
 function DK.hideUrls(str)
@@ -837,7 +852,7 @@ local function lbUpdate(dt)
 end
 
 local PB_FX_TIME = 3.0            -- seconds NEW PB shakes and glows
-local pbFx = { quarter = 0, drift = 0 }
+local pbFx = { quarter = 0, drift = 0, cutup = 0 }
 
 local function setResult(row, time, trapKmh, slopePct)
   for id, res in pairs(T.results) do
@@ -1263,8 +1278,10 @@ end
 tickHooks.preload = function () for _, f in pairs(DRIFT_TICK_LOOPS) do tickPlayer(f) end end
 
 -- called every frame: which loop should be playing right now (nil = none)
-local function updateTickLoop(drifting)
+local function updateTickLoop(drifting, oncoming)
   local want = nil
+  local vol = S.dm_volume
+  if oncoming and S.cu_sounds and S.cu_tick then want, vol = DRIFT_TICK_LOOPS.mid, S.cu_volume end
   if drifting then   -- widest angle reached on each side (shown in J, to check the side ticks)
     if drift.side > 0 then tickLoop.maxL = math.max(tickLoop.maxL, drift.angle)
     else tickLoop.maxR = math.max(tickLoop.maxR, drift.angle) end
@@ -1285,10 +1302,10 @@ local function updateTickLoop(drifting)
     if old then pcall(old.stop) end
     tickLoop.cur = want
     local new = want and tickPlayer(want)
-    if new then pcall(new.start, S.dm_volume) end
+    if new then pcall(new.start, vol) end
   elseif want then
     local p = tickPlayer(want)
-    if p then pcall(p.volume, S.dm_volume) end
+    if p then pcall(p.volume, vol) end
   end
 end
 
@@ -1724,7 +1741,7 @@ end
 
 local function updateDrift(car, dt)
   drift.popT = math.max(0, drift.popT - dt)
-  if not driftOn() then resetChain(); updateTickLoop(false); return end
+  if not driftOn() then resetChain(); if not DK.cutupOn() then updateTickLoop(false) end; return end
   -- replays and pause: nothing counts, no sounds (the chain carries on when you're back)
   local sim = ac.getSim()
   if sim.isReplayActive or sim.isPaused then updateTickLoop(false); drift.hist = {}; return end
@@ -1778,6 +1795,13 @@ local function updateDrift(car, dt)
   else
     drift.tandemN = 1
   end
+  DK.updateBody(car)
+  updateClips(car, drifting and drift.live)
+  updateTickLoop(drifting and drift.live)
+end
+
+-- your car's body: tyre box every frame, and the outline scan once (while stopped). Drift and cut up use it.
+function DK.updateBody(car)
   local okF, fcx, fcz, fhw, fhl = pcall(DK.carFootprint, car)
   if okF and fcx then drift.cx, drift.cz, drift.halfW, drift.halfL = fcx, fcz, fhw, fhl
   else drift.cx, drift.cz = nil, nil end
@@ -1800,8 +1824,321 @@ local function updateDrift(car, dt)
       if out then drift.outline, drift.scanNote = out, nil else drift.outline, drift.scanNote = false, why end
     end
   end
-  updateClips(car, drifting and drift.live)
-  updateTickLoop(drifting and drift.live)
+end
+
+---------------------------------------------------------------------------
+-- CUT UP (traffic): off by default, on by default in elite_hud_cutup.
+-- Driving past a car (it was ahead of you, now it's behind) scores by how close your body got to it:
+--   within CU_NEAR_GAP (2.5 ft) = NEAR MISS +CU_NEAR_PTS and +1 combo, within CU_PASS_GAP (8 ft) = OVERTAKE +CU_PASS_PTS.
+-- Points are x the combo. No near miss / overtake for CU_COMBO_HOLD seconds = combo back to x1 (points stay).
+-- Driving in a lane where traffic comes towards you = ONCOMING: points every second (by speed, x combo)
+-- with the tick sound. The lanes are learned from where the AI cars drive, so it works on any map.
+-- Touching a car, or a hard crash = the whole run is gone.
+-- The gap is measured from your scanned outline to the other car's real physics collider (rays).
+---------------------------------------------------------------------------
+DK.CU_NEAR_GAP   = 0.76    -- m (2.5 ft)
+DK.CU_PASS_GAP   = 2.44    -- m (8 ft)
+DK.CU_NEAR_PTS   = 999
+DK.CU_PASS_PTS   = 200
+DK.CU_ONC_RATE   = 1.0     -- oncoming: points a second per km/h (120 km/h = 120 a second), x combo
+DK.CU_MIN_KMH    = 30      -- slower than this nothing scores
+DK.CU_COMBO_HOLD = 10      -- s
+DK.CU_RAY_H      = { 0.45, 0.85 }   -- heights above the road the gap rays are cast at
+DK.CU_LOOK       = 12      -- m centre to centre: closer cars get their gap measured
+DK.CU_CELL       = 2.5     -- m: lane map cell
+DK.CU_LEARN_T    = 0.2     -- s between lane map samples
+DK.CU_ONC_ON, DK.CU_ONC_OFF = 0.25, 0.6   -- s in / out of an oncoming lane before ONCOMING turns on / off
+DK.CU_MILESTONES = { 'Great Run!', 'Awesome Run!', 'Incredible Run!', 'Insane Run!', 'Traffic King!', 'Cut Up Legend!', 'Cut Up Legend!' }
+DK.cu = { score = 0, mult = 1, holdT = 0, clock = 0, passes = {}, lanes = {}, laneN = 0, learnT = 0, aiLast = {},
+          onc = false, oncIn = 0, oncOut = 0, near = 0, overtakes = 0, hist = {}, pop = '', popT = 0, pbDone = false }
+
+function DK.cuSound(kind)
+  if not S.cu_sounds then return end
+  playFile(DRIFT_SOUNDS[kind], S.cu_volume, 'cut up ' .. kind, 'drift_' .. kind, false, DRIFT_SOUND_SOURCE)
+end
+function DK.cuPopup(label, col, sub) local cu = DK.cu; cu.pop, cu.popCol, cu.popSub, cu.popT = label, col, sub, DK.DRIFT_POP_TIME end
+
+-- combo went up: milestones (x5, x10 ... x99) get their pop-up and rating sound, else the combo sound
+function DK.cuMultUp(before, after, headline, col, sub)
+  for i, m in ipairs(DRIFT_MILESTONES) do
+    if before < m[1] and after >= m[1] then
+      DK.cuPopup(DK.CU_MILESTONES[i], COL.green, sub)
+      if not m[3] then if S.cu_sounds then DK.cuComboSound(after) end
+      elseif S.cu_sounds then
+        if S.dm_streakCombo and STREAK_SOUNDS[m[4]] then
+          playFile(STREAK_SOUNDS[m[4]], S.cu_volume, 'cut up rating x' .. m[1], 'drift_combo', false, SOUND_SOURCE)
+        else playFile(m[3], S.cu_volume, 'cut up rating x' .. m[1], 'drift_combo', false, DRIFT_SOUND_SOURCE) end
+      end
+      return
+    end
+  end
+  DK.cuPopup(headline, col, sub)
+  if after > before and S.cu_sounds then DK.cuComboSound(after) end
+end
+function DK.cuComboSound(mult)
+  if mult < 2 then return end
+  local file
+  for lvl = math.min(mult, 10), 2, -1 do if DRIFT_COMBO_SOUNDS[lvl] then file = DRIFT_COMBO_SOUNDS[lvl]; break end end
+  playFile(file, S.cu_volume, 'cut up combo x' .. mult, 'drift_combo', false, DRIFT_SOUND_SOURCE)
+end
+
+-- best run: saved as it grows; NEW PB once a run when it beats an earlier best
+function DK.cuSaveBest()
+  local cu = DK.cu
+  local prev = S.cu_best or 0
+  if cu.score >= prev + 1 then
+    S.cu_best = math.floor(cu.score)
+    if prev > 0 and not cu.pbDone then
+      cu.pbDone = true
+      if S.pbSound then playFile(NEW_PB_SOUND, S.cu_volume, 'new cut up PB', 'pb', false, DRIFT_SOUND_SOURCE) end
+      pbFx.cutup = PB_FX_TIME
+    end
+  end
+end
+
+function DK.cuResetRun()
+  local cu = DK.cu
+  DK.cuSaveBest()
+  cu.score, cu.mult, cu.holdT, cu.near, cu.overtakes, cu.pbDone = 0, 1, 0, 0, 0, false
+  cu.passes = {}
+end
+
+function DK.cuLose(label)
+  local cu = DK.cu
+  if cu.score >= 1 then
+    DK.cuPopup(label, COL.red, '-' .. fmtInt(cu.score))
+    DK.cuSound('whack')
+  end
+  DK.cuResetRun()
+end
+
+-- smallest gap (m) from your body to car i's physics collider, nil if nothing is within CU_PASS_GAP.
+-- Rays go straight out from your outline: both sides along the length, front and back across the
+-- width, and the four corners at 45 degrees.
+function DK.cuGap(car, i)
+  local l = car.look
+  local ll = math.sqrt(l.x * l.x + l.z * l.z)
+  if ll < 1e-6 then return nil end
+  local fx, fz = l.x / ll, l.z / ll
+  local rx, rz = -fz, fx
+  local cx, cz = drift.cx or car.position.x, drift.cz or car.position.z
+  local cy = drift.cy or (car.position.y - 0.3)
+  local out = drift.outline or nil
+  local hw, hl = drift.halfW, drift.halfL
+  local function sideAt(f, sgn)
+    if out then
+      local v = DK.profileAt(sgn > 0 and out.right or out.left, 1, f)
+      if v then return math.abs(v) end
+    end
+    return hw
+  end
+  local function endAt(sv, sgn)
+    if out then
+      local v = DK.profileAt(sgn > 0 and out.front or out.back, 2, sv)
+      if v then return math.abs(v) end
+    end
+    return hl
+  end
+  local L = DK.CU_PASS_GAP + 0.3
+  local best = math.huge
+  local function ray(pf, ps, df, ds)
+    local dl = math.sqrt(df * df + ds * ds)
+    df, ds = df / dl, ds / dl
+    for _, h in ipairs(DK.CU_RAY_H) do
+      local o = vec3(cx + fx * pf + rx * ps - (fx * df + rx * ds) * 0.03, cy + h, cz + fz * pf + rz * ps - (fz * df + rz * ds) * 0.03)
+      local d = render.createRay(o, vec3(fx * df + rx * ds, 0, fz * df + rz * ds), L):carCollider(i)
+      if d and d >= 0 then best = math.min(best, d - 0.03) end
+    end
+  end
+  local f0, f1 = -hl + 0.25, hl - 0.25
+  local n = math.max(2, math.floor((f1 - f0) / 0.5))
+  for k = 0, n do
+    local f = f0 + (f1 - f0) * k / n
+    ray(f, sideAt(f, 1), 0, 1)
+    ray(f, -sideAt(f, -1), 0, -1)
+  end
+  for _, sv in ipairs({ -hw * 0.6, 0, hw * 0.6 }) do
+    ray(endAt(sv, 1), sv, 1, 0)
+    ray(-endAt(sv, -1), sv, -1, 0)
+  end
+  local cf, cs = hl - 0.35, hw - 0.25
+  ray(cf, cs, 1, 1); ray(cf, -cs, 1, -1); ray(-cf, cs, -1, 1); ray(-cf, -cs, -1, -1)
+  if best <= DK.CU_PASS_GAP then return math.max(0, best) end
+  return nil
+end
+
+-- lane map: which way the AI cars drive through each 2.5 m cell
+function DK.cuCell(x, z)
+  return (math.floor(x / DK.CU_CELL) + 50000) * 100000 + (math.floor(z / DK.CU_CELL) + 50000)
+end
+function DK.cuLearn(dt, me)
+  local cu = DK.cu
+  cu.learnT = cu.learnT + dt
+  if cu.learnT < DK.CU_LEARN_T then return end
+  cu.learnT = 0
+  local okS, sim = pcall(ac.getSim)
+  local count = okS and sim and sim.carsCount or 1
+  for i = 1, count - 1 do
+    local c = ac.getCar(i)
+    if c and c.isConnected ~= false and c.position and c.velocity and (c.speedKmh or 0) > 15 then
+      local p = c.position
+      local last = cu.aiLast[i]
+      cu.aiLast[i] = { x = p.x, z = p.z }
+      local dx, dz = p.x - me.x, p.z - me.z
+      local jumped = last and ((p.x - last.x) ^ 2 + (p.z - last.z) ^ 2 > 900)
+      if not jumped and dx * dx + dz * dz < 250000 then
+        local v = c.velocity
+        local vl = math.sqrt(v.x * v.x + v.z * v.z)
+        if vl > 1 then
+          -- every metre along the stretch it drove since the last sample, so each cell it crossed counts
+          local sx, sz = last and last.x or p.x, last and last.z or p.z
+          local seg = math.sqrt((p.x - sx) ^ 2 + (p.z - sz) ^ 2)
+          local steps = math.max(1, math.ceil(seg))
+          for k = 1, steps do
+            local t = k / steps
+            local key = DK.cuCell(sx + (p.x - sx) * t, sz + (p.z - sz) * t)
+            local cell = cu.lanes[key]
+            if not cell then
+              if cu.laneN > 80000 then cu.lanes, cu.laneN = {}, 0 end
+              cell = { x = 0, z = 0, n = 0 }
+              cu.lanes[key] = cell
+              cu.laneN = cu.laneN + 1
+            end
+            cell.x, cell.z, cell.n = cell.x + v.x / vl, cell.z + v.z / vl, cell.n + 1
+          end
+        end
+      end
+    end
+  end
+end
+-- the lane you're in: 1 = traffic goes your way, -1 = traffic comes towards you, nil = not learned
+function DK.cuLaneDir(car)
+  local cu = DK.cu
+  local v = car.velocity
+  local vl = math.sqrt(v.x * v.x + v.z * v.z)
+  if vl < 1 then return nil end
+  local cell = cu.lanes[DK.cuCell(drift.cx or car.position.x, drift.cz or car.position.z)]
+  if not cell or cell.n < 2 then return nil end
+  local cl = math.sqrt(cell.x * cell.x + cell.z * cell.z)
+  if cl / cell.n < 0.7 then return nil end         -- mixed directions here (lane edge): don't decide
+  local d = (v.x * cell.x + v.z * cell.z) / (vl * cl)
+  if d < -0.6 then return -1 elseif d > 0.6 then return 1 end
+  return nil
+end
+
+function DK.cuFinishPass(i, st, car)
+  local cu = DK.cu
+  cu.passes[i] = nil
+  local c = ac.getCar(i)
+  if not c or not c.position then return end
+  local l = car.look
+  local f1 = (c.position.x - car.position.x) * l.x + (c.position.z - car.position.z) * l.z
+  local passed = st.f0 > 0 and f1 < 0
+  cu.lastPass = { gap = st.dmin, passed = passed }
+  if not passed or (car.speedKmh or 0) < DK.CU_MIN_KMH then return end
+  local before = cu.mult
+  if st.dmin <= DK.CU_NEAR_GAP then
+    local pts = DK.CU_NEAR_PTS * cu.mult
+    cu.score, cu.near, cu.holdT = cu.score + pts, cu.near + 1, 0
+    cu.mult = math.min(DK.DRIFT_MAX_MULT, cu.mult + 1)
+    cu.lastPass.what = 'NEAR MISS'
+    DK.cuSound('perfect')
+    DK.cuMultUp(before, cu.mult, 'NEAR MISS!', COL.green, '+' .. fmtInt(pts) .. '  ·  Combo x' .. cu.mult)
+  else
+    local pts = DK.CU_PASS_PTS * cu.mult
+    cu.score, cu.overtakes, cu.holdT = cu.score + pts, cu.overtakes + 1, 0
+    cu.lastPass.what = 'OVERTAKE'
+    DK.cuSound('clip')
+    DK.cuPopup('OVERTAKE', COL.run, '+' .. fmtInt(pts))
+  end
+  DK.cuSaveBest()
+end
+
+function DK.updateCutup(car, dt)
+  local cu = DK.cu
+  cu.popT = math.max(0, cu.popT - dt)
+  if not DK.cutupOn() then
+    if cu.score > 0 or cu.onc then DK.cuResetRun(); cu.onc = false end
+    return
+  end
+  local sim = ac.getSim()
+  if sim.isReplayActive or sim.isPaused then updateTickLoop(false, false); cu.hist = {}; return end
+  cu.clock = cu.clock + dt
+  local kmh = car.speedKmh or 0
+  local pos = car.position
+  DK.updateBody(car)
+  pcall(DK.cuLearn, dt, pos)
+
+  -- crash / touch / teleport
+  local h = cu.hist
+  h[#h + 1] = { t = cu.clock, v = kmh }
+  while #h > 1 and cu.clock - h[1].t > DK.CRASH_WINDOW do table.remove(h, 1) end
+  local crashed = h[1].v - kmh > DK.CRASH_KMH
+  local teleport = cu.lastPos and (pos.x - cu.lastPos.x) ^ 2 + (pos.z - cu.lastPos.z) ^ 2 > 25
+  cu.lastPos = { x = pos.x, z = pos.z }
+  if teleport then cu.hist = { { t = cu.clock, v = kmh } }; DK.cuResetRun(); cu.onc = false end
+  local okS, s2 = pcall(ac.getSim)
+  local count = okS and s2 and s2.carsCount or 1
+  local touched = (car.collidedWith or -1) > 0
+  for i = 1, count - 1 do
+    local c = ac.getCar(i)
+    if c and c.collidedWith == 0 then touched = true end
+  end
+  if touched and not teleport then
+    if not cu.touching then
+      cu.touching = true
+      if cu.score >= 1 then DK.cuLose('TOUCHED!') else DK.cuSound('whack'); DK.cuResetRun() end
+    end
+  else cu.touching = false end
+  if crashed and not teleport and not touched then
+    if cu.score >= 1 then DK.cuLose('CRASHED!') elseif kmh > 1 then DK.cuSound('whack') end
+  end
+
+  -- passes
+  cu.closest = nil
+  for i = 1, count - 1 do
+    local c = ac.getCar(i)
+    local st = cu.passes[i]
+    local gap
+    if c and c.position and c.isConnected ~= false then
+      local dx, dz = c.position.x - pos.x, c.position.z - pos.z
+      if dx * dx + dz * dz < DK.CU_LOOK * DK.CU_LOOK then
+        local okG, g = pcall(DK.cuGap, car, i)
+        if okG then gap = g else cu.gapErr = shortErr(g) end
+      end
+    end
+    if gap then
+      cu.closest = math.min(cu.closest or math.huge, gap)
+      if not st then
+        local l = car.look
+        st = { dmin = gap, f0 = (c.position.x - pos.x) * l.x + (c.position.z - pos.z) * l.z, seen = cu.clock }
+        cu.passes[i] = st
+      end
+      st.dmin, st.seen = math.min(st.dmin, gap), cu.clock
+      if touched then st.touched = true end
+    elseif st and cu.clock - st.seen > 0.25 then
+      if st.touched then cu.passes[i] = nil else DK.cuFinishPass(i, st, car) end
+    end
+  end
+
+  -- oncoming
+  local lane = 1
+  if kmh > DK.CU_MIN_KMH then lane = DK.cuLaneDir(car) end
+  if lane == -1 then cu.oncIn, cu.oncOut = cu.oncIn + dt, 0
+  elseif lane == 1 then cu.oncIn, cu.oncOut = 0, cu.oncOut + dt
+  else cu.oncOut = cu.oncOut + dt * 0.5 end            -- lane not learned here: keep it a little longer
+  if not cu.onc and cu.oncIn >= DK.CU_ONC_ON then cu.onc = true end
+  if cu.onc and (cu.oncOut >= DK.CU_ONC_OFF or kmh <= DK.CU_MIN_KMH) then cu.onc = false end
+  cu.laneNow = lane
+  if cu.onc then
+    cu.score = cu.score + kmh * DK.CU_ONC_RATE * cu.mult * dt
+    cu.saveT = (cu.saveT or 0) + dt
+    if cu.saveT > 1 then cu.saveT = 0; DK.cuSaveBest() end
+  elseif cu.mult > 1 then
+    cu.holdT = cu.holdT + dt
+    if cu.holdT >= DK.CU_COMBO_HOLD then cu.mult, cu.holdT = 1, 0 end
+  end
+  updateTickLoop(false, cu.onc)
 end
 
 local draw = {}
@@ -2124,9 +2461,13 @@ function draw.drift(o, k, _, editing)
     text('TANDEM Active x' .. tn, 22 * k, vec2(cx, o.y - 12 * k), fade(th.accent, pulse), 0.5, th.glow and fade(th.accent, pulse))
   end
 
-  -- pop-up, same look as "Perfect SHIFT!" / "Streak x3": pops in big, settles, fades out
   local popT, popCol, popText, popSub = drift.popT, drift.popCol, drift.pop, drift.popSub
   if editing and popT <= 0 then popT, popCol, popText, popSub = DK.DRIFT_POP_TIME * 0.5, COL.green, 'Perfect CLIP!', 'Combo x3' end
+  DK.drawPop(cx, o, k, th, popT, popCol, popText, popSub)
+end
+
+-- pop-up, same look as "Perfect SHIFT!" / "Streak x3": pops in big, settles, fades out
+function DK.drawPop(cx, o, k, th, popT, popCol, popText, popSub)
   if popT > 0 and popCol then
     local pa = clamp(popT / 0.4, 0, 1)
     local age = DK.DRIFT_POP_TIME - popT
@@ -2143,6 +2484,47 @@ function draw.drift(o, k, _, editing)
       text(popSub, ssize, sp, fade(th.text, pa), 0.5, th.glow and fade(th.glow, pa))
     end
   end
+end
+
+-- Cut up score: run points, combo (line = time left before it drops), ONCOMING above, best below
+function draw.cutup(o, k, _, editing)
+  local th = theme()
+  local cu = DK.cu
+  local cx = o.x + 180 * k
+  local score = editing and cu.score < 1 and 24860 or cu.score
+  local mult = editing and cu.mult < 2 and 4 or cu.mult
+  local live = score >= 1 or editing
+  local ptsCol = live and th.text or fade(th.text, 0.45)
+  text(fmtInt(score), 46 * k, vec2(cx + 2 * k, o.y + 30 * k), rgbm(0, 0, 0, 0.6), 0.5)
+  text(fmtInt(score), 46 * k, vec2(cx, o.y + 28 * k), ptsCol, 0.5, live and th.glow or nil)
+  local bw, bh = 70 * k, 26 * k
+  local b1 = vec2(cx - bw * 0.5, o.y + 54 * k)
+  D.rectF(b1, vec2(b1.x + bw, b1.y + bh), mult > 1 and COL.run or rgbm(0.35, 0.35, 0.4, 0.9), 5 * k)
+  text('x' .. mult, 22 * k, vec2(cx, b1.y + bh * 0.5), rgbm(0.06, 0.05, 0.03, 1), 0.5)
+  local left = editing and 0.6 or (mult > 1 and 1 - cu.holdT / DK.CU_COMBO_HOLD or 0)
+  if left > 0.01 then D.rectF(vec2(b1.x, b1.y + bh + 2 * k), vec2(b1.x + bw * clamp(left, 0, 1), b1.y + bh + 5 * k), COL.run, 1 * k) end
+  local x1, x2 = o.x + 30 * k, o.x + 330 * k
+  ui.pushDWriteFont(DT_FONT_BOLD)
+  local fs = 14 * k
+  ui.dwriteDrawText(string.format('NEAR MISS %d  ·  OVERTAKE %d', editing and 3 or cu.near, editing and 7 or cu.overtakes), fs,
+    vec2(x1, o.y + 102 * k), A(th.unit))
+  local fxT = pbFx.cutup
+  if fxT <= 0 then
+    local best = 'BEST  ' .. fmtInt(S.cu_best or 0)
+    ui.dwriteDrawText(best, fs, vec2(x2 - ui.measureDWriteText(best, fs).x, o.y + 102 * k), A(th.unit))
+  end
+  ui.popDWriteFont()
+  if fxT > 0 then
+    local sx, ga = pbShake(fxT, k)
+    text('NEW PB  ' .. fmtInt(S.cu_best or 0), 18 * k, vec2(x2 + sx, o.y + 111 * k), fade(COL.green, ga), 1, fade(COL.green, ga))
+  end
+  if cu.onc or editing then
+    local pulse = 0.75 + 0.25 * math.sin(os.clock() * 6)
+    text('ONCOMING', 26 * k, vec2(cx, o.y - 12 * k), fade(COL.red, pulse), 0.5, th.glow and fade(COL.red, pulse))
+  end
+  local popT, popCol, popText, popSub = cu.popT, cu.popCol, cu.pop, cu.popSub
+  if editing and popT <= 0 then popT, popCol, popText, popSub = DK.DRIFT_POP_TIME * 0.5, COL.green, 'NEAR MISS!', '+999  ·  Combo x4' end
+  DK.drawPop(cx, o, k, th, popT, popCol, popText, popSub)
 end
 
 -- Leaderboard: top 10 for your car, your own rank underneath
@@ -2379,6 +2761,7 @@ function DK.moduleW(m) return (m.id == 'board' and DK.boardView() == 'drift') an
 local function moduleShown(m)
   if not S['on_' .. m.id] then return false end
   if m.id == 'drift' then return driftOn() end
+  if m.id == 'cutup' then return DK.cutupOn() end
   if m.id == 'board' then return LB.url ~= '' and (LB.open ~= nil or editMode) end
   return true
 end
@@ -3307,6 +3690,7 @@ local function settingsUI()
     ui.text('Settings here are saved apart from other servers.')
   elseif ui.checkbox('Drift mode (score, multiplier, clip combos)', S.dm_enabled) then
     S.dm_enabled = not S.dm_enabled
+    if S.dm_enabled then S.cu_enabled = false end
   end
   if ui.checkbox('Drift sounds', S.dm_sounds) then
     S.dm_sounds = not S.dm_sounds
@@ -3372,6 +3756,37 @@ local function settingsUI()
   end
   if drift.findRes then ui.textWrapped(drift.findRes) end
   if ui.button('Reset best chain') then S.dm_best, S.dm_bestTandem = 0, 0 end
+  ui.separator()
+
+  ui.text('Cut up mode (traffic)')
+  if FORCE_DRIFT then
+    ui.text('Not on the drift server.')
+  else
+    if HUD_EDITION == 'cutup' then ui.text('Cut up server: settings saved apart from other servers.') end
+    if ui.checkbox('Cut up mode (near miss +999, overtake +200, oncoming)', S.cu_enabled) then
+      S.cu_enabled = not S.cu_enabled
+      if S.cu_enabled then S.dm_enabled = false; preloadDriftSounds() end
+    end
+    if ui.checkbox('Cut up sounds', S.cu_sounds) then
+      S.cu_sounds = not S.cu_sounds
+      if S.cu_sounds then preloadDriftSounds() end
+    end
+    ui.sameLine(210)
+    if ui.checkbox('Oncoming tick sound', S.cu_tick) then S.cu_tick = not S.cu_tick end
+    local cv, cc = ui.slider('##cutupVol', S.cu_volume * 100, 0, 100, 'Cut up volume: %.0f%%')
+    if cc then S.cu_volume = cv / 100 end
+    local cu = DK.cu
+    local laneTxt = cu.laneNow == -1 and 'oncoming lane' or (cu.laneNow == 1 and 'your way' or 'not learned here yet')
+    ui.text(string.format('Lane: %s%s', laneTxt, cu.onc and '  (ONCOMING)' or ''))
+    ui.text(string.format('Lane map: %d spots learned from AI traffic', cu.laneN))
+    ui.text(cu.closest and string.format('Closest car now: %.2f m', cu.closest) or 'Closest car now: none within 8 ft')
+    if cu.gapErr then ui.text('Gap check failed (CSP too old?): ' .. tostring(cu.gapErr):sub(1, 28)) end
+    if cu.lastPass then
+      ui.text(string.format('Last pass: %.2f m, %s', cu.lastPass.gap,
+        cu.lastPass.what or (cu.lastPass.passed and 'too slow' or 'you did not get past it')))
+    end
+    if ui.button('Reset best run') then S.cu_best = 0 end
+  end
   ui.separator()
 
   ui.text('Theme: ' .. theme().name)
@@ -3642,12 +4057,15 @@ function script.update(dt)
   updateBoostFx(car, dt)
   pcall(updateRace, dt)
   pbFx.quarter, pbFx.drift = math.max(0, pbFx.quarter - dt), math.max(0, pbFx.drift - dt)
+  pbFx.cutup = math.max(0, pbFx.cutup - dt)
   pcall(lbUpdate, dt)
   pcall(updateDriftTest, dt)
   local okWs, errWs = pcall(WSYNC.update, dt)
   if not okWs and not loggedErr.wsync then loggedErr.wsync = true; ac.log('MkElite HUD: walking sync failed: ' .. tostring(errWs)) end
   local okDrift, errDrift = pcall(updateDrift, car, dt)
   if not okDrift and not loggedErr.drift then loggedErr.drift = true; ac.log('MkElite HUD: drift failed: ' .. tostring(errDrift)) end
+  local okCu, errCu = pcall(DK.updateCutup, car, dt)
+  if not okCu and not loggedErr.cutup then loggedErr.cutup = true; ac.log('MkElite HUD: cut up failed: ' .. tostring(errCu)) end
   gasSmooth = gasSmooth + ((car.gas or 0) - gasSmooth) * math.min(1, dt * 10)   -- ~0.1 s smoothing
   if (car.gas or 0) < STREAK_OFF_GAS then
     streak.offGas = streak.offGas + dt
@@ -3713,7 +4131,7 @@ function DK.ring(x, y, z, r, col)
   end
 end
 function DK.drawClipDebug()
-  if not S.dm_debug or not driftOn() then return end
+  if not S.dm_debug or not (driftOn() or DK.cutupOn()) then return end
   local car = ac.getCar(0)
   if not car then return end
   local l = car.look
@@ -3821,6 +4239,8 @@ if rawget(_G, '__MKHUD_TEST') then
   H.defaults = defaults
   H.drift = drift
   H.driftOn = driftOn
+  H.cu = DK.cu
+  H.DK = DK
   H.forceDrift = FORCE_DRIFT
   H.clipGap = clipGap
   H.fmtInt = fmtInt
