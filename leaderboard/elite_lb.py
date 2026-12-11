@@ -84,6 +84,11 @@ def connect(path):
         created INTEGER NOT NULL
       );
     ''')
+    # which server a record came from (added later: older records have '')
+    if 'server' not in [r[1] for r in db.execute('PRAGMA table_info(records)')]:
+        db.execute("ALTER TABLE records ADD COLUMN server TEXT NOT NULL DEFAULT ''")
+        db.commit()
+    db.execute('CREATE INDEX IF NOT EXISTS records_board_server ON records (board, server, value)')
     return db
 
 
@@ -139,11 +144,20 @@ class Verifier:
             self.cache[url] = (time.time(), found)
         return found
 
-    def check(self, name, car):
+    def find(self, name, car=None):
+        """The server this player is connected to (with this car, if given), '' if verification is off,
+        None if they're on none of them."""
         if not self.urls:
-            return True
-        key = (name.strip().lower(), car)
-        return any(key in self.players(u) for u in self.urls)
+            return ''
+        n = name.strip().lower()
+        for u in self.urls:
+            for pn, model in self.players(u):
+                if pn == n and (car is None or model == car):
+                    return u
+        return None
+
+    def check(self, name, car):
+        return self.find(name, car) is not None
 
 
 def log(msg):
@@ -206,7 +220,8 @@ class Service:
                 return 429, {'ok': False, 'error': 'too fast'}
             self.last_submit[key] = now
 
-        if not self.verifier.check(name, car):
+        server = self.verifier.find(name, car)
+        if server is None:
             return 403, {'ok': False, 'error': 'not connected to the server with this car'}
 
         db = connect(self.db_path)
@@ -218,11 +233,11 @@ class Service:
             car_name = clean_name(d.get('carName') or car, 64)
             track = clean_name(d.get('track'), 64)
             if row is None:
-                db.execute('INSERT INTO records (board, car, car_name, player_id, player_name, value, extra, track, created) '
-                           'VALUES (?,?,?,?,?,?,?,?,?)', (board, car, car_name, pid, name, value, extra, track, int(time.time())))
+                db.execute('INSERT INTO records (board, car, car_name, player_id, player_name, value, extra, track, created, server) '
+                           'VALUES (?,?,?,?,?,?,?,?,?,?)', (board, car, car_name, pid, name, value, extra, track, int(time.time()), server))
             elif improved:
-                db.execute('UPDATE records SET value=?, extra=?, player_name=?, car_name=?, track=?, created=? WHERE id=?',
-                           (value, extra, name, car_name, track, int(time.time()), row['id']))
+                db.execute('UPDATE records SET value=?, extra=?, player_name=?, car_name=?, track=?, created=?, server=? WHERE id=?',
+                           (value, extra, name, car_name, track, int(time.time()), server, row['id']))
             else:
                 db.execute('UPDATE records SET player_name=? WHERE id=?', (name, row['id']))
             db.commit()
@@ -236,6 +251,8 @@ class Service:
             db.close()
 
     def top(self, q):
+        if (q.get('scope') or [''])[0] == 'server':
+            return self.top_server(q)
         board = (q.get('board') or [''])[0]
         car = (q.get('car') or [''])[0]
         if board not in BOARDS or not CAR_RE.match(car):
@@ -264,6 +281,49 @@ class Service:
             total = db.execute('SELECT COUNT(*) FROM records WHERE board=? AND car=?', (board, car)).fetchone()[0]
             car_name = rows[0]['car_name'] if rows else car
             return 200, {'ok': True, 'board': board, 'car': car, 'carName': car_name, 'rows': out, 'you': you, 'total': total}
+        finally:
+            db.close()
+
+
+    def top_server(self, q):
+        """Best records of every car on the server the asking player is on (name= finds the server)."""
+        board = (q.get('board') or [''])[0]
+        if board not in BOARDS:
+            return 400, {'ok': False, 'error': 'bad board or car'}
+        try:
+            limit = max(1, min(50, int((q.get('limit') or ['10'])[0])))
+        except ValueError:
+            limit = 10
+        pid = clean_name((q.get('player') or [''])[0], 64)
+        name = clean_name((q.get('name') or [''])[0])
+        server = self.verifier.find(name) if name else None
+        if server is None and self.verifier.urls:
+            return 200, {'ok': True, 'board': board, 'scope': 'server', 'rows': [], 'you': None, 'total': 0,
+                         'note': 'not on a known server'}
+        where, args = 'board=?', [board]
+        if server:                                  # '' = verification off: the whole board
+            where, args = 'board=? AND server=?', [board, server]
+        db = connect(self.db_path)
+        try:
+            rows = db.execute(f'SELECT player_id, player_name, value, extra, created, car_name, car FROM records '
+                              f'WHERE {where} ORDER BY value {order_sql(board)}, created ASC LIMIT ?', args + [limit]).fetchall()
+            out, rank, prev = [], 0, None
+            for i, r in enumerate(rows):
+                if r['value'] != prev:
+                    rank, prev = i + 1, r['value']
+                out.append({'rank': rank, 'name': r['player_name'], 'value': r['value'], 'extra': r['extra'],
+                            'date': r['created'], 'carName': r['car_name'] or r['car'],
+                            'you': bool(pid) and r['player_id'] == pid})
+            you = None
+            if pid:
+                mine = db.execute(f'SELECT value, extra, car_name FROM records WHERE {where} AND player_id=? '
+                                  f'ORDER BY value {order_sql(board)} LIMIT 1', args + [pid]).fetchone()
+                if mine:
+                    op = '<' if LOWER_IS_BETTER[board] else '>'
+                    better_n = db.execute(f'SELECT COUNT(*) FROM records WHERE {where} AND value {op} ?', args + [mine['value']]).fetchone()[0]
+                    you = {'rank': better_n + 1, 'value': mine['value'], 'extra': mine['extra'], 'carName': mine['car_name']}
+            total = db.execute(f'SELECT COUNT(*) FROM records WHERE {where}', args).fetchone()[0]
+            return 200, {'ok': True, 'board': board, 'scope': 'server', 'rows': out, 'you': you, 'total': total}
         finally:
             db.close()
 

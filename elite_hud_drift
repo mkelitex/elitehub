@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-11.3'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-11.4'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -782,23 +782,49 @@ local function lbError(err, status, data)
   return 'HTTP ' .. tostring(status)
 end
 
-local function lbFetch(board)
+-- one list: the best for the car you're in, or (all = true) the best of every car on this server
+local function lbFetch(board, all)
   local id = lbId()
   if id.car == '' then return end
-  lbRequest('GET', string.format('/top?board=%s&car=%s&limit=10&player=%s', board, urlenc(id.car), urlenc(id.pid)), nil,
+  local key = board .. (all and '@server' or '')
+  local path = all and string.format('/top?board=%s&scope=server&limit=10&player=%s&name=%s', board, urlenc(id.pid), urlenc(id.name))
+    or string.format('/top?board=%s&car=%s&limit=10&player=%s', board, urlenc(id.car), urlenc(id.pid))
+  lbRequest('GET', path, nil,
     function (err, status, data)
       -- each list has its own status, so one list failing doesn't blank the other
       LB.boardStatus = LB.boardStatus or {}
-      if data and data.ok then
-        LB.data[board] = data
-        if data.you then LB.known[board] = data.you.value end
-        LB.status, LB.boardStatus[board] = '', nil
+      if data and data.ok and (not all or data.scope == 'server') then
+        LB.data[key] = data
+        if data.you and not all then LB.known[board] = data.you.value end
+        LB.status, LB.boardStatus[key] = '', nil
+      elseif data and data.ok then         -- an older service answered with its per-car list
+        LB.boardStatus[key] = 'Server needs the leaderboard update'
       else
         local e = lbError(err, status, data)
-        if (board == 'tandem' or board == 'cutup') and e == 'bad board or car' then e = 'Server needs the leaderboard update' end
-        if status and status >= 400 and status < 500 then LB.boardStatus[board] = e else LB.status = e end
+        if (all or board == 'tandem' or board == 'cutup') and e == 'bad board or car' then e = 'Server needs the leaderboard update' end
+        if status and status >= 400 and status < 500 then LB.boardStatus[key] = e else LB.status = e end
       end
     end)
+end
+
+-- what each press of L shows: lists side by side; all = every car on this server (player, car, result)
+DK.LB_VIEWS = {
+  drag     = { { board = 'drag', title = 'DRAG  ·  1/4 MILE' } },
+  dragAll  = { all = true, { board = 'drag', title = 'DRAG  ·  SERVER BEST' } },
+  drift    = { { board = 'drift', title = 'DRIFT' }, { board = 'tandem', title = 'TANDEM DRIFT' } },
+  driftAll = { all = true, { board = 'drift', title = 'DRIFT  ·  SERVER BEST' }, { board = 'tandem', title = 'TANDEM  ·  SERVER BEST' } },
+  cutupAll = { all = true, { board = 'cutup', title = 'CUT UP  ·  SERVER BEST' } },
+}
+DK.LB_COL_W, DK.LB_COL_W_ALL = 340, 480
+function DK.lbOrder()
+  if FORCE_DRIFT then return { 'drift', 'driftAll' } end
+  if DK.cutupOn() then return { 'cutupAll', 'dragAll' } end
+  if S.dm_enabled then return { 'drag', 'dragAll', 'drift', 'driftAll' } end
+  return { 'drag', 'dragAll' }
+end
+function DK.lbViewHas(view, board)
+  for _, c in ipairs(DK.LB_VIEWS[view] or {}) do if c.board == board then return true end end
+  return false
 end
 
 -- sends a result if it beats what the server already has for you in this car
@@ -814,18 +840,20 @@ local function lbSubmit(board, value, extra, duration)
       if data and data.ok then
         LB.known[board] = data.best
         LB.status = ''
-        if LB.open == board or (LB.open == 'drift' and board == 'tandem') then LB.refresh = 0 end
+        if LB.open and DK.lbViewHas(LB.open, board) then LB.refresh = 0 end
       else
         LB.status = lbError(err, status, data)
       end
     end)
 end
 
--- L: closed -> drag -> drift (when drift mode is on) -> closed; drift server: closed -> drift -> closed;
--- cut up mode on: closed -> cut up -> drag -> closed
+-- L steps through DK.lbOrder() and then closes:
+--   drag: this car's best 1/4 -> the server's best (all cars) -> closed
+--   drift server: this car's drift + tandem -> the server's drift + tandem (all cars) -> closed
+--   cut up: the server's best runs (all cars) -> the server's best 1/4 -> closed
 local function lbCycle()
   if LB.url == '' then return end
-  local order = FORCE_DRIFT and { 'drift' } or (S.dm_enabled and { 'drag', 'drift' } or (DK.cutupOn() and { 'cutup', 'drag' } or { 'drag' }))
+  local order = DK.lbOrder()
   local nxt = nil
   if LB.open == nil then nxt = order[1]
   else
@@ -851,8 +879,8 @@ local function lbUpdate(dt)
     LB.refresh = LB.refresh - dt
     if LB.refresh <= 0 then
       LB.refresh = DK.LB_REFRESH
-      lbFetch(LB.open)
-      if LB.open == 'drift' then lbFetch('tandem') end
+      local v = DK.LB_VIEWS[LB.open]
+      for _, c in ipairs(v or {}) do lbFetch(c.board, v.all) end
     end
   end
   lbPump(dt)
@@ -2603,23 +2631,29 @@ function draw.cutup(o, k, _, editing)
   DK.drawPop(cx, o, k, th, popT, popCol, popText, popSub)
 end
 
--- Leaderboard: top 10 for your car, your own rank underneath
--- one list of the board: title, car, top 10 (your row highlighted), your rank underneath
-function DK.boardColumn(x, o, k, board, title, editing)
+-- Leaderboard: top 10 for your car (or every car on this server), your own rank underneath
+-- one list: title, car (or ALL CARS), top 10 (your row highlighted; all cars: with each car's name), your rank
+function DK.boardColumn(x, o, k, board, title, editing, all)
   local th = theme()
-  local data = LB.data[board]
-  local W = 340 * k
+  local key = board .. (all and '@server' or '')
+  local data = LB.data[key]
+  local W = (all and DK.LB_COL_W_ALL or DK.LB_COL_W) * k
   ui.dwriteDrawText(title, 20 * k, vec2(x + 14 * k, o.y + 10 * k), A(th.accent))
   local id = lbId()
-  local carName = (data and data.carName ~= '' and data.carName) or id.carName
-  ui.dwriteDrawText(tostring(carName):upper(), 13 * k, vec2(x + 14 * k, o.y + 34 * k), A(th.unit))
+  local sub = all and 'ALL CARS' or tostring((data and data.carName ~= '' and data.carName) or id.carName):upper()
+  ui.dwriteDrawText(sub, 13 * k, vec2(x + 14 * k, o.y + 34 * k), A(th.unit))
   local rows = data and data.rows or {}
   if editing and #rows == 0 then
     local v = board == 'drag' and { 10.512, 11.204, 11.876 } or (board == 'tandem' and { 355002, 277533, 120400 }
       or (board == 'cutup' and { 148220, 96410, 41876 } or { 55034, 44422, 20990 }))
-    rows = { { rank = 1, name = 'Fastest Driver', value = v[1] },
-             { rank = 2, name = id.name ~= '' and id.name or 'You', value = v[2], you = true },
-             { rank = 3, name = 'Third Place', value = v[3] } }
+    rows = { { rank = 1, name = 'Fastest Driver', value = v[1], carName = 'Nissan Skyline GT-R R34 V-Spec II' },
+             { rank = 2, name = id.name ~= '' and id.name or 'You', value = v[2], you = true, carName = id.carName },
+             { rank = 3, name = 'Third Place', value = v[3], carName = 'Toyota Supra MK4' } }
+  end
+  local function cut(str, n)
+    str = tostring(str or '')
+    if #str > n then str = str:sub(1, n):gsub('[\192-\255][\128-\191]*$', '') end
+    return str
   end
   local fs = 15 * k
   for i, r in ipairs(rows) do
@@ -2630,48 +2664,53 @@ function DK.boardColumn(x, o, k, board, title, editing)
     local rk = '#' .. tostring(r.rank)
     ui.dwriteDrawText(rk, fs, vec2(x + 46 * k - ui.measureDWriteText(rk, fs).x, y), A(col))
     local nm = tostring(r.name or '')
-    if #nm > 20 then nm = nm:sub(1, 19):gsub('[\192-\255][\128-\191]*$', '') .. '…' end
+    local maxName = all and 16 or 20
+    if #nm > maxName then nm = cut(nm, maxName - 1) .. '…' end
     ui.dwriteDrawText(nm, fs, vec2(x + 56 * k, y), A(col))
+    if all then   -- car name: first 25 characters
+      ui.dwriteDrawText(cut(r.carName, 25), 13 * k, vec2(x + 200 * k, y + 1 * k), A(r.you and COL.green or th.unit))
+    end
     local val = board == 'drag' and string.format('%.3f', r.value or 0) or fmtInt(r.value or 0)
     ui.dwriteDrawText(val, fs, vec2(x + W - 14 * k - ui.measureDWriteText(val, fs).x, y), A(col))
   end
   local foot
-  local bst = LB.status ~= '' and LB.status or (LB.boardStatus and LB.boardStatus[board])
+  local bst = LB.status ~= '' and LB.status or (LB.boardStatus and LB.boardStatus[key])
   if bst then foot = DK.hideUrls(bst)
   elseif not data and not editing then foot = 'Loading...'
-  elseif data and #data.rows == 0 then foot = 'No records for this car yet'
+  elseif data and data.note then foot = 'Join from a server to see its best'
+  elseif data and #data.rows == 0 then foot = all and 'No records on this server yet' or 'No records for this car yet'
   elseif data and data.you then
     local v = board == 'drag' and string.format('%.3f', data.you.value) or fmtInt(data.you.value)
     foot = string.format('YOU  #%d of %d  ·  %s', data.you.rank, data.total, v)
-  elseif data then foot = string.format('%d drivers  ·  no record from you yet', data.total) end
+  elseif data then foot = string.format('%d %s  ·  no record from you yet', data.total, all and 'records' or 'drivers') end
   if foot then
     ui.dwriteDrawText(foot, 13 * k, vec2(x + 14 * k, o.y + 308 * k), A(bst and COL.invalid or th.unit))
   end
 end
 
--- which lists the board shows: drag alone, or drift and tandem side by side
+-- which view the board shows (the first one of this server type while closed, for placing it)
 function DK.boardView()
-  local board = LB.open
-  if not board then board = driftOn() and 'drift' or (DK.cutupOn() and 'cutup' or 'drag') end
-  return board
+  return LB.open or DK.lbOrder()[1]
+end
+function DK.boardWidth(view)
+  local v = DK.LB_VIEWS[view] or DK.LB_VIEWS.drag
+  return #v * (v.all and DK.LB_COL_W_ALL or DK.LB_COL_W)
 end
 
--- Leaderboard: top 10 for your car; on the drift board, Drift and Tandem Drift side by side
+-- Leaderboard: the lists of the current view side by side
 function draw.board(o, k, _, editing)
   local th = theme()
   local view = DK.boardView()
-  local W, H = (view == 'drift' and 680 or 340) * k, 330 * k
+  local v = DK.LB_VIEWS[view] or DK.LB_VIEWS.drag
+  local cw = (v.all and DK.LB_COL_W_ALL or DK.LB_COL_W) * k
+  local W, H = #v * cw, 330 * k
   D.rectF(o, vec2(o.x + W, o.y + H), th.plate, 6 * k)
   D.rectF(o, vec2(o.x + W, o.y + 3 * k), th.accent, 0)
   ui.pushDWriteFont(DT_FONT_BOLD)
-  if view == 'drift' then
-    DK.boardColumn(o.x, o, k, 'drift', 'DRIFT', editing)
-    D.rectF(vec2(o.x + 340 * k, o.y + 12 * k), vec2(o.x + 341 * k, o.y + H - 12 * k), fade(th.unit, 0.35), 0)
-    DK.boardColumn(o.x + 340 * k, o, k, 'tandem', 'TANDEM DRIFT', editing)
-  elseif view == 'cutup' then
-    DK.boardColumn(o.x, o, k, 'cutup', 'CUT UP  ·  BEST RUN', editing)
-  else
-    DK.boardColumn(o.x, o, k, 'drag', 'DRAG  ·  1/4 MILE', editing)
+  for i, c in ipairs(v) do
+    local x = o.x + (i - 1) * cw
+    if i > 1 then D.rectF(vec2(x, o.y + 12 * k), vec2(x + 1 * k, o.y + H - 12 * k), fade(th.unit, 0.35), 0) end
+    DK.boardColumn(x, o, k, c.board, c.title, editing, v.all)
   end
   ui.popDWriteFont()
 end
@@ -2836,7 +2875,7 @@ end
 local drag = nil   -- { id, mode = 'move'|'size', startMouse, startX, startY, startS }
 
 local function moduleH(m) return m.id == 'drag' and dragHeight() or m.h end
-function DK.moduleW(m) return (m.id == 'board' and DK.boardView() == 'drift') and 680 or m.w end
+function DK.moduleW(m) return m.id == 'board' and DK.boardWidth(DK.boardView()) or m.w end
 local function moduleShown(m)
   if not S['on_' .. m.id] then return false end
   if m.id == 'drift' then return driftOn() end

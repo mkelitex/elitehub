@@ -45,9 +45,17 @@ LEADERBOARD_URL = 'http://YOUR.PUBLIC.IP:8095'
 Keep the quotes.
 
 In game, **L** opens the board for the car you're driving.
-On a normal server, press L again to switch from drag to drift (when drift mode is on), and once more to close it.
-On a drift server, L only opens and closes the drift board.
-With cut up mode on (on by default on the cut up server), L goes cut up -> drag -> closed.
+Each press of L shows the next list, then closes:
+
+| Server | 1st L | 2nd L | 3rd L |
+|---|---|---|---|
+| Drag | Best 1/4 mile in your car | Best 1/4 mile on this server, all cars (player, time, car) | Closed |
+| Drift | Best drift and tandem in your car | Best drift and tandem on this server, all cars | Closed |
+| Cut up | Best cut up runs on this server, all cars (player, score, car) | Best 1/4 mile on this server, all cars | Closed |
+
+On a drag server with drift mode switched on, the drift lists come after the drag ones.
+"This server" is the server you're on: each result records which server (from `VERIFY`) it came from.
+Results saved before this was added have no server, so they only appear in the per-car lists until that player sets a new best.
 
 ## Manage records
 
