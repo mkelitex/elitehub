@@ -35,8 +35,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 VERSION = 1
-BOARDS = ('drag', 'drift', 'tandem')
-LOWER_IS_BETTER = {'drag': True, 'drift': False, 'tandem': False}
+BOARDS = ('drag', 'drift', 'tandem', 'cutup')
+LOWER_IS_BETTER = {'drag': True, 'drift': False, 'tandem': False, 'cutup': False}
 
 # sanity limits: anything outside these is rejected as impossible
 DRAG_MIN_S, DRAG_MAX_S = 4.0, 60.0        # 1/4 mile time
@@ -45,6 +45,8 @@ DRIFT_MAX_PTS_PER_S = 80000.0             # HUD formula tops out at 400 km/h x f
 DRIFT_MAX_CLIP_BONUS = 250000.0           # clip bonuses on top (2,500 each, 100 clips)
 TANDEM_MAX_CARS = 8                       # tandem multiplies points by the number of cars (up to this)
 DRIFT_MAX_CHAIN_S = 900.0
+CUTUP_MAX_PTS_PER_S = 600000.0            # cut up: near misses (999 x99 combo) several a second + oncoming
+CUTUP_MAX_RUN_S = 7200.0
 SUBMIT_GAP_S = 1.0                        # per player and board, between submissions (a drift bank takes 1.5 s)
 VERIFY_CACHE_S = 5.0                      # how long a fetched AssettoServer player list is reused
 
@@ -179,6 +181,14 @@ class Service:
         if board == 'drag':
             if not (DRAG_MIN_S <= value <= DRAG_MAX_S) or (extra is not None and not (0 < extra <= TRAP_MAX_KMH)):
                 return 422, {'ok': False, 'error': 'impossible time'}
+        elif board == 'cutup':
+            try:
+                dur = float(d.get('duration'))
+            except (TypeError, ValueError):
+                return 422, {'ok': False, 'error': 'missing duration'}
+            if not (0 < dur <= CUTUP_MAX_RUN_S) or not (0 < value <= dur * CUTUP_MAX_PTS_PER_S):
+                return 422, {'ok': False, 'error': 'impossible score'}
+            value = float(int(value + 0.5))
         else:
             try:
                 dur = float(d.get('duration'))

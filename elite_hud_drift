@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-11.2'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-11.3'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -795,7 +795,7 @@ local function lbFetch(board)
         LB.status, LB.boardStatus[board] = '', nil
       else
         local e = lbError(err, status, data)
-        if board == 'tandem' and e == 'bad board or car' then e = 'Server needs the leaderboard update' end
+        if (board == 'tandem' or board == 'cutup') and e == 'bad board or car' then e = 'Server needs the leaderboard update' end
         if status and status >= 400 and status < 500 then LB.boardStatus[board] = e else LB.status = e end
       end
     end)
@@ -821,10 +821,11 @@ local function lbSubmit(board, value, extra, duration)
     end)
 end
 
--- L: closed -> drag -> drift (when drift mode is on) -> closed; drift server: closed -> drift -> closed
+-- L: closed -> drag -> drift (when drift mode is on) -> closed; drift server: closed -> drift -> closed;
+-- cut up mode on: closed -> cut up -> drag -> closed
 local function lbCycle()
   if LB.url == '' then return end
-  local order = FORCE_DRIFT and { 'drift' } or (S.dm_enabled and { 'drag', 'drift' } or { 'drag' })
+  local order = FORCE_DRIFT and { 'drift' } or (S.dm_enabled and { 'drag', 'drift' } or (DK.cutupOn() and { 'cutup', 'drag' } or { 'drag' }))
   local nxt = nil
   if LB.open == nil then nxt = order[1]
   else
@@ -1955,9 +1956,19 @@ function DK.cuSaveBest()
   end
 end
 
+-- best run to the leaderboard (only sent if it beats what the server has for you in this car)
+DK.CU_LB_EVERY = 20
+function DK.cuSubmit()
+  local cu = DK.cu
+  if cu.score >= 1 and (cu.runT or 0) > 0 then lbSubmit('cutup', math.floor(cu.score), cu.mult, cu.runT) end
+  cu.lbT = 0
+end
+
 function DK.cuResetRun()
   local cu = DK.cu
   DK.cuSaveBest()
+  pcall(DK.cuSubmit)
+  cu.runT = 0
   cu.score, cu.mult, cu.holdT, cu.near, cu.overtakes, cu.pbDone = 0, 1, 0, 0, 0, false
   cu.passes = {}
 end
@@ -2178,6 +2189,12 @@ function DK.updateCutup(car, dt)
     elseif st and cu.clock - st.seen > 0.25 then
       if st.touched then cu.passes[i] = nil else DK.cuFinishPass(i, st, car) end
     end
+  end
+
+  -- run time (from the first points) and a leaderboard update every 20 s of a long run
+  if cu.score >= 1 then
+    cu.runT, cu.lbT = (cu.runT or 0) + dt, (cu.lbT or 0) + dt
+    if cu.lbT >= DK.CU_LB_EVERY then pcall(DK.cuSubmit) end
   end
 
   -- oncoming
@@ -2598,7 +2615,8 @@ function DK.boardColumn(x, o, k, board, title, editing)
   ui.dwriteDrawText(tostring(carName):upper(), 13 * k, vec2(x + 14 * k, o.y + 34 * k), A(th.unit))
   local rows = data and data.rows or {}
   if editing and #rows == 0 then
-    local v = board == 'drag' and { 10.512, 11.204, 11.876 } or (board == 'tandem' and { 355002, 277533, 120400 } or { 55034, 44422, 20990 })
+    local v = board == 'drag' and { 10.512, 11.204, 11.876 } or (board == 'tandem' and { 355002, 277533, 120400 }
+      or (board == 'cutup' and { 148220, 96410, 41876 } or { 55034, 44422, 20990 }))
     rows = { { rank = 1, name = 'Fastest Driver', value = v[1] },
              { rank = 2, name = id.name ~= '' and id.name or 'You', value = v[2], you = true },
              { rank = 3, name = 'Third Place', value = v[3] } }
@@ -2634,7 +2652,7 @@ end
 -- which lists the board shows: drag alone, or drift and tandem side by side
 function DK.boardView()
   local board = LB.open
-  if not board then board = driftOn() and 'drift' or 'drag' end
+  if not board then board = driftOn() and 'drift' or (DK.cutupOn() and 'cutup' or 'drag') end
   return board
 end
 
@@ -2650,6 +2668,8 @@ function draw.board(o, k, _, editing)
     DK.boardColumn(o.x, o, k, 'drift', 'DRIFT', editing)
     D.rectF(vec2(o.x + 340 * k, o.y + 12 * k), vec2(o.x + 341 * k, o.y + H - 12 * k), fade(th.unit, 0.35), 0)
     DK.boardColumn(o.x + 340 * k, o, k, 'tandem', 'TANDEM DRIFT', editing)
+  elseif view == 'cutup' then
+    DK.boardColumn(o.x, o, k, 'cutup', 'CUT UP  ·  BEST RUN', editing)
   else
     DK.boardColumn(o.x, o, k, 'drag', 'DRAG  ·  1/4 MILE', editing)
   end
@@ -4408,7 +4428,7 @@ local function drawWelcome(screen)
   if HUD_EDITION == 'drift' then rows[3] = nil end     -- no drag timer on the drift server
   rows[#rows + 1] = { key = btnName(BTN.walk, 'F'), icon = 'eye', text = 'Step out of the car and walk around' }
   if LB.url ~= '' then
-    local what = HUD_EDITION == 'drift' and 'best drift chains' or 'best 1/4 mile and drift'
+    local what = HUD_EDITION == 'drift' and 'best drift chains' or (HUD_EDITION == 'cutup' and 'best cut up runs and 1/4 mile' or 'best 1/4 mile and drift')
     rows[#rows + 1] = { key = btnName(BTN.board, 'L'), icon = 'board', text = 'Leaderboards: ' .. what }
   end
   local w, h = 640 * k, (114 + #rows * 62) * k

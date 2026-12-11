@@ -27,7 +27,7 @@ chown -R "$SVC_USER:$SVC_USER" "$DIR"
 
 cat > /etc/systemd/system/elite-lb.service <<EOF
 [Unit]
-Description=MkElite leaderboard (drag + drift)
+Description=MkElite leaderboard (drag + drift + cut up)
 After=network-online.target
 
 [Service]

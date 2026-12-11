@@ -1,6 +1,6 @@
 # MkElite leaderboard
 
-Best 1/4 mile time, best drift chain and best tandem drift chain, per car, for the `elite_hud` and `elite_hud_drift` scripts.
+Best 1/4 mile time, best drift chain, best tandem drift chain and best cut up run, per car, for the `elite_hud`, `elite_hud_drift` and `elite_hud_cutup` scripts.
 It is one Python file (standard library only) plus one SQLite database file, so there is nothing to install with pip.
 
 ## Install on the Ubuntu server
@@ -46,6 +46,7 @@ Keep the quotes.
 In game, **L** opens the board for the car you're driving.
 On a normal server, press L again to switch from drag to drift (when drift mode is on), and once more to close it.
 On a drift server, L only opens and closes the drift board.
+With cut up mode on (on by default on the cut up server), L goes cut up -> drag -> closed.
 
 ## Manage records
 
@@ -57,6 +58,7 @@ sudo elite-lb remove 12 15                  # delete records by id
 sudo elite-lb reset drift                   # wipe the drift board (asks to type yes)
 sudo elite-lb reset tandem                  # wipe the tandem drift board
 sudo elite-lb top tandem ks_nissan_gtr      # top tandem drift chains for a car
+sudo elite-lb reset cutup                   # wipe the cut up board
 sudo elite-lb reset drag --car ks_nissan_gtr  # wipe one car on one board
 sudo elite-lb reset all                     # wipe everything
 sudo elite-lb ban "Some Cheater" --reason "fake times"   # removes their records, blocks new ones
@@ -71,6 +73,6 @@ Service commands: `sudo systemctl status elite-lb`, `sudo systemctl restart elit
 ## What it checks
 
 - **Players:** a result is only accepted when that driver name is connected to one of your AssettoServer servers, in that car.
-- **Impossible results:** 1/4 mile times under 4 s, trap speeds over 600 km/h, and drift scores higher than the HUD can produce for the chain's length are rejected.
+- **Impossible results:** 1/4 mile times under 4 s, trap speeds over 600 km/h, and drift or cut up scores higher than the HUD can produce in that time are rejected.
 - **Bests only:** each player keeps one best per car per board. Submissions are limited to one per second per board.
 - **Limit:** someone who edits their own copy of the script can still send a fake result while they're connected. That is what `remove` and `ban` are for.
