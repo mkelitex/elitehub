@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-11.8'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-11.9'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1992,6 +1992,8 @@ DK.CU_END_IDLE   = 3              -- ... or after this many seconds without a ne
 DK.CU_EMPTY_T    = 3              -- s in a lane no traffic uses (median, shoulder) before the run is cancelled
 DK.CU_LANE_R     = 1.375          -- m around you that counts as your lane (was half a 2.5 m cell, +10%)
 DK.CU_ROAD_R     = 6              -- m: traffic learned this close = you're on a road, so an empty lane counts
+DK.CU_EMPTY_R    = 2.0            -- m: an empty lane has no traffic learned this close (gaps between lanes do)
+DK.CU_EMPTY_GRACE = 0.5           -- s in an empty lane before the countdown starts (crossing a gap doesn't count)
 DK.CU_RAY_H      = { 0.45, 0.85 }   -- heights above the road the gap rays are cast at
 DK.CU_LOOK       = 12      -- m centre to centre: closer cars get their gap measured
 DK.CU_CELL       = 2.5     -- m: lane map cell
@@ -2060,7 +2062,7 @@ function DK.cuResetRun()
   pcall(DK.cuSubmit)
   cu.runT = 0
   cu.score, cu.mult, cu.holdT, cu.near, cu.overtakes, cu.pbDone = 0, 1, 0, 0, 0, false
-  cu.idleT, cu.emptyT = 0, nil
+  cu.idleT, cu.emptyT, cu.emptyFor = 0, nil, 0
   cu.passes = {}
 end
 
@@ -2194,7 +2196,7 @@ function DK.cuLaneAround(car)
   local cx0, cz0 = math.floor(px / C), math.floor(pz / C)
   local sx, sz, n = 0, 0, 0
   local reach = math.ceil(DK.CU_ROAD_R / C)
-  local road = false
+  local road, near = false, false
   for ix = cx0 - reach, cx0 + reach do
     for iz = cz0 - reach, cz0 + reach do
       local cell = cu.lanes[(ix + 50000) * 100000 + (iz + 50000)]
@@ -2202,13 +2204,14 @@ function DK.cuLaneAround(car)
         local ccx, ccz = (ix + 0.5) * C, (iz + 0.5) * C
         local d = math.sqrt((ccx - px) ^ 2 + (ccz - pz) ^ 2)
         if d <= DK.CU_ROAD_R then road = true end
+        if d <= DK.CU_EMPTY_R then near = true end
         if (ix == cx0 and iz == cz0) or d <= DK.CU_LANE_R then
           sx, sz, n = sx + cell.x, sz + cell.z, n + cell.n
         end
       end
     end
   end
-  if n < 2 then return nil, road end
+  if n < 2 then return nil, road and not near end
   local v = car.velocity
   local vl = math.sqrt(v.x * v.x + v.z * v.z)
   if vl < 1 then return nil, false end
@@ -2340,9 +2343,12 @@ function DK.updateCutup(car, dt)
   -- 3 s without points ends it (banked). The empty-lane count wins: slowing down there doesn't save the run.
   if cu.score >= 1 then
     cu.idleT = (cu.idleT or 0) + (cu.onc and 0 or dt)
-    if empty then
+    if empty then cu.emptyFor = (cu.emptyFor or 0) + dt else cu.emptyFor = 0 end
+    if empty and cu.emptyFor >= DK.CU_EMPTY_GRACE then
       cu.emptyT = (cu.emptyT or DK.CU_EMPTY_T) - dt
       if cu.emptyT <= 0 then DK.cuLose('SCORE CANCELLED', 'fail') end
+    elseif empty then
+      -- just entered (or crossing a gap between lanes): not counting yet, and the run doesn't end meanwhile
     else
       cu.emptyT = nil
       if kmh < DK.CU_END_KMH or cu.idleT > DK.CU_END_IDLE then DK.cuEndRun() end
