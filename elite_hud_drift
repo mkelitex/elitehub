@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-11.9'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-11.10'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -223,7 +223,8 @@ local LAYOUT_VERSION = 7
 local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer = 0,
   opacity = 1.0,          -- fixed HUD opacity
   speedKmh = false,       -- speed module in MPH by default
-  streakSounds = false,   -- perfect-shift streak sounds
+  streakSounds = false,   -- perfect-shift streak sounds on / off
+  streakKind = 'streak',  -- ... which ones: 'streak' (streak_2..10) or 'rating' (the drift rating sounds)
   streakVolume = 0.25,    -- default streak sound volume
   boostFx = true,         -- boost gauge shake + heat + flames near max boost
   raceTree = false,       -- drag strip: tree countdown once staged (off by default: the real tree is in view)
@@ -594,9 +595,20 @@ local function preloadDriftSounds()
   if S.dm_streakCombo then preloadStreakSounds() end
 end
 
+-- perfect-shift streaks with the drift rating sounds instead: 2 in a row = rating x2 ... 7 or more = rating x7
+function DK.playRatingTier(count)
+  local i = math.min(math.max(count, 2), 7)
+  playFile(DRIFT_MILESTONES[i][3], S.streakVolume, 'streak ' .. count .. ' (drift rating)', nil, false, DRIFT_SOUND_SOURCE)
+end
+function DK.preloadRatings()
+  local ratings = {}
+  for _, m in ipairs(DRIFT_MILESTONES) do if m[3] then ratings[#ratings + 1] = m[3] end end
+  preloadFiles(ratings, DRIFT_SOUND_SOURCE)
+end
+
 local function playStreak(count)
   if not S.streakSounds or count < 2 then return end
-  playTier(math.min(count, 10))
+  if S.streakKind == 'rating' then DK.playRatingTier(count) else playTier(math.min(count, 10)) end
 end
 
 -- number of forward gears; nil if CSP doesn't report it (then nothing is suppressed)
@@ -4485,13 +4497,15 @@ local function settingsUI()
   ui.separator()
 
   ui.text('Perfect-shift streak sounds')
-  if ui.checkbox('Play streak sounds', S.streakSounds) then
-    S.streakSounds = not S.streakSounds
-    if S.streakSounds then preloadStreakSounds() end
-  end
+  local kind = not S.streakSounds and 'off' or (S.streakKind == 'rating' and 'rating' or 'streak')
+  if ui.checkbox('Streak sounds', kind == 'streak') then S.streakSounds, S.streakKind = true, 'streak'; preloadStreakSounds() end
+  ui.sameLine(150)
+  if ui.checkbox('Drift rating sounds', kind == 'rating') then S.streakSounds, S.streakKind = true, 'rating'; DK.preloadRatings() end
+  ui.sameLine(330)
+  if ui.checkbox('Off', kind == 'off') then S.streakSounds = false end
   local sv, sc = ui.slider('##streakVol', S.streakVolume * 100, 0, 100, 'Volume: %.0f%%')
   if sc then S.streakVolume = sv / 100 end
-  if ui.button('Test sound') then playTier(2) end
+  if ui.button('Test sound') then if kind == 'rating' then DK.playRatingTier(2) else playTier(2) end end
   drawSoundLog()
   ui.separator()
 
@@ -4706,7 +4720,10 @@ function script.update(dt)
   local okDust, errDust = pcall(DUST.update, dt)
   if not okDust and not loggedErr.dust then loggedErr.dust = true; ac.log('MkElite HUD: tyre dust failed: ' .. tostring(errDust)) end
   updateSoundCheck(dt)
-  if STREAK_PRELOAD_PENDING then STREAK_PRELOAD_PENDING = false; preloadStreakSounds() end
+  if STREAK_PRELOAD_PENDING then
+    STREAK_PRELOAD_PENDING = false
+    if S.streakKind == 'rating' then DK.preloadRatings() else preloadStreakSounds() end
+  end
   if DRIFT_PRELOAD_PENDING then DRIFT_PRELOAD_PENDING = false; preloadDriftSounds() end
   if PB_PRELOAD_PENDING then PB_PRELOAD_PENDING = false; preloadFiles({ NEW_PB_SOUND }, DRIFT_SOUND_SOURCE) end
   updateKeys()
