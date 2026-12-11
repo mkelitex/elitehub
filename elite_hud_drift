@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-11.4'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-11.5'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -214,6 +214,7 @@ local MODULES = {
   -- drift edition: lower, in the middle of the view; street edition: top, clear of the shift light below it
   { id = 'drift',  name = 'Drift score',        w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'drift' and 0.200 or 0.010, s = 1.0 },
   { id = 'cutup',  name = 'Cut up score',       w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'cutup' and 0.035 or 0.010, s = 1.0 },
+  { id = 'progress', name = 'Race progress (drag strip)', w = 150, h = 380, x = 0.195, y = 0.400, s = 1.0 },
   { id = 'board',  name = 'Leaderboard (L)',    w = 340, h = 330, x = 0.010, y = 0.420, s = 1.0 },
 }
 
@@ -284,6 +285,7 @@ end
 if FORCE_DRIFT then
   defaults.dm_enabled = true
   defaults.on_shift, defaults.on_rating, defaults.on_drag, defaults.on_race = false, false, false, false
+  defaults.on_progress = false
   defaults.streakSounds, defaults.raceWinSounds = false, false
   defaults.dm_sounds = true
 end
@@ -1168,8 +1170,51 @@ end
 
 local function laneVal(lane, name) return L('lane_' .. lane .. '_' .. name) end
 
+-- Race progress: everyone in this race (staged before green, locked to their lane after it), from the
+-- stage beam (race_stage_x) to the finish (race_stage_x + race_distance_m, the 1/4 mile) as published by
+-- the drag tree. Shown while you're staged / racing, and PROG_HOLD seconds after your race is over.
+DK.PROG_HOLD = 4
+function DK.updateProgress(dt)
+  local P = race.prog
+  if not P then P = { list = {}, holdT = 0, on = false }; race.prog = P end
+  P.holdT = math.max(0, P.holdT - dt)
+  local stageX, dist = L('race_stage_x'), L('race_distance_m')
+  local lane = race.lane
+  local mine = race.available and lane and stageX and dist and dist > 0
+    and (laneVal(lane, 'staged') == 1 or laneVal(lane, 'locked') == 1)
+  if not mine then
+    if P.live then P.live, P.holdT = false, DK.PROG_HOLD end    -- race over: keep the last picture a moment
+    P.on = P.holdT > 0
+    return
+  end
+  P.live, P.on, P.holdT = true, true, 0
+  local list = {}
+  for _, ln in ipairs(RACE_LANES) do
+    local idx = laneVal(ln, 'owner')
+    if idx and idx >= 0 and (laneVal(ln, 'staged') == 1 or laneVal(ln, 'locked') == 1) then
+      local c = ac.getCar(idx)
+      if c and c.position then
+        local name = ''
+        pcall(function () name = ac.getDriverName(idx) or '' end)
+        local done = laneVal(ln, 'finished') == 1
+        list[#list + 1] = { idx = idx, me = idx == 0, lane = RACE_LANE_NO[ln], name = tostring(name),
+                            p = done and 1 or clamp((c.position.x - stageX) / dist, 0, 1),
+                            t = laneVal(ln, 'finish_time_ms') or -1 }
+      end
+    end
+  end
+  -- place: further up the strip is ahead; finished cars by who crossed first
+  table.sort(list, function (a, b)
+    if a.p >= 1 and b.p >= 1 and a.t >= 0 and b.t >= 0 then return a.t < b.t end
+    return a.p > b.p
+  end)
+  for i, e in ipairs(list) do e.place = i end
+  P.list = list
+end
+
 local function updateRace(dt)
   race.launchT = math.max(0, race.launchT - dt)
+  pcall(DK.updateProgress, dt)
   if race.result then
     race.result.t = race.result.t - dt
     if race.result.t <= 0 then race.result = nil end
@@ -2631,6 +2676,57 @@ function draw.cutup(o, k, _, editing)
   DK.drawPop(cx, o, k, th, popT, popCol, popText, popSub)
 end
 
+-- Race progress strip: start at the bottom, finish at the top; your arrow, a marker per opponent with
+-- their name, your place (1 / 2) on top
+function draw.progress(o, k, _, editing)
+  local th = theme()
+  local P = race.prog
+  local list = P and P.list or {}
+  if editing and (not P or not P.on) then
+    list = { { me = false, name = 'Leading Driver', p = 0.62, place = 1 }, { me = true, name = 'You', p = 0.48, place = 2 } }
+  end
+  if #list == 0 then return end
+  local x0, x1 = o.x + 14 * k, o.x + 60 * k           -- the strip
+  local top, bot = o.y + 40 * k, o.y + 366 * k
+  local H = bot - top
+  D.rectF(vec2(x0, top), vec2(x1, bot), fade(th.plate, 0.8), 2 * k)
+  local lineC = fade(th.text, 0.35)
+  for i = 1, 19 do                                      -- every 5% of the way
+    local y = bot - H * i / 20
+    D.line(vec2(x0 + 4 * k, y), vec2(x1 - 4 * k, y), lineC, (i % 5 == 0 and 1.6 or 0.8) * k)
+  end
+  D.line(vec2(x0, top), vec2(x1, top), th.accent, 3 * k)           -- finish
+  D.line(vec2(x0, bot), vec2(x1, bot), fade(th.text, 0.7), 2 * k)  -- start
+  D.line(vec2(x0, top), vec2(x0, bot), fade(th.text, 0.6), 1 * k)
+  D.line(vec2(x1, top), vec2(x1, bot), fade(th.text, 0.6), 1 * k)
+  -- your place
+  local me
+  for _, e in ipairs(list) do if e.me then me = e end end
+  if me then
+    text(me.place .. ' / ' .. #list, 26 * k, vec2(o.x + 37 * k, o.y + 16 * k), th.text, 0.5, th.glow)
+  end
+  -- opponents first, you on top
+  local cx = (x0 + x1) * 0.5
+  local function marker(e)
+    local y = bot - H * e.p
+    if e.me then
+      local col = th.accent
+      D.quad(vec2(cx, y - 14 * k), vec2(cx + 9 * k, y), vec2(cx - 9 * k, y), vec2(cx, y - 14 * k), col)
+      D.rectF(vec2(cx - 3.5 * k, y), vec2(cx + 3.5 * k, y + 18 * k), col, 0)
+    else
+      local col = e.place == 1 and COL.red or th.text
+      D.quad(vec2(cx - 12 * k, y - 9 * k), vec2(cx - 4 * k, y), vec2(cx - 20 * k, y), vec2(cx - 12 * k, y - 9 * k), col)
+      local nm = e.name ~= '' and e.name or ('Lane ' .. tostring(e.lane or ''))
+      if #nm > 12 then nm = nm:sub(1, 11):gsub('[\192-\255][\128-\191]*$', '') .. '…' end
+      ui.pushDWriteFont(DT_FONT_BOLD)
+      ui.dwriteDrawText(nm, 13 * k, vec2(x1 + 6 * k, y - 10 * k), A(col))
+      ui.popDWriteFont()
+    end
+  end
+  for _, e in ipairs(list) do if not e.me then marker(e) end end
+  if me then marker(me) end
+end
+
 -- Leaderboard: top 10 for your car (or every car on this server), your own rank underneath
 -- one list: title, car (or ALL CARS), top 10 (your row highlighted; all cars: with each car's name), your rank
 function DK.boardColumn(x, o, k, board, title, editing, all)
@@ -2880,6 +2976,7 @@ local function moduleShown(m)
   if not S['on_' .. m.id] then return false end
   if m.id == 'drift' then return driftOn() end
   if m.id == 'cutup' then return DK.cutupOn() end
+  if m.id == 'progress' then return editMode or (race.prog ~= nil and race.prog.on) end
   if m.id == 'board' then return LB.url ~= '' and (LB.open ~= nil or editMode) end
   return true
 end
@@ -4739,6 +4836,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.drift = drift
   H.driftOn = driftOn
   H.cu = DK.cu
+  H.race = race
   H.SC = DK.SC
   H.DK = DK
   H.forceDrift = FORCE_DRIFT
