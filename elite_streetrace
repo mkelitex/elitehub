@@ -25,6 +25,8 @@
     STREETRACE_ANIM_LENGTH_MS = 6000  ; length of the .ksanim clip
     STREETRACE_ANIM_DROP_MS   = 4600  ; moment in the clip where the hands drop (= GO)
   Any value in CFG below can be set the same way with STREETRACE_ in front of its name.
+  TESTING ALONE: STREETRACE_TEST_MODE = 1, then F8 starts a solo race right away (teleport, tree, starter
+  animation, 1/4 mile, result). Other players see the starter animation too. Set it back to 0 for the live server.
 
   FINDING CENTER AND HEADING: drive to the spot, point the car the way the race should go and press F7.
   The setup panel shows the four lines to paste, and draws the lanes, starter spot and finish line.
@@ -34,7 +36,7 @@
   Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-10.1'
+local BUILD = '2026-12-10.2'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -57,6 +59,7 @@ local CFG = {
   TELEPORT_HOLD_MS = 3000,   -- cars are held in place this long after teleport, then the tree starts
   MAX_RACE_S = 40,           -- after GO: not at the finish by then = DNF
   RESULTS_SHOW_S = 12,
+  TEST_MODE = 0,             -- 1 = F8 force-starts a solo race (for setting up the model/animation); keep 0 on live servers
 }
 
 -- Tree timings (milliseconds), same steps as the ZMAX tree
@@ -166,6 +169,7 @@ local KEY = {
   accept = U.button('__mkelite_streetrace_accept', 0x59),   -- Y
   dismiss = U.button('__mkelite_streetrace_dismiss', 0x4E), -- N
   setup = U.button('__mkelite_streetrace_setup', 0x76),     -- F7
+  force = U.button('__mkelite_streetrace_force', 0x77),     -- F8 (test mode only)
 }
 
 ---------------------------------------------------------------------------------------------------
@@ -279,7 +283,7 @@ local function onMessage(sender, m)
     if R.state == 'RACE' then return end
     R.state, R.offer, R.a, R.b, R.go = 'RACE', m.offer, m.a, m.b, m.t
     R.res, R.winner, R.margin = {}, nil, nil
-    R.names = { [m.a] = U.nameOf(m.a), [m.b] = U.nameOf(m.b) }
+    R.names = { [m.a] = U.nameOf(m.a), [m.b] = m.b < 0 and 'SOLO TEST' or U.nameOf(m.b) }
     local me = U.mySid()
     if me == m.a then startMyRun(1) elseif me == m.b then startMyRun(2) else ME.racing = false end
   elseif k == K_RESULT then
@@ -290,7 +294,7 @@ local function onMessage(sender, m)
       foul = bit.band(m.flags, F_FOUL) ~= 0, dnf = bit.band(m.flags, F_DNF) ~= 0,
       launched = bit.band(m.flags, F_LAUNCHED) ~= 0,
     }
-    if R.state == 'RACE' and R.res[R.a] and R.res[R.b] then endRace()
+    if R.state == 'RACE' and R.res[R.a] and (R.b < 0 or R.res[R.b]) then endRace()
     elseif R.state == 'RESULTS' then decideWinner() end
   end
 end
@@ -663,6 +667,7 @@ local function drawResults(W)
   D.text('RT', 14, vec2(cols[2], y1 + 62), C_DIM)
   D.text('1/4 MILE', 14, vec2(cols[3], y1 + 62), C_DIM)
   for i, sid in ipairs({ R.a, R.b }) do
+    if sid < 0 then break end   -- solo test race
     local y = y1 + 62 + i * 34
     local r = R.res[sid]
     local col = (sid == R.winner) and C_GREEN or C_WHITE
@@ -695,6 +700,7 @@ local function drawSetupPanel()
     '',
     'Race spot: ' .. (SC.ok and string.format('%.1f, %.1f, %.1f  heading %.1f', SC.cx, SC.cy, SC.cz, CFG.HEADING) or 'NOT SET'),
     'Starter: ' .. ST.status,
+    CFG.TEST_MODE ~= 0 and 'TEST MODE: F8 = solo race now' or 'Test mode off',
     'State: ' .. R.state .. '   players: ' .. tostring(R.humanCount or 0) .. '   host: ' .. U.nameOf(R.host or -1),
   }
   D.panel(20, 120, 560, 130 + #lines * 22)
@@ -723,7 +729,13 @@ end
 local function updateKeys()
   local typing = U.isTyping()
   local setup, yes, no = KEY.setup:pressed(), KEY.accept:pressed(), KEY.dismiss:pressed()   -- read every frame
+  local force = KEY.force:pressed()
   if setup and not typing then SETUP.open = not SETUP.open end
+  if force and not typing and CFG.TEST_MODE ~= 0 and SC.ok and R.state ~= 'RACE' then
+    local now = U.now()
+    send({ kind = K_LOCK, offer = math.floor(now / 100) % 2000000000, a = U.mySid(), b = -1,
+           t = now + CFG.TELEPORT_HOLD_MS + GO_AFTER_SEQ })
+  end
   if R.state == 'OPEN' and not R.dismissed and not typing then
     if yes then acceptOffer() end
     if no then R.dismissed = true end
