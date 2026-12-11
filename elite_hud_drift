@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-10.18'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-10.19'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -266,7 +266,8 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   cu_sounds = false,      -- cut up sounds (from the driftsounds folder)
   cu_volume = 0.25,
   cu_tick = true,         -- cut up: tick sound while driving oncoming
-  cu_best = 0 }           -- best cut up run
+  cu_best = 0,            -- best cut up run
+  sc_enabled = true }     -- showcase cameras after 10 s parked with no input
 for _, m in ipairs(MODULES) do
   defaults['on_' .. m.id] = true
   defaults['x_' .. m.id]  = m.x
@@ -3675,6 +3676,365 @@ if not WSYNC_OK then
   WSYNC = { update = function () end, draw = function () end, count = function () return 0 end, test = {} }
 end
 
+---------------------------------------------------------------------------
+-- SHOWCASE: parked with no input for SC_IDLE seconds = cinematic cameras around the car (like Forza / GTA),
+-- a new shot every SC_SHOT seconds, any key / mouse / pedal / steering ends it. Wide orbits, low dollies,
+-- hero shots and close-ups of the wheels, exhausts (flames.ini, ext_config), headlights / tail lights
+-- (lights.ini meshes) and the steering wheel (STEER_HR node). Every shot gets random distances, heights,
+-- sides, speeds and lenses, and a shot whose camera would be blocked by (or touch) the track or another car
+-- is skipped; a running shot cuts to the next one before the camera reaches anything.
+---------------------------------------------------------------------------
+DK.SC_IDLE, DK.SC_SHOT = 10, 4
+DK.SC_CLEAR = 0.35        -- m the camera keeps from the track and other cars
+DK.SC = { idle = 0, active = false, t = 0, hist = {}, keysWere = {} }
+function DK.scRand(a, b) return a + (b - a) * math.random() end
+function DK.scPick(list) return list[math.random(#list)] end
+
+-- car-local point (as in the car's INI files) to the world
+function DK.scToWorld(lx, ly, lz)
+  local ok, w = pcall(function ()
+    return ac.findNodes('carRoot:0'):getWorldTransformationRaw():transformPoint(vec3(lx, ly, lz))
+  end)
+  if ok and w and w.x then return { x = w.x, y = w.y, z = w.z } end
+  local car, b = ac.getCar(0), DK.SC.base
+  return { x = car.position.x - b.rx * lx + b.fx * lz, y = car.position.y + ly, z = car.position.z - b.rz * lx + b.fz * lz }
+end
+function DK.scSections(fn)
+  local ok, s = pcall(fn)
+  return ok and type(s) == 'table' and s.sections or {}
+end
+function DK.scVec(sec, key)
+  local v = sec and sec[key]
+  if type(v) ~= 'table' or #v < 3 then return nil end
+  local x, y, z = tonumber(v[1]), tonumber(v[2]), tonumber(v[3])
+  if x and y and z then return x, y, z end
+end
+function DK.scLocal(p)   -- world point -> along the car (f) / to its right (s)
+  local b = DK.SC.base
+  local dx, dz = p.x - b.cx, p.z - b.cz
+  return dx * b.fx + dz * b.fz, dx * b.rx + dz * b.rz
+end
+
+-- what's worth a close-up on this car, found once each time the showcase starts
+function DK.scFindPoints(car)
+  local P = { wheels = {}, exhausts = {}, front = {}, rear = {} }
+  for i = 0, 3 do
+    local w = car.wheels and car.wheels[i]
+    if w then
+      local p = w.position or (w.contactPoint and vec3(w.contactPoint.x, w.contactPoint.y + 0.33, w.contactPoint.z))
+      if p then P.wheels[#P.wheels + 1] = { x = p.x, y = p.y, z = p.z } end
+    end
+  end
+  local function addLocal(list, x, y, z) if x then list[#list + 1] = DK.scToWorld(x, y, z) end end
+  for name, sec in pairs(DK.scSections(function () return ac.INIConfig.carData(0, 'flames.ini') end)) do
+    if tostring(name):find('^FLAME_') then addLocal(P.exhausts, DK.scVec(sec, 'POSITION')) end
+  end
+  for name, sec in pairs(DK.scSections(function () return ac.INIConfig.carConfig(0) end)) do
+    if tostring(name):find('EXHAUST') then addLocal(P.exhausts, DK.scVec(sec, 'POSITION')) end
+  end
+  -- light meshes from lights.ini: middle of each mesh, front ones are headlights, back ones tail lights
+  local node = nil
+  pcall(function () node = ac.findNodes('carRoot:0') end)
+  for name, sec in pairs(DK.scSections(function () return ac.INIConfig.carData(0, 'lights.ini') end)) do
+    local mesh = sec.NAME and sec.NAME[1]
+    if node and mesh and (tostring(name):find('^LIGHT_') or tostring(name):find('^BRAKE_')) then
+      pcall(function ()
+        local ref = node:findMeshes(mesh)
+        for i = 1, math.min(ref:size(), 4) do
+          local mn, mx = DK.meshWorldBox(ref:at(i))
+          if mn then
+            local p = { x = (mn.x + mx.x) * 0.5, y = (mn.y + mx.y) * 0.5, z = (mn.z + mx.z) * 0.5 }
+            local f = DK.scLocal(p)
+            if f > 0.5 then P.front[#P.front + 1] = p elseif f < -0.5 then P.rear[#P.rear + 1] = p end
+          end
+        end
+      end)
+    end
+  end
+  -- steering wheel and the driver's eyes
+  pcall(function ()
+    local sw = node:findNodes('STEER_HR')
+    if sw:size() == 0 then sw = node:findNodes('STEER_LR') end
+    if sw:size() > 0 then
+      local w = sw:getWorldTransformationRaw():transformPoint(vec3(0, 0, 0))
+      P.steer = { x = w.x, y = w.y, z = w.z }
+    end
+  end)
+  local g = DK.scSections(function () return ac.INIConfig.carData(0, 'car.ini') end).GRAPHICS
+  local ex, ey, ez = DK.scVec(g, 'DRIVEREYES')
+  if ex then P.eyes = DK.scToWorld(ex, ey, ez) end
+  if P.eyes and not P.steer then
+    P.steer = DK.scToWorld(ex, ey - 0.3, ez + 0.45)
+  end
+  return P
+end
+
+-- ray against the track (and other cars): true if something is in the way within dist
+function DK.scHit(a, dx, dy, dz, dist, cars)
+  local l = math.sqrt(dx * dx + dy * dy + dz * dz)
+  if l < 1e-6 then return false end
+  local ray = render.createRay(vec3(a.x, a.y, a.z), vec3(dx / l, dy / l, dz / l), dist)
+  local d = ray:track(-1)
+  if d and d >= 0 and d < dist then return true end
+  if cars then
+    for _, i in ipairs(DK.SC.others) do
+      local dc = ray:carCollider(i)
+      if dc and dc >= 0 and dc < dist then return true end
+    end
+  end
+  return false
+end
+-- is this camera spot usable: not in / touching the track or a car, above the road, outside your car
+-- (unless it's an inside shot), and with a clear view of what it looks at
+function DK.scSpotOK(p, q, shot)
+  local c = DK.SC_CLEAR
+  for _, d in ipairs({ { 1, 0, 0 }, { -1, 0, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 0, 1, 0 } }) do
+    if DK.scHit(p, d[1], d[2], d[3], c, true) then return false end
+  end
+  local top = { x = p.x, y = p.y + 3, z = p.z }
+  local okR, d = pcall(function () return render.createRay(vec3(top.x, top.y, top.z), vec3(0, -1, 0), 3.2):track(-1) end)
+  if okR and d and d >= 0 and top.y - d > p.y - 0.12 then return false end     -- under (or right on) the road
+  if not shot.inside then
+    local f, s = DK.scLocal(p)
+    local b = DK.SC.base
+    local gap
+    if drift.outline then gap = DK.outlineGap(drift.outline, f, s)
+    else
+      local ex = math.max(math.abs(s) - b.hw, 0)
+      local ez = math.max(math.abs(f) - b.hl, 0)
+      gap = math.sqrt(ex * ex + ez * ez)
+      if math.abs(s) <= b.hw and math.abs(f) <= b.hl then gap = -1 end
+    end
+    if p.y < b.cy + 1.7 and gap < (shot.close and 0.25 or 0.5) then return false end
+  end
+  if q then
+    local dx, dy, dz = q.x - p.x, q.y - p.y, q.z - p.z
+    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if DK.scHit(p, dx, dy, dz, math.max(0, dist - 0.3), true) then return false end
+  end
+  return true
+end
+
+-- the shots: each returns camera (pos, target) for t = 0 ... 1 of the shot
+function DK.scShots()
+  local b, P = DK.SC.base, DK.SC.points
+  local function W(f, s, h) return { x = b.cx + b.fx * f + b.rx * s, y = b.cy + h, z = b.cz + b.fz * f + b.rz * s } end
+  local function ease(t) return t * t * (3 - 2 * t) end
+  local function lerpP(a, c, t) return { x = a.x + (c.x - a.x) * t, y = a.y + (c.y - a.y) * t, z = a.z + (c.z - a.z) * t } end
+  local function off(p, f, s, h) return { x = p.x + b.fx * f + b.rx * s, y = p.y + h, z = p.z + b.fz * f + b.rz * s } end
+  local function sideOf(p) local _, s = DK.scLocal(p); return s >= 0 and 1 or -1 end
+  local S1 = function () return math.random() < 0.5 and -1 or 1 end
+  local K = {}
+  K.orbit = function ()
+    local r = math.max(b.hl * 1.5, 4.2) + DK.scRand(0, 2.5)
+    local h, a0 = DK.scRand(0.4, 1.8), DK.scRand(0, math.pi * 2)
+    local w = math.rad(DK.scRand(6, 14)) * S1()
+    local th = DK.scRand(0.35, 0.6)
+    return { fov = DK.scRand(30, 45), pos = function (t) local a = a0 + w * t * DK.SC_SHOT; return W(math.cos(a) * r, math.sin(a) * r, h) end,
+             tgt = function () return W(0, 0, th) end }
+  end
+  K.dolly = function ()
+    local sd, d, h = S1(), b.hw + DK.scRand(1.6, 3.0), DK.scRand(0.25, 0.55)
+    local dir, len = S1(), b.hl + DK.scRand(0.8, 2.0)
+    return { fov = DK.scRand(28, 40), pos = function (t) return W(dir * len * (1 - 2 * ease(t)), sd * d, h) end,
+             tgt = function (t) return W(dir * len * (0.6 - 1.2 * ease(t)), 0, 0.45) end }
+  end
+  K.hero = function ()
+    local f, s, h = b.hl + DK.scRand(2.5, 5.0), DK.scRand(-1.6, 1.6), DK.scRand(0.25, 0.55)
+    local rise = DK.scRand(0.1, 0.35)
+    return { fov = DK.scRand(22, 32), pos = function (t) return W(f, s, h + rise * ease(t)) end, tgt = function () return W(0.3, 0, 0.45) end }
+  end
+  K.rear = function ()
+    local f, s, h = -(b.hl + DK.scRand(3.0, 5.0)), S1() * (b.hw + DK.scRand(1.2, 3.0)), DK.scRand(0.45, 1.2)
+    local push = DK.scRand(0.6, 1.4)
+    return { fov = DK.scRand(30, 40), pos = function (t) local k = 1 - push / math.sqrt(f * f + s * s) * ease(t); return W(f * k, s * k, h) end,
+             tgt = function () return W(-0.4, 0, 0.5) end }
+  end
+  K.crane = function ()
+    local r, a0 = DK.scRand(1.5, 3.5), DK.scRand(0, math.pi * 2)
+    local h, w = DK.scRand(4.0, 7.0), math.rad(DK.scRand(8, 15)) * S1()
+    return { fov = DK.scRand(40, 55), pos = function (t) local a = a0 + w * t * DK.SC_SHOT; return W(math.cos(a) * r, math.sin(a) * r, h) end,
+             tgt = function () return W(0, 0, 0.3) end }
+  end
+  K.wheel = function ()
+    if #P.wheels == 0 then return nil end
+    local i = math.random(#P.wheels)
+    if i == DK.SC.lastWheel then i = i % #P.wheels + 1 end
+    DK.SC.lastWheel = i
+    local p = P.wheels[i]
+    local sd = sideOf(p)
+    local out, f0, h = DK.scRand(0.9, 1.5), DK.scRand(-0.7, 0.7), DK.scRand(-0.1, 0.25)
+    local slide = DK.scRand(-0.35, 0.35)
+    return { close = true, fov = DK.scRand(28, 40), pos = function (t) return off(p, f0 + slide * ease(t), sd * out, h) end,
+             tgt = function () return p end }
+  end
+  K.exhaust = function ()
+    if #P.exhausts == 0 then return nil end
+    local p = DK.scPick(P.exhausts)
+    local back, s, h = DK.scRand(0.8, 1.3), DK.scRand(-0.6, 0.6), DK.scRand(0.05, 0.3)
+    local push = DK.scRand(0.1, 0.3)
+    return { close = true, fov = DK.scRand(30, 40), pos = function (t) return off(p, -(back - push * ease(t)), s, h) end,
+             tgt = function () return p end }
+  end
+  K.headlight = function ()
+    if #P.front == 0 then return nil end
+    local p = DK.scPick(P.front)
+    local fwd, s, h = DK.scRand(0.9, 1.4), sideOf(p) * DK.scRand(0.3, 0.8), DK.scRand(0, 0.2)
+    local slide = DK.scRand(-0.3, 0.3)
+    return { close = true, fov = DK.scRand(28, 38), pos = function (t) return off(p, fwd, s + slide * ease(t), h) end,
+             tgt = function () return p end }
+  end
+  K.taillight = function ()
+    if #P.rear == 0 then return nil end
+    local p = DK.scPick(P.rear)
+    local back, s, h = DK.scRand(0.9, 1.4), sideOf(p) * DK.scRand(0.3, 0.8), DK.scRand(0, 0.2)
+    local slide = DK.scRand(-0.3, 0.3)
+    return { close = true, fov = DK.scRand(28, 38), pos = function (t) return off(p, -back, s + slide * ease(t), h) end,
+             tgt = function () return p end }
+  end
+  K.interior = function ()
+    if not P.steer or not P.eyes then return nil end
+    local e, sw = P.eyes, P.steer
+    local _, es = DK.scLocal(e)
+    local _, cs = DK.scLocal({ x = b.cx, y = 0, z = b.cz })
+    local across = (cs - es) * DK.scRand(0.4, 1.4)     -- towards the middle / passenger seat
+    local lift, back = DK.scRand(-0.05, 0.08), DK.scRand(-0.15, 0.1)
+    local drift2 = DK.scRand(-0.08, 0.08)
+    return { inside = true, close = true, fov = DK.scRand(42, 56),
+             pos = function (t) return off(e, back, across + drift2 * ease(t), lift) end, tgt = function () return sw end }
+  end
+  return K
+end
+DK.SC_KINDS = { 'orbit', 'orbit', 'dolly', 'hero', 'rear', 'crane', 'wheel', 'wheel', 'exhaust', 'headlight', 'taillight', 'interior' }
+
+-- a new shot: a random kind (not one of the last two), random settings, that passes the checks
+function DK.scNextShot()
+  local sc = DK.SC
+  local K = DK.scShots()
+  for _ = 1, 24 do
+    local kind = DK.scPick(DK.SC_KINDS)
+    if kind ~= sc.hist[1] and kind ~= sc.hist[2] then
+      local shot = K[kind]()
+      if shot then
+        shot.kind = kind
+        local ok = true
+        for _, t in ipairs({ 0, 0.5, 1 }) do
+          if not DK.scSpotOK(shot.pos(t), shot.tgt(t), shot) then ok = false; break end
+        end
+        if ok then
+          sc.hist[2], sc.hist[1] = sc.hist[1], kind
+          sc.shot, sc.t, sc.cuts = shot, 0, (sc.cuts or 0) + 1
+          return true
+        end
+        sc.skipped = (sc.skipped or 0) + 1
+      end
+    end
+  end
+  -- nothing fit: a high crane shot is almost always clear
+  local shot = K.crane()
+  shot.kind = 'crane'
+  sc.shot, sc.t = shot, 0
+  return false
+end
+
+function DK.scApply()
+  local sc = DK.SC
+  local t = clamp(sc.t / DK.SC_SHOT, 0, 1)
+  local p, q = sc.shot.pos(t), sc.shot.tgt(t)
+  local dx, dy, dz = q.x - p.x, q.y - p.y, q.z - p.z
+  local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+  if d < 1e-3 then return end
+  pcall(function ()
+    sc.cam.transform.position:set(p.x, p.y, p.z)
+    sc.cam.transform.look:set(dx / d, dy / d, dz / d)
+    sc.cam.transform.up:set(0, 1, 0)
+    sc.cam.fov = sc.shot.fov
+  end)
+  pcall(function ()   -- close-ups: focus on the part (needs YEBIS for the blur)
+    sc.cam.dofFactor = sc.shot.close and 1 or 0
+    sc.cam.dofDistance = d
+  end)
+  sc.camPos = p
+end
+
+function DK.scStart(car)
+  local sc = DK.SC
+  local c = ac.grabCamera('MkElite showcase')
+  if not c then return false end
+  local l = car.look
+  local ll = math.sqrt(l.x * l.x + l.z * l.z)
+  if ll < 1e-6 then pcall(function () c:dispose() end); return false end
+  local fx, fz = l.x / ll, l.z / ll
+  local okF, fcx, fcz, fhw, fhl = pcall(DK.carFootprint, car)
+  sc.base = { fx = fx, fz = fz, rx = -fz, rz = fx,
+              cx = okF and fcx or car.position.x, cz = okF and fcz or car.position.z,
+              cy = (okF and fcx and drift.cy) or (car.position.y - 0.3),
+              hw = okF and fhw or 0.95, hl = okF and fhl or 2.25 }
+  sc.others = {}
+  local okS, sim = pcall(ac.getSim)
+  for i = 1, (okS and sim and sim.carsCount or 1) - 1 do
+    local o = ac.getCar(i)
+    if o and o.position and (o.position.x - car.position.x) ^ 2 + (o.position.z - car.position.z) ^ 2 < 1600 then sc.others[#sc.others + 1] = i end
+  end
+  sc.points = DK.scFindPoints(car)
+  sc.cam, sc.active, sc.hist, sc.cuts, sc.skipped = c, true, {}, 0, 0
+  math.randomseed(os.time() + math.floor(os.clock() * 1000))
+  DK.scNextShot()
+  DK.scApply()
+  return true
+end
+function DK.scStop()
+  local sc = DK.SC
+  if sc.cam then pcall(function () sc.cam:dispose() end) end
+  sc.cam, sc.active, sc.shot = nil, false, nil
+end
+
+-- any key, mouse button or movement, pedal or steering = input
+function DK.scInput(car)
+  local sc = DK.SC
+  local any = false
+  for k = 1, 254 do
+    local down = ac.isKeyDown(k) == true
+    if down and not sc.keysWere[k] then any = true end
+    if down and sc.idle == 0 then any = true end
+    sc.keysWere[k] = down
+  end
+  if (car.gas or 0) > 0.02 or (car.brake or 0) > 0.05 or (car.handbrake or 0) > 0.05 then any = true end
+  local st = car.steer or 0
+  if sc.lastSteer and math.abs(st - sc.lastSteer) > 1 then any = true end
+  sc.lastSteer = st
+  local m = mouse
+  if m and sc.lastMouse and (math.abs(m.x - sc.lastMouse.x) > 2 or math.abs(m.y - sc.lastMouse.y) > 2) then any = true end
+  sc.lastMouse = m and vec2(m.x, m.y) or nil
+  return any
+end
+
+function DK.updateShowcase(car, dt, typing)
+  local sc = DK.SC
+  if not S.sc_enabled then if sc.active then DK.scStop() end; sc.idle = 0; return end
+  local sim = ac.getSim()
+  local busy = WALK.active() or settingsOpen or editMode or typing or sim.isReplayActive or sim.isPaused or (car.speedKmh or 0) > 1.5
+  local input = DK.scInput(car)
+  if sc.active then
+    if input or busy then DK.scStop(); sc.idle = 0; return end
+    sc.t = sc.t + dt
+    local cut = sc.t >= DK.SC_SHOT
+    if not cut then   -- about to reach something, or the view got blocked: cut to the next shot now
+      local t = clamp(sc.t / DK.SC_SHOT, 0, 1)
+      local ahead = clamp(t + 0.15 / DK.SC_SHOT, 0, 1)
+      local okA, good = pcall(DK.scSpotOK, sc.shot.pos(ahead), sc.shot.tgt(t), sc.shot)
+      if okA and not good then cut = true; sc.early = (sc.early or 0) + 1 end
+    end
+    if cut then DK.scNextShot() end
+    DK.scApply()
+    return
+  end
+  if input or busy then sc.idle = 0 else sc.idle = sc.idle + dt end
+  if sc.idle >= DK.SC_IDLE then
+    if not DK.scStart(car) then sc.idle = 0 end
+  end
+end
+
 local resetArmedUntil = nil
 local function settingsUI()
   ui.text('Modules')
@@ -3798,6 +4158,7 @@ local function settingsUI()
   ui.separator()
 
   if ui.checkbox('Hide HUD', S.hidden) then S.hidden = not S.hidden end
+  if ui.checkbox('Showcase cameras when parked (10 s with no input)', S.sc_enabled) then S.sc_enabled = not S.sc_enabled end
   ui.text('Keys: click a box, then press a key, wheel or gamepad button')
   local function keyRow(label, b)
     ui.text(label)
@@ -4053,6 +4414,11 @@ function script.update(dt)
   local okWalk, errWalk = pcall(WALK.update, dt, car, isTyping())
   if not okWalk and not loggedErr.walk then loggedErr.walk = true; ac.log('MkElite HUD: walking failed: ' .. tostring(errWalk)) end
   if not car then return end
+  local okSc, errSc = pcall(DK.updateShowcase, car, dt, isTyping())
+  if not okSc then
+    pcall(DK.scStop)
+    if not loggedErr.showcase then loggedErr.showcase = true; ac.log('MkElite HUD: showcase failed: ' .. tostring(errSc)) end
+  end
   updateShift(car, dt)
   updateBoostFx(car, dt)
   pcall(updateRace, dt)
@@ -4191,6 +4557,7 @@ function script.drawUI()
   local screen = ui.windowSize()
   mouse = ui.mousePos()
   clicked = ui.mouseClicked(ui.MouseButton.Left)
+  if DK.SC.active then return end            -- showcase cameras: clean picture, no HUD
   if settingsOpen then drawSettingsWindow(screen) end
   if welcome.t > 0 then pcall(drawWelcome, screen) end
   pcall(drawLbReminder, screen)
@@ -4240,6 +4607,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.drift = drift
   H.driftOn = driftOn
   H.cu = DK.cu
+  H.SC = DK.SC
   H.DK = DK
   H.forceDrift = FORCE_DRIFT
   H.clipGap = clipGap
