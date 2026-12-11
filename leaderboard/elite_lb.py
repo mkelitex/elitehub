@@ -35,6 +35,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 VERSION = 1
+DEFAULT_VERIFY = 'http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://144.126.154.106:8095'
+SERVICE_FILE = '/etc/systemd/system/elite-lb.service'
 BOARDS = ('drag', 'drift', 'tandem', 'cutup')
 LOWER_IS_BETTER = {'drag': True, 'drift': False, 'tandem': False, 'cutup': False}
 
@@ -496,6 +498,41 @@ def cmd_bans(db, args):
         print(f'  {r["key"]:<32} {when(r["created"])}  {r["reason"]}')
 
 
+def service_verify_list():
+    """The --verify list the installed service runs with (from its systemd file), else the default."""
+    try:
+        with open(SERVICE_FILE) as f:
+            m = re.search(r'--verify\s+(\S+)', f.read())
+        if m:
+            return m.group(1).strip('"\''), SERVICE_FILE
+    except OSError:
+        pass
+    return DEFAULT_VERIFY, 'default list'
+
+
+def cmd_check(args):
+    urls, src = (args.verify, 'given') if args.verify is not None else service_verify_list()
+    urls = [u.rstrip('/') for u in urls.split(',') if u]
+    print(f'Servers ({src}):')
+    if not urls:
+        print('  none: verification is off, anyone can submit')
+        return 0
+    bad = 0
+    for u in urls:
+        try:
+            with urllib.request.urlopen(u + '/api/details', timeout=4) as r:
+                data = json.loads(r.read().decode('utf-8', 'replace'))
+        except Exception as e:
+            bad += 1
+            print(f'  {u:<34} NOT REACHABLE ({e}) -> players on it can\'t save results')
+            continue
+        cars = [c for c in ((data.get('players') or {}).get('Cars') or []) if c.get('IsConnected') and c.get('DriverName')]
+        print(f'  {u:<34} ok, {len(cars)} player(s) connected')
+        for c in cars:
+            print(f'      {c["DriverName"]}  ({c.get("Model") or "?"})')
+    return 1 if bad else 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description='MkElite leaderboard (drag + drift, per car)')
     p.add_argument('--db', default=default_db(), help='SQLite file (default: leaderboard.db next to this script)')
@@ -504,7 +541,7 @@ def main(argv=None):
     s = sub.add_parser('serve', help='run the leaderboard service')
     s.add_argument('--host', default='0.0.0.0')
     s.add_argument('--port', type=int, default=8095)
-    s.add_argument('--verify', default='http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://144.126.154.106:8095',
+    s.add_argument('--verify', default=DEFAULT_VERIFY,
                    help='AssettoServer HTTP address(es), comma separated; only connected players can submit. "" = off')
 
     s = sub.add_parser('cars', help='cars that have records')
@@ -527,10 +564,14 @@ def main(argv=None):
     s = sub.add_parser('unban')
     s.add_argument('player')
     sub.add_parser('bans')
+    s = sub.add_parser('check', help='which servers the leaderboard can reach, and who it sees on them')
+    s.add_argument('--verify', help='servers to check (default: the running service\'s list)')
 
     args = p.parse_args(argv)
     if args.cmd == 'serve':
         return serve(args)
+    if args.cmd == 'check':
+        return cmd_check(args)
     db = connect(args.db)
     try:
         {'cars': cmd_cars, 'top': cmd_top, 'find': cmd_find, 'remove': cmd_remove, 'reset': cmd_reset,

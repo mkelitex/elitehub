@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-11.7'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-11.8'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -842,7 +842,13 @@ local function lbSubmit(board, value, extra, duration)
       if data and data.ok then
         LB.known[board] = data.best
         LB.status = ''
+        LB.submitErr = nil
         if LB.open and DK.lbViewHas(LB.open, board) then LB.refresh = 0 end
+      elseif status and status >= 400 and status < 500 then
+        -- rejected (e.g. the leaderboard can't see you on this server): kept on the board until a result is saved
+        local e = lbError(err, status, data)
+        if e:find('not connected', 1, true) then e = "leaderboard can't see you on this server" end
+        LB.submitErr = 'Not saved: ' .. e
       else
         LB.status = lbError(err, status, data)
       end
@@ -2829,10 +2835,10 @@ function DK.boardColumn(x, o, k, board, title, editing, all)
     ui.dwriteDrawText(val, fs, vec2(x + W - 14 * k - ui.measureDWriteText(val, fs).x, y), A(col))
   end
   local foot
-  local bst = LB.status ~= '' and LB.status or (LB.boardStatus and LB.boardStatus[key])
+  local bst = LB.status ~= '' and LB.status or (LB.boardStatus and LB.boardStatus[key]) or LB.submitErr
   if bst then foot = DK.hideUrls(bst)
   elseif not data and not editing then foot = 'Loading...'
-  elseif data and data.note then foot = 'Join from a server to see its best'
+  elseif data and data.note then foot = 'Leaderboard can\'t see you on this server'
   elseif data and #data.rows == 0 then foot = all and 'No records on this server yet' or 'No records for this car yet'
   elseif data and data.you then
     local v = board == 'drag' and string.format('%.3f', data.you.value) or fmtInt(data.you.value)

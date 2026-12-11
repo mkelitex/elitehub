@@ -68,6 +68,7 @@ sudo elite-lb reset drift                   # wipe the drift board (asks to type
 sudo elite-lb reset tandem                  # wipe the tandem drift board
 sudo elite-lb top tandem ks_nissan_gtr      # top tandem drift chains for a car
 sudo elite-lb reset cutup                   # wipe the cut up board
+sudo elite-lb check                         # which servers the leaderboard can reach, and who it sees on them
 sudo elite-lb reset drag --car ks_nissan_gtr  # wipe one car on one board
 sudo elite-lb reset all                     # wipe everything
 sudo elite-lb ban "Some Cheater" --reason "fake times"   # removes their records, blocks new ones
