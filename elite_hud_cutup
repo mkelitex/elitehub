@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'cutup'
-local HUD_BUILD = '2026-12-11.1'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-11.2'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -213,11 +213,11 @@ local MODULES = {
   { id = 'race',   name = 'Drag strip (tree + results)', w = 260, h = 250, x = 0.285, y = 0.030, s = 1.0 },
   -- drift edition: lower, in the middle of the view; street edition: top, clear of the shift light below it
   { id = 'drift',  name = 'Drift score',        w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'drift' and 0.200 or 0.010, s = 1.0 },
-  { id = 'cutup',  name = 'Cut up score',       w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'cutup' and 0.200 or 0.010, s = 1.0 },
+  { id = 'cutup',  name = 'Cut up score',       w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'cutup' and 0.035 or 0.010, s = 1.0 },
   { id = 'board',  name = 'Leaderboard (L)',    w = 340, h = 330, x = 0.010, y = 0.420, s = 1.0 },
 }
 
-local LAYOUT_VERSION = 6
+local LAYOUT_VERSION = 7
 
 local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer = 0,
   opacity = 1.0,          -- fixed HUD opacity
@@ -290,6 +290,7 @@ end
 -- cut up server: cut up mode on, and its own set of saved settings ('cutupsrv_' keys)
 if HUD_EDITION == 'cutup' and not FORCE_DRIFT then
   defaults.cu_enabled, defaults.cu_sounds = true, true
+  defaults.on_shift = false                          -- no shift light on the cut up server (drag timer stays)
 end
 local S = ac.storage(defaults, FORCE_DRIFT and 'driftsrv_' or (HUD_EDITION == 'cutup' and 'cutupsrv_' or nil))
 local function driftOn() return FORCE_DRIFT or S.dm_enabled == true end
@@ -313,6 +314,10 @@ if (S.layoutVer or 0) < 3 then                 -- new drag timer row defaults
 end
 if (S.layoutVer or 0) < 6 and HUD_EDITION == 'drift' then   -- drift score moved lower on the drift server
   S.x_drift, S.y_drift = 0.4063, 0.200
+end
+if (S.layoutVer or 0) < 7 and HUD_EDITION == 'cutup' and not FORCE_DRIFT then   -- cut up: score at the top, no shift light
+  S.x_cutup, S.y_cutup = 0.4063, 0.035
+  S.on_shift = false
 end
 S.layoutVer = LAYOUT_VERSION
 
