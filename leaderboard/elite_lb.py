@@ -35,7 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 VERSION = 1
-DEFAULT_VERIFY = 'http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://144.126.154.106:8095'
+DEFAULT_VERIFY = 'http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://154.53.44.125:8087,http://144.126.154.106:8095'
 SERVICE_FILE = '/etc/systemd/system/elite-lb.service'
 BOARDS = ('drag', 'drift', 'tandem', 'cutup')
 LOWER_IS_BETTER = {'drag': True, 'drift': False, 'tandem': False, 'cutup': False}

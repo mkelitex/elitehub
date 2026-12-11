@@ -4,11 +4,11 @@
 # Optional settings (put in front of the command):
 #   PORT=8095      port the HUD connects to (must not be one of the servers' HTTP_PORTs)
 #   VERIFY=...     AssettoServer addresses (http://IP:HTTP_PORT); only players connected to one of them can submit.
-#                  Default: 154.53.44.125 ports 8083, 8090, 8088, 8089 and 144.126.154.106 port 8095
+#                  Default: 154.53.44.125 ports 8083, 8090, 8088, 8089, 8087 and 144.126.154.106 port 8095
 set -euo pipefail
 
 PORT="${PORT:-8095}"
-VERIFY="${VERIFY:-http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://144.126.154.106:8095}"
+VERIFY="${VERIFY:-http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://154.53.44.125:8087,http://144.126.154.106:8095}"
 DIR=/opt/elite-lb
 SVC_USER=elite-lb
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

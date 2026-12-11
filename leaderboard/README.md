@@ -18,12 +18,13 @@ By default the leaderboard listens on port **8095**. A result is accepted only f
 | Drag | http://154.53.44.125:8090 |
 | Drag 2 | http://154.53.44.125:8088 |
 | Drag 3 | http://154.53.44.125:8089 |
+| Server on port 8087 | http://154.53.44.125:8087 |
 | Server on 144.126.154.106 | http://144.126.154.106:8095 |
 
 If you add a server or change a port, run the install again with the full list:
 
 ```bash
-sudo VERIFY=http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://144.126.154.106:8095,http://IP:NEWPORT bash install.sh
+sudo VERIFY=http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://154.53.44.125:8087,http://144.126.154.106:8095,http://IP:NEWPORT bash install.sh
 ```
 
 The leaderboard's own port can't be a server's `HTTP_PORT` on the same machine (the install script stops if it is). Servers on other machines can use any port.
