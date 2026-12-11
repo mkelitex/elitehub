@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'cutup'
-local HUD_BUILD = '2026-12-11.6'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-11.7'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1465,7 +1465,9 @@ function DK.multUp(before, after, headline, col, prefix, timed)
 end
 
 -- hard crash / object hit sound, at most once a second
+DK.HIT_SOUND_KMH = 5 * MPH_KMH   -- hit / crash sound only if you were going at least 5 mph just before it
 function DK.whack()
+  if (drift.impactKmh or 99) < DK.HIT_SOUND_KMH then return end
   if drift.clock - (drift.whackT or -10) < 1 then return end
   drift.whackT = drift.clock
   driftSound('whack')
@@ -1872,6 +1874,7 @@ local function updateDrift(car, dt)
   h[#h + 1] = { t = drift.clock, v = kmh }
   while #h > 1 and drift.clock - h[1].t > DK.CRASH_WINDOW do table.remove(h, 1) end
   local crashed = h[1].v - kmh > DK.CRASH_KMH
+  drift.impactKmh = h[1].v                  -- your speed just before anything that happens this frame
   -- teleport (back to pits, reset): a big jump in one frame is not a crash
   local pos = car.position
   if drift.lastPos and (pos.x - drift.lastPos.x) ^ 2 + (pos.z - drift.lastPos.z) ^ 2 > 25 then
@@ -1994,6 +1997,7 @@ DK.cu = { score = 0, mult = 1, holdT = 0, clock = 0, passes = {}, lanes = {}, la
 
 function DK.cuSound(kind)
   if not S.cu_sounds then return end
+  if kind == 'whack' and (DK.cu.impactKmh or 99) < DK.HIT_SOUND_KMH then return end   -- bumped while (nearly) stopped
   playFile(DRIFT_SOUNDS[kind], S.cu_volume, 'cut up ' .. kind, 'drift_' .. kind, false, DRIFT_SOUND_SOURCE)
 end
 function DK.cuPopup(label, col, sub) local cu = DK.cu; cu.pop, cu.popCol, cu.popSub, cu.popT = label, col, sub, DK.DRIFT_POP_TIME end
@@ -2257,6 +2261,7 @@ function DK.updateCutup(car, dt)
   h[#h + 1] = { t = cu.clock, v = kmh }
   while #h > 1 and cu.clock - h[1].t > DK.CRASH_WINDOW do table.remove(h, 1) end
   local crashed = h[1].v - kmh > DK.CRASH_KMH
+  cu.impactKmh = h[1].v                     -- your speed just before anything that happens this frame
   local teleport = cu.lastPos and (pos.x - cu.lastPos.x) ^ 2 + (pos.z - cu.lastPos.z) ^ 2 > 25
   cu.lastPos = { x = pos.x, z = pos.z }
   if teleport then cu.hist = { { t = cu.clock, v = kmh } }; DK.cuResetRun(); cu.onc = false end
