@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'cutup'
-local HUD_BUILD = '2026-12-11.10'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-12.1'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -269,7 +269,8 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   cu_volume = 0.25,
   cu_tick = true,         -- cut up: tick sound while driving oncoming
   cu_best = 0,            -- best cut up run
-  sc_enabled = true }     -- showcase cameras after 10 s parked with no input
+  sc_enabled = true,      -- showcase cameras after 10 s parked with no input
+  fl_enabled = true }     -- KERS exhaust pops
 for _, m in ipairs(MODULES) do
   defaults['on_' .. m.id] = true
   defaults['x_' .. m.id]  = m.x
@@ -3974,6 +3975,125 @@ if not WSYNC_OK then
 end
 
 ---------------------------------------------------------------------------
+-- KERS EXHAUST POPS: hold the KERS key (AC's own KERS binding, keyboard / wheel / gamepad) at full throttle
+-- above 15 mph and the exhausts pop: flames on FL_ON seconds, off FL_OFF seconds, repeating, until KERS is
+-- let go. CSP's own flame particles (ac.Particles.Flame), from each car's flames.ini exhaust positions.
+-- Everyone sees everyone's: the on / off goes to the other players like the walking sync.
+---------------------------------------------------------------------------
+DK.FL_ON, DK.FL_OFF = 0.2, 0.2
+DK.FL_MIN_KMH = 15 * MPH_KMH
+DK.FL_GAS = 0.95          -- "full throttle"
+DK.FL_SPEED = 6           -- m/s the flame leaves the exhaust with (on top of the car's speed)
+DK.FL_OK, DK.FL = pcall(function ()
+  local api = { active = {}, clock = 0, sent = 0 }
+  local active = api.active                -- [car index] = time its pops started
+  local seen = {}                          -- [car index] = last on-message time (others)
+  local info = {}                          -- [car index] = { model, ex = { {x,y,z,dx,dy,dz} } }
+  local kers
+  pcall(function () kers = ac.ControlButton('KERS') end)   -- AC's own KERS binding from controls.ini
+  api.kers = kers
+  local emitter
+  pcall(function ()
+    emitter = ac.Particles.Flame({ color = rgbm(0.5, 0.5, 0.5, 0.5), size = 0.2, temperatureMultiplier = 1, flameIntensity = 1 })
+  end)
+  api.emitter = emitter
+
+  local function onMsg(sender, m)
+    if not sender or sender.index == 0 then return end
+    if m.on then
+      if not active[sender.index] then active[sender.index] = api.clock end
+      seen[sender.index] = api.clock
+    else active[sender.index], seen[sender.index] = nil, nil end
+  end
+  local send = function () end            -- no online events (older CSP): your own flames still work
+  pcall(function () send = ac.OnlineEvent({ ac.StructItem.key('mkeliteFlamesV1'), on = ac.StructItem.boolean() }, onMsg) end)
+
+  -- exhausts of a car, in its own model coordinates (flames.ini FLAME_n POSITION / DIRECTION)
+  local function exhausts(idx)
+    local model = ''
+    pcall(function () model = tostring(ac.getCarID(idx) or '') end)
+    local e = info[idx]
+    if e and e.model == model then return e.ex end
+    local ex = {}
+    pcall(function ()
+      for name, sec in pairs(ac.INIConfig.carData(idx, 'flames.ini').sections or {}) do
+        if tostring(name):find('^FLAME_') then
+          local x, y, z = DK.scVec(sec, 'POSITION')
+          if x then
+            local dx, dy, dz = DK.scVec(sec, 'DIRECTION')
+            if not dx then dx, dy, dz = 0, 0, -1 end
+            ex[#ex + 1] = { x, y, z, dx, dy, dz }
+          end
+        end
+      end
+    end)
+    if #ex == 0 then ex[1] = { 0, 0.3, -2.2, 0, 0, -1 } end   -- no flames.ini: middle of the back
+    info[idx] = { model = model, ex = ex }
+    return ex
+  end
+
+  -- model coordinates -> world (the car's own node), point and direction
+  local function toWorld(idx, c, p)
+    local okT, wp, wd = pcall(function ()
+      local m = ac.findNodes('carRoot:' .. idx):getWorldTransformationRaw()
+      return m:transformPoint(vec3(p[1], p[2], p[3])), m:transformVector(vec3(p[4], p[5], p[6]))
+    end)
+    if okT and wp and wp.x then return wp, wd end
+    local l, u = c.look, c.up or vec3(0, 1, 0)
+    local sx, sy, sz = u.y * l.z - u.z * l.y, u.z * l.x - u.x * l.z, u.x * l.y - u.y * l.x   -- car's left
+    local pos = vec3(c.position.x + sx * p[1] + u.x * p[2] + l.x * p[3], c.position.y + sy * p[1] + u.y * p[2] + l.y * p[3],
+                     c.position.z + sz * p[1] + u.z * p[2] + l.z * p[3])
+    local dir = vec3(sx * p[4] + u.x * p[5] + l.x * p[6], sy * p[4] + u.y * p[5] + l.y * p[6], sz * p[4] + u.z * p[5] + l.z * p[6])
+    return pos, dir
+  end
+
+  function api.kersDown()
+    if not kers then return false end
+    local okK, d = pcall(function () return kers:down() end)
+    return okK and d == true
+  end
+
+  function api.update(dt, car)
+    api.clock = api.clock + dt
+    -- you
+    local want = S.fl_enabled and car and (car.speedKmh or 0) > DK.FL_MIN_KMH and (car.gas or 0) >= DK.FL_GAS and api.kersDown()
+    if want and not active[0] then active[0] = api.clock; send({ on = true }); api.sent = api.clock
+    elseif want and api.clock - api.sent > 1 then send({ on = true }); api.sent = api.clock      -- late joiners
+    elseif not want and active[0] then active[0] = nil; send({ on = false }) end
+    -- others: gone if no word for 3 s
+    for idx, t in pairs(seen) do if api.clock - t > 3 then active[idx], seen[idx] = nil, nil end end
+    if not S.fl_enabled or not emitter then return end
+    local cyc = DK.FL_ON + DK.FL_OFF
+    for idx, t0 in pairs(active) do
+      local c = ac.getCar(idx)
+      if c and c.position and ((api.clock - t0 + 1e-6) % cyc) < DK.FL_ON then   -- (1e-6: frame times add up a hair short)
+        local v = c.velocity or vec3(0, 0, 0)
+        for _, p in ipairs(exhausts(idx)) do
+          local wp, wd = toWorld(idx, c, p)
+          emitter.carIndex = idx
+          emitter:emit(wp, vec3(v.x + wd.x * DK.FL_SPEED, v.y + wd.y * DK.FL_SPEED, v.z + wd.z * DK.FL_SPEED), 1)
+        end
+      end
+    end
+  end
+
+  function api.settingsUI()
+    if ui.checkbox('KERS exhaust pops (full throttle over 15 mph)', S.fl_enabled) then S.fl_enabled = not S.fl_enabled end
+    local bound
+    pcall(function () bound = kers and kers:boundTo() end)
+    ui.text(string.format('KERS key: %s%s', bound or 'not set in AC controls', api.kersDown() and '  (held)' or ''))
+  end
+  api.test = { info = info, seen = seen }
+  return api
+end)
+if not DK.FL_OK then
+  ac.log('MkElite HUD: exhaust pops unavailable: ' .. tostring(DK.FL))
+  local why = tostring(DK.FL)
+  DK.FL = { update = function () end, settingsUI = function () ui.text('Exhaust pops unavailable: ' .. why:gsub('^.-:%d+: ', ''):sub(1, 34)) end,
+            active = {}, test = {} }
+end
+
+---------------------------------------------------------------------------
 -- SHOWCASE: parked with no input for SC_IDLE seconds = cinematic cameras around the car (like Forza / GTA),
 -- a new shot every SC_SHOT seconds, any key / mouse / pedal / steering ends it SC_EXIT seconds later. Wide orbits, low dollies,
 -- hero shots and close-ups of the wheels, exhausts (flames.ini, ext_config), headlights / tail lights
@@ -4509,6 +4629,10 @@ local function settingsUI()
   drawSoundLog()
   ui.separator()
 
+  ui.text('Exhaust flames')
+  DK.FL.settingsUI()
+  ui.separator()
+
   ui.text('Drag strip (tracks with the drag tree only)')
   if ui.checkbox('Tree countdown', S.raceTree) then S.raceTree = not S.raceTree end
   ui.sameLine(210)
@@ -4743,6 +4867,8 @@ function script.update(dt)
   pbFx.cutup = math.max(0, pbFx.cutup - dt)
   pcall(lbUpdate, dt)
   pcall(updateDriftTest, dt)
+  local okFl, errFl = pcall(DK.FL.update, dt, car)
+  if not okFl and not loggedErr.flames then loggedErr.flames = true; ac.log('MkElite HUD: exhaust pops failed: ' .. tostring(errFl)) end
   local okWs, errWs = pcall(WSYNC.update, dt)
   if not okWs and not loggedErr.wsync then loggedErr.wsync = true; ac.log('MkElite HUD: walking sync failed: ' .. tostring(errWs)) end
   local okDrift, errDrift = pcall(updateDrift, car, dt)
@@ -4926,6 +5052,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.cu = DK.cu
   H.race = race
   H.SC = DK.SC
+  H.FL = DK.FL
   H.DK = DK
   H.forceDrift = FORCE_DRIFT
   H.clipGap = clipGap
