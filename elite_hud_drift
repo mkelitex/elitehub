@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-12.2'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-17.1'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -4408,6 +4408,9 @@ function DK.scStart(car)
   local sc = DK.SC
   local c = ac.grabCamera('MkElite showcase')
   if not c then return false end
+  -- the depth of field before the showcase: put back when it ends (CSP keeps the last value otherwise)
+  sc.dof0 = nil
+  pcall(function () sc.dof0 = { factor = c.dofFactor, distance = c.dofDistance } end)
   local l = car.look
   local ll = math.sqrt(l.x * l.x + l.z * l.z)
   if ll < 1e-6 then pcall(function () c:dispose() end); return false end
@@ -4432,7 +4435,14 @@ function DK.scStart(car)
 end
 function DK.scStop()
   local sc = DK.SC
-  if sc.cam then pcall(function () sc.cam:dispose() end) end
+  if sc.cam then
+    pcall(function ()   -- no blur left behind when you drive off
+      local d = sc.dof0
+      sc.cam.dofFactor = d and tonumber(d.factor) or 0
+      if d and tonumber(d.distance) then sc.cam.dofDistance = d.distance end
+    end)
+    pcall(function () sc.cam:dispose() end)
+  end
   sc.cam, sc.active, sc.shot, sc.exitT = nil, false, nil, nil
 end
 
