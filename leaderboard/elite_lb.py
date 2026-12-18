@@ -302,11 +302,14 @@ class Service:
         if server is None and self.verifier.urls:
             return 200, {'ok': True, 'board': board, 'scope': 'server', 'rows': [], 'you': None, 'total': 0,
                          'note': 'not on a known server'}
-        where, args = 'board=?', [board]
-        if server:                                  # '' = verification off: the whole board
-            where, args = 'board=? AND server=?', [board, server]
         db = connect(self.db_path)
         try:
+            where, args = 'board=?', [board]
+            if server:                              # '' = verification off: the whole board
+                saved = [r[0] for r in db.execute('SELECT DISTINCT server FROM records WHERE board=?', (board,))]
+                servers = [v for v in saved if same_server(v, server)] or [server]
+                where = 'board=? AND server IN (%s)' % ','.join('?' * len(servers))
+                args = [board] + servers
             rows = db.execute(f'SELECT player_id, player_name, value, extra, created, car_name, car FROM records '
                               f'WHERE {where} ORDER BY value {order_sql(board)}, created ASC LIMIT ?', args + [limit]).fetchall()
             out, rank, prev = [], 0, None
@@ -328,6 +331,27 @@ class Service:
             return 200, {'ok': True, 'board': board, 'scope': 'server', 'rows': out, 'you': you, 'total': total}
         finally:
             db.close()
+
+
+LOOPBACK = ('127.0.0.1', 'localhost', '::1', '')
+
+
+def host_port(url):
+    u = urlparse(url if '://' in url else 'http://' + url)
+    return (u.hostname or '').lower(), u.port
+
+
+def same_server(stored, current):
+    """Is a record's server (as saved) the server the player is on now? A record saved before servers were
+    recorded ('') counts for every server; a server saved under a local address (127.0.0.1:8083, the old
+    default list) is the same server as its public address with that port (154.53.44.125:8083)."""
+    if not stored or stored == current:
+        return True
+    sh, sp = host_port(stored)
+    ch, cp = host_port(current)
+    if sp is None or sp != cp:
+        return False
+    return sh == ch or sh in LOOPBACK
 
 
 def make_handler(service):
