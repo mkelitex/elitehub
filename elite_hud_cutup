@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'cutup'
-local HUD_BUILD = '2026-12-17.1'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-17.3'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -877,6 +877,7 @@ local function lbCycle()
   if LB.url == '' then return end
   local order = DK.lbOrder()
   local nxt = nil
+  LB.auto = false                              -- the player is in charge of the board now
   if LB.open == nil then nxt = order[1]
   else
     for i, b in ipairs(order) do if b == LB.open then nxt = order[i + 1] end end
@@ -4433,17 +4434,37 @@ function DK.scStart(car)
   DK.scApply()
   return true
 end
+-- Ending: camera values only apply on the next frame, so the camera is handed back to AC's own values
+-- (ownShare 0, DOF = AC's current DOF) and kept SC_RELEASE_FRAMES more frames before it's let go;
+-- let go at once, CSP keeps the showcase's last DOF (the blur that stayed until a pause).
+DK.SC_RELEASE_FRAMES = 2
+function DK.scBackToAC(cam)
+  pcall(function () cam.ownShare = 0 end)
+  pcall(function ()
+    local d0 = DK.SC.dof0
+    local f = tonumber(cam.dofFactorOriginal) or (d0 and tonumber(d0.factor)) or 0
+    local d = tonumber(cam.dofDistanceOriginal) or (d0 and tonumber(d0.distance))
+    cam.dofFactor = f
+    if d then cam.dofDistance = d end
+  end)
+end
 function DK.scStop()
   local sc = DK.SC
-  if sc.cam then
-    pcall(function ()   -- no blur left behind when you drive off
-      local d = sc.dof0
-      sc.cam.dofFactor = d and tonumber(d.factor) or 0
-      if d and tonumber(d.distance) then sc.cam.dofDistance = d.distance end
-    end)
-    pcall(function () sc.cam:dispose() end)
+  if sc.cam and not sc.releasing then
+    DK.scBackToAC(sc.cam)
+    sc.releasing = DK.SC_RELEASE_FRAMES
   end
-  sc.cam, sc.active, sc.shot, sc.exitT = nil, false, nil, nil
+  sc.active, sc.shot, sc.exitT = false, nil, nil
+end
+function DK.scRelease()                     -- called every frame; lets go of the camera once handed back
+  local sc = DK.SC
+  if not sc.releasing or not sc.cam then return end
+  DK.scBackToAC(sc.cam)
+  sc.releasing = sc.releasing - 1
+  if sc.releasing <= 0 then
+    pcall(function () sc.cam:dispose() end)
+    sc.cam, sc.releasing = nil, nil
+  end
 end
 
 -- any key, mouse button or movement, pedal or steering = input
@@ -4468,6 +4489,7 @@ end
 
 function DK.updateShowcase(car, dt, typing)
   local sc = DK.SC
+  if sc.releasing then DK.scRelease(); sc.idle = 0; return end
   if not S.sc_enabled then if sc.active then DK.scStop() end; sc.idle = 0; return end
   local sim = ac.getSim()
   local hardBusy = WALK.active() or settingsOpen or editMode or typing or sim.isReplayActive or sim.isPaused
@@ -4922,6 +4944,13 @@ function script.update(dt)
   end
   if not welcome.shown and car.speedKmh > WELCOME_KMH then welcome.shown, welcome.t = true, WELCOME_TIME end
   welcome.t = math.max(0, welcome.t - dt)
+  -- the leaderboard (first L view) shows with the welcome card and goes when it goes; pressing L meanwhile
+  -- hands it over to the player
+  if welcome.t > 0 and not LB.autoDone and LB.url ~= '' and LB.open == nil then
+    LB.open, LB.refresh, LB.auto, LB.autoDone = DK.lbOrder()[1], 0, true, true
+  elseif LB.auto and welcome.t <= 0 then
+    LB.open, LB.auto = nil, false
+  end
 
   if detectDraft(car) then draft.hold = 0.25 else draft.hold = math.max(0, draft.hold - dt) end
   draft.active = draft.hold > 0
@@ -5050,6 +5079,11 @@ function script.drawUI()
   for _, m in ipairs(MODULES) do
     if moduleShown(m) then
       local o, k, p2 = moduleRect(m, screen)
+      if m.id == 'board' and LB.auto and welcome.t > 0 then      -- next to the welcome card: never on top of it
+        local cardL = screen.x * 0.5 - 320 * (screen.y / 1080) - 12
+        local w = DK.moduleW(m)
+        if o.x < screen.x * 0.5 and o.x + w * k > cardL then k = math.max(k * 0.5, (cardL - o.x) / w) end
+      end
       local ok, err = pcall(draw[m.id], o, k, car, editMode)
       if not ok and not loggedErr[m.id] then
         loggedErr[m.id] = true
