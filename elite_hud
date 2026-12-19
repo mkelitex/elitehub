@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-17.3'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-19.1'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -2762,6 +2762,20 @@ function draw.cutup(o, k, _, editing)
   DK.drawPop(cx, o, k, th, popT, popCol, popText, popSub)
 end
 
+-- showcase watching another player: "Spectating: Name" top left
+function DK.drawSpectating(screen)
+  local k = screen.y / 1080
+  local name = ''
+  pcall(function () name = ac.getDriverName(DK.SC.idx) or '' end)
+  local txt = 'Spectating: ' .. name
+  ui.pushDWriteFont(DT_FONT_BOLD)
+  local fs = 24 * k
+  local w = ui.measureDWriteText(txt, fs).x
+  ui.drawRectFilled(vec2(24 * k, 24 * k), vec2(44 * k + w, 66 * k), rgbm(0, 0, 0, 0.55), 6 * k)
+  ui.dwriteDrawText(txt, fs, vec2(34 * k, 31 * k), rgbm(1, 1, 1, 0.95))
+  ui.popDWriteFont()
+end
+
 -- Race progress strip: start at the bottom, finish at the top; your arrow, a marker per opponent with
 -- their name, your place (1 / 2) on top
 function draw.progress(o, k, _, editing)
@@ -4117,6 +4131,44 @@ if not DK.FL_OK then
 end
 
 ---------------------------------------------------------------------------
+-- PRESENCE: every player's HUD says "I'm here" every PR_EVERY seconds. AI traffic runs no script, so a car
+-- that has said it lately is a real player (the showcase only spectates those).
+---------------------------------------------------------------------------
+DK.PR_EVERY, DK.PR_FRESH = 5, 15
+DK.PR_OK, DK.PR = pcall(function ()
+  local api = { clock = 0, sentT = -100 }
+  local seen = {}
+  api.seen = seen
+  local send = function () end
+  pcall(function ()
+    send = ac.OnlineEvent({ ac.StructItem.key('mkelitePresenceV1'), v = ac.StructItem.uint8() }, function (sender)
+      if sender and sender.index and sender.index ~= 0 then seen[sender.index] = api.clock end
+    end)
+  end)
+  function api.update(dt)
+    api.clock = api.clock + dt
+    if api.clock - api.sentT >= DK.PR_EVERY then api.sentT = api.clock; pcall(send, { v = 1 }) end
+  end
+  function api.isReal(idx)
+    if not idx or idx == 0 then return false end
+    local t = seen[idx]
+    if not t or api.clock - t > DK.PR_FRESH then return false end
+    local c = ac.getCar(idx)
+    if not c or c.isConnected == false or c.isAIControlled == true then return false end
+    return true
+  end
+  function api.players()
+    local out = {}
+    for idx in pairs(seen) do if api.isReal(idx) then out[#out + 1] = idx end end
+    return out
+  end
+  return api
+end)
+if not DK.PR_OK then
+  DK.PR = { update = function () end, isReal = function () return false end, players = function () return {} end, seen = {} }
+end
+
+---------------------------------------------------------------------------
 -- SHOWCASE: parked with no input for SC_IDLE seconds = cinematic cameras around the car (like Forza / GTA),
 -- a new shot every SC_SHOT seconds, any key / mouse / pedal / steering ends it SC_EXIT seconds later. Wide orbits, low dollies,
 -- hero shots and close-ups of the wheels, exhausts (flames.ini, ext_config), headlights / tail lights
@@ -4129,18 +4181,59 @@ DK.SC_CLEAR = 0.35        -- m the camera keeps from the track and other cars
 DK.SC_PACE  = 0.10        -- every shot moves at this pace: camera speed = PACE x its distance to what it
                           -- looks at (m/s), so wide and close shots drift across the screen alike. Steady, no easing.
 DK.SC_EXIT  = 1.5         -- s the showcase keeps going after a key / pedal / steering before the camera comes back
-DK.SC = { idle = 0, active = false, t = 0, hist = {}, keysWere = {} }
+DK.SC_SPECTATE_AFTER = 10 -- s on a car before the showcase moves on to (another) real online player
+DK.SC_SLOW_KMH = 10 * MPH_KMH   -- a watched player under 10 mph ...
+DK.SC_SLOW_T = 10               -- ... for 10 s: on to the next player (or back to you)
+DK.SC = { idle = 0, active = false, t = 0, hist = {}, keysWere = {}, idx = 0, onT = 0, slowT = 0 }
 function DK.scRand(a, b) return a + (b - a) * math.random() end
 function DK.scPick(list) return list[math.random(#list)] end
 
--- car-local point (as in the car's INI files) to the world
+-- car-local point (as in the car's INI files) of the watched car to the world
 function DK.scToWorld(lx, ly, lz)
+  local idx = DK.SC.idx or 0
   local ok, w = pcall(function ()
-    return ac.findNodes('carRoot:0'):getWorldTransformationRaw():transformPoint(vec3(lx, ly, lz))
+    return ac.findNodes('carRoot:' .. idx):getWorldTransformationRaw():transformPoint(vec3(lx, ly, lz))
   end)
   if ok and w and w.x then return { x = w.x, y = w.y, z = w.z } end
-  local car, b = ac.getCar(0), DK.SC.base
+  local car, b = ac.getCar(idx), DK.SC.base
   return { x = car.position.x - b.rx * lx + b.fx * lz, y = car.position.y + ly, z = car.position.z - b.rz * lx + b.fz * lz }
+end
+-- the base (centre, heading, size) of the watched car, set up when it's picked ...
+function DK.scSetBase(idx)
+  local sc = DK.SC
+  local car = ac.getCar(idx)
+  if not car or not car.position or not car.look then return false end
+  local l = car.look
+  local ll = math.sqrt(l.x * l.x + l.z * l.z)
+  if ll < 1e-6 then return false end
+  local fx, fz = l.x / ll, l.z / ll
+  local okF, fcx, fcz, fhw, fhl = pcall(DK.carFootprint, car)
+  if not (okF and fcx) then fcx, fcz, fhw, fhl = car.position.x, car.position.z, 0.95, 2.25 end
+  local cy = (okF and idx == 0 and drift.cy) or (car.position.y - 0.3)
+  local dx, dz = fcx - car.position.x, fcz - car.position.z
+  sc.idx = idx
+  sc.base = { fx = fx, fz = fz, rx = -fz, rz = fx, cx = fcx, cz = fcz, cy = cy, hw = fhw or 0.95, hl = fhl or 2.25,
+              of = dx * fx + dz * fz, os = dx * -fz + dz * fx, oy = cy - car.position.y }
+  return true
+end
+-- ... and moved along with it every frame (a player being watched drives on; your parked car stays put)
+function DK.scRebase()
+  local sc, b = DK.SC, DK.SC.base
+  local car = b and ac.getCar(sc.idx)
+  if not car or not car.position or not car.look then return end
+  local l = car.look
+  local ll = math.sqrt(l.x * l.x + l.z * l.z)
+  if ll < 1e-6 then return end
+  b.fx, b.fz = l.x / ll, l.z / ll
+  b.rx, b.rz = -b.fz, b.fx
+  b.cx = car.position.x + b.fx * b.of + b.rx * b.os
+  b.cz = car.position.z + b.fz * b.of + b.rz * b.os
+  b.cy = car.position.y + b.oy
+end
+-- a point on the watched car (kept in its own frame) in the world, where the car is now
+function DK.scPW(pt)
+  local b = DK.SC.base
+  return { x = b.cx + b.fx * pt.f + b.rx * pt.s, y = b.cy + pt.h, z = b.cz + b.fz * pt.f + b.rz * pt.s }
 end
 function DK.scSections(fn)
   local ok, s = pcall(fn)
@@ -4158,8 +4251,24 @@ function DK.scLocal(p)   -- world point -> along the car (f) / to its right (s)
   return dx * b.fx + dz * b.fz, dx * b.rx + dz * b.rz
 end
 
--- what's worth a close-up on this car, found once each time the showcase starts
+-- what's worth a close-up on the watched car, found when it's picked; kept in the car's own frame
 function DK.scFindPoints(car)
+  local idx = DK.SC.idx or 0
+  local P = DK.scFindPointsWorld(car, idx)
+  local b = DK.SC.base
+  local function rel(p)
+    if not p then return nil end
+    local f, sd = DK.scLocal(p)
+    return { f = f, s = sd, h = p.y - b.cy }
+  end
+  local out = { wheels = {}, exhausts = {}, front = {}, rear = {} }
+  for _, k in ipairs({ 'wheels', 'exhausts', 'front', 'rear' }) do
+    for _, p in ipairs(P[k]) do out[k][#out[k] + 1] = rel(p) end
+  end
+  out.steer, out.eyes = rel(P.steer), rel(P.eyes)
+  return out
+end
+function DK.scFindPointsWorld(car, idx)
   local P = { wheels = {}, exhausts = {}, front = {}, rear = {} }
   for i = 0, 3 do
     local w = car.wheels and car.wheels[i]
@@ -4169,16 +4278,16 @@ function DK.scFindPoints(car)
     end
   end
   local function addLocal(list, x, y, z) if x then list[#list + 1] = DK.scToWorld(x, y, z) end end
-  for name, sec in pairs(DK.scSections(function () return ac.INIConfig.carData(0, 'flames.ini') end)) do
+  for name, sec in pairs(DK.scSections(function () return ac.INIConfig.carData(idx, 'flames.ini') end)) do
     if tostring(name):find('^FLAME_') then addLocal(P.exhausts, DK.scVec(sec, 'POSITION')) end
   end
-  for name, sec in pairs(DK.scSections(function () return ac.INIConfig.carConfig(0) end)) do
+  for name, sec in pairs(DK.scSections(function () return ac.INIConfig.carConfig(idx) end)) do
     if tostring(name):find('EXHAUST') then addLocal(P.exhausts, DK.scVec(sec, 'POSITION')) end
   end
   -- light meshes from lights.ini: middle of each mesh, front ones are headlights, back ones tail lights
   local node = nil
-  pcall(function () node = ac.findNodes('carRoot:0') end)
-  for name, sec in pairs(DK.scSections(function () return ac.INIConfig.carData(0, 'lights.ini') end)) do
+  pcall(function () node = ac.findNodes('carRoot:' .. idx) end)
+  for name, sec in pairs(DK.scSections(function () return ac.INIConfig.carData(idx, 'lights.ini') end)) do
     local mesh = sec.NAME and sec.NAME[1]
     if node and mesh and (tostring(name):find('^LIGHT_') or tostring(name):find('^BRAKE_')) then
       pcall(function ()
@@ -4203,7 +4312,7 @@ function DK.scFindPoints(car)
       P.steer = { x = w.x, y = w.y, z = w.z }
     end
   end)
-  local g = DK.scSections(function () return ac.INIConfig.carData(0, 'car.ini') end).GRAPHICS
+  local g = DK.scSections(function () return ac.INIConfig.carData(idx, 'car.ini') end).GRAPHICS
   local ex, ey, ez = DK.scVec(g, 'DRIVEREYES')
   if ex then P.eyes = DK.scToWorld(ex, ey, ez) end
   if P.eyes and not P.steer then
@@ -4241,7 +4350,7 @@ function DK.scSpotOK(p, q, shot)
     local f, s = DK.scLocal(p)
     local b = DK.SC.base
     local gap
-    if drift.outline then gap = DK.outlineGap(drift.outline, f, s)
+    if drift.outline and (DK.SC.idx or 0) == 0 then gap = DK.outlineGap(drift.outline, f, s)
     else
       local ex = math.max(math.abs(s) - b.hw, 0)
       local ez = math.max(math.abs(f) - b.hl, 0)
@@ -4265,7 +4374,8 @@ function DK.scShots()
   local function W(f, s, h) return { x = b.cx + b.fx * f + b.rx * s, y = b.cy + h, z = b.cz + b.fz * f + b.rz * s } end
   local function off(p, f, s, h) return { x = p.x + b.fx * f + b.rx * s, y = p.y + h, z = p.z + b.fz * f + b.rz * s } end
   local function dist(a, c) return math.sqrt((a.x - c.x) ^ 2 + (a.y - c.y) ^ 2 + (a.z - c.z) ^ 2) end
-  local function sideOf(p) local _, s = DK.scLocal(p); return s >= 0 and 1 or -1 end
+  local function sideOf(pt) return pt.s >= 0 and 1 or -1 end
+  local PW = DK.scPW
   local S1 = function () return math.random() < 0.5 and -1 or 1 end
   -- metres the camera travels in one shot when it is d metres from what it looks at
   local function travel(d) return V * d * T end
@@ -4311,8 +4421,8 @@ function DK.scShots()
     local sd = sideOf(p)
     local out, f0, h = DK.scRand(0.9, 1.5), DK.scRand(-0.6, 0.6), DK.scRand(-0.1, 0.25)
     local L, dir = travel(math.sqrt(out * out + f0 * f0 + h * h)), S1()
-    return { close = true, fov = DK.scRand(28, 40), pos = function (t) return off(p, f0 + dir * L * (t - 0.5), sd * out, h) end,
-             tgt = function () return p end }
+    return { close = true, fov = DK.scRand(28, 40), pos = function (t) return off(PW(p), f0 + dir * L * (t - 0.5), sd * out, h) end,
+             tgt = function () return PW(p) end }
   end
   K.exhaust = function ()
     if #P.exhausts == 0 then return nil end
@@ -4320,36 +4430,34 @@ function DK.scShots()
     local s, h, dir = DK.scRand(-0.6, 0.6), DK.scRand(0.05, 0.3), S1()
     local back = DK.scRand(0.9, 1.3)
     local L = travel(math.sqrt(back * back + s * s + h * h))
-    return { close = true, fov = DK.scRand(30, 40), pos = function (t) return off(p, -back, s + dir * L * (t - 0.5), h) end,
-             tgt = function () return p end }
+    return { close = true, fov = DK.scRand(30, 40), pos = function (t) return off(PW(p), -back, s + dir * L * (t - 0.5), h) end,
+             tgt = function () return PW(p) end }
   end
   K.headlight = function ()
     if #P.front == 0 then return nil end
     local p = DK.scPick(P.front)
     local fwd, s, h = DK.scRand(0.9, 1.4), sideOf(p) * DK.scRand(0.3, 0.8), DK.scRand(0, 0.2)
     local L, dir = travel(math.sqrt(fwd * fwd + s * s + h * h)), S1()
-    return { close = true, fov = DK.scRand(28, 38), pos = function (t) return off(p, fwd, s + dir * L * (t - 0.5), h) end,
-             tgt = function () return p end }
+    return { close = true, fov = DK.scRand(28, 38), pos = function (t) return off(PW(p), fwd, s + dir * L * (t - 0.5), h) end,
+             tgt = function () return PW(p) end }
   end
   K.taillight = function ()
     if #P.rear == 0 then return nil end
     local p = DK.scPick(P.rear)
     local back, s, h = DK.scRand(0.9, 1.4), sideOf(p) * DK.scRand(0.3, 0.8), DK.scRand(0, 0.2)
     local L, dir = travel(math.sqrt(back * back + s * s + h * h)), S1()
-    return { close = true, fov = DK.scRand(28, 38), pos = function (t) return off(p, -back, s + dir * L * (t - 0.5), h) end,
-             tgt = function () return p end }
+    return { close = true, fov = DK.scRand(28, 38), pos = function (t) return off(PW(p), -back, s + dir * L * (t - 0.5), h) end,
+             tgt = function () return PW(p) end }
   end
   K.interior = function ()
     if not P.steer or not P.eyes then return nil end
     local e, sw = P.eyes, P.steer
-    local _, es = DK.scLocal(e)
-    local _, cs = DK.scLocal({ x = b.cx, y = 0, z = b.cz })
-    local across = (cs - es) * DK.scRand(0.4, 1.2)     -- towards the middle / passenger seat
+    local across = -e.s * DK.scRand(0.4, 1.2)     -- towards the middle / passenger seat
     local lift, back = DK.scRand(-0.05, 0.08), DK.scRand(-0.15, 0.1)
-    local start = off(e, back, across, lift)
-    local L, dir = travel(dist(start, sw)), S1()
+    local start = off(PW(e), back, across, lift)
+    local L, dir = travel(dist(start, PW(sw))), S1()
     return { inside = true, close = true, fov = DK.scRand(42, 56),
-             pos = function (t) return off(e, back, across + dir * L * (t - 0.5), lift) end, tgt = function () return sw end }
+             pos = function (t) return off(PW(e), back, across + dir * L * (t - 0.5), lift) end, tgt = function () return PW(sw) end }
   end
   return K
 end
@@ -4412,40 +4520,94 @@ function DK.scStart(car)
   -- the depth of field before the showcase: put back when it ends (CSP keeps the last value otherwise)
   sc.dof0 = nil
   pcall(function () sc.dof0 = { factor = c.dofFactor, distance = c.dofDistance } end)
-  local l = car.look
-  local ll = math.sqrt(l.x * l.x + l.z * l.z)
-  if ll < 1e-6 then pcall(function () c:dispose() end); return false end
-  local fx, fz = l.x / ll, l.z / ll
-  local okF, fcx, fcz, fhw, fhl = pcall(DK.carFootprint, car)
-  sc.base = { fx = fx, fz = fz, rx = -fz, rz = fx,
-              cx = okF and fcx or car.position.x, cz = okF and fcz or car.position.z,
-              cy = (okF and fcx and drift.cy) or (car.position.y - 0.3),
-              hw = okF and fhw or 0.95, hl = okF and fhl or 2.25 }
-  sc.others = {}
-  local okS, sim = pcall(ac.getSim)
-  for i = 1, (okS and sim and sim.carsCount or 1) - 1 do
-    local o = ac.getCar(i)
-    if o and o.position and (o.position.x - car.position.x) ^ 2 + (o.position.z - car.position.z) ^ 2 < 1600 then sc.others[#sc.others + 1] = i end
-  end
-  sc.points = DK.scFindPoints(car)
+  if not DK.scSetBase(0) then pcall(function () c:dispose() end); return false end
   sc.cam, sc.active, sc.hist, sc.cuts, sc.skipped = c, true, {}, 0, 0
   math.randomseed(os.time() + math.floor(os.clock() * 1000))
-  DK.scNextShot()
+  DK.scWatch(0)
   DK.scApply()
   return true
 end
--- Ending: camera values only apply on the next frame, so the camera is handed back to AC's own values
--- (ownShare 0, DOF = AC's current DOF) and kept SC_RELEASE_FRAMES more frames before it's let go;
--- let go at once, CSP keeps the showcase's last DOF (the blur that stayed until a pause).
-DK.SC_RELEASE_FRAMES = 2
+
+-- the cars that can block the view: everything within 40 m of the watched car but the watched car itself
+function DK.scFindOthers()
+  local sc = DK.SC
+  local t = ac.getCar(sc.idx)
+  sc.others, sc.othersT = {}, 0
+  if not t or not t.position then return end
+  local okS, sim = pcall(ac.getSim)
+  for i = 0, (okS and sim and sim.carsCount or 1) - 1 do
+    local o = ac.getCar(i)
+    if i ~= sc.idx and o and o.position and (o.position.x - t.position.x) ^ 2 + (o.position.z - t.position.z) ^ 2 < 1600 then
+      sc.others[#sc.others + 1] = i
+    end
+  end
+end
+
+-- start watching car idx (0 = you): its base, its parts, a fresh shot
+function DK.scWatch(idx)
+  local sc = DK.SC
+  if not DK.scSetBase(idx) then return false end
+  sc.points = DK.scFindPoints(ac.getCar(idx))
+  sc.onT, sc.slowT, sc.hist = 0, 0, {}
+  DK.scFindOthers()
+  DK.scNextShot()
+  return true
+end
+
+-- the next real player to watch after `after` (moving ones first), or nil
+function DK.scNextPlayer(after)
+  local list = DK.PR.players()
+  if #list == 0 then return nil end
+  table.sort(list)
+  local function from(movingOnly)
+    local start = 1                       -- the first player after `after`, wrapping round
+    if after then
+      for i, idx in ipairs(list) do if idx > after then start = i; break end end
+    end
+    for k = 0, #list - 1 do
+      local idx = list[(start - 1 + k) % #list + 1]
+      local c = ac.getCar(idx)
+      if idx ~= after and (not movingOnly or (c and (c.speedKmh or 0) >= DK.SC_SLOW_KMH)) then return idx end
+    end
+  end
+  return from(true) or from(false)
+end
+
+-- who to watch: 10 s on you, then a real online player; a player under 10 mph for 10 s (or gone) = next one,
+-- or back to you when there's no one else; with no one online it just stays on you
+function DK.scUpdateTarget(dt)
+  local sc = DK.SC
+  sc.onT = sc.onT + dt
+  if sc.idx == 0 then
+    if sc.onT >= DK.SC_SPECTATE_AFTER then
+      -- the next one after whoever was watched last; if that's the only player, them again
+      local nxt = DK.scNextPlayer(sc.lastWatched) or DK.scNextPlayer(nil)
+      if nxt and DK.scWatch(nxt) then sc.lastWatched = nxt else sc.onT = 0 end
+    end
+    return
+  end
+  local c = ac.getCar(sc.idx)
+  if not c or not DK.PR.isReal(sc.idx) then
+    local nxt = DK.scNextPlayer(sc.idx)
+    if not (nxt and DK.scWatch(nxt)) then DK.scWatch(0) else sc.lastWatched = nxt end
+    return
+  end
+  if (c.speedKmh or 0) < DK.SC_SLOW_KMH then sc.slowT = sc.slowT + dt else sc.slowT = 0 end
+  if sc.slowT > DK.SC_SLOW_T then
+    local nxt = DK.scNextPlayer(sc.idx)
+    if nxt and nxt ~= sc.idx and DK.scWatch(nxt) then sc.lastWatched = nxt else DK.scWatch(0) end
+  end
+end
+-- Ending: camera values only apply on the next frame, so the camera is handed back to AC (ownShare 0)
+-- with DOF forced fully OFF, held for SC_RELEASE_FRAMES frames, then let go. Let go at once (or with AC's
+-- own DOF values written back) CSP sometimes kept the showcase's blur until a pause; switching DOF off,
+-- like a pause does, clears it. A normal camera that uses DOF gets it back from CSP after the release.
+DK.SC_RELEASE_FRAMES = 10
 function DK.scBackToAC(cam)
   pcall(function () cam.ownShare = 0 end)
   pcall(function ()
-    local d0 = DK.SC.dof0
-    local f = tonumber(cam.dofFactorOriginal) or (d0 and tonumber(d0.factor)) or 0
-    local d = tonumber(cam.dofDistanceOriginal) or (d0 and tonumber(d0.distance))
-    cam.dofFactor = f
-    if d then cam.dofDistance = d end
+    cam.dofFactor = 0
+    cam.dofDistance = 10000
   end)
 end
 function DK.scStop()
@@ -4455,6 +4617,7 @@ function DK.scStop()
     sc.releasing = DK.SC_RELEASE_FRAMES
   end
   sc.active, sc.shot, sc.exitT = false, nil, nil
+  sc.idx, sc.lastWatched = 0, nil
 end
 function DK.scRelease()                     -- called every frame; lets go of the camera once handed back
   local sc = DK.SC
@@ -4503,6 +4666,10 @@ function DK.updateShowcase(car, dt, typing)
       sc.exitT = sc.exitT - dt
       if sc.exitT <= 0 then DK.scStop(); sc.idle = 0; return end
     end
+    pcall(DK.scUpdateTarget, dt)
+    DK.scRebase()
+    sc.othersT = (sc.othersT or 0) + dt
+    if sc.othersT > 1 then DK.scFindOthers() end
     sc.t = sc.t + dt
     local cut = sc.t >= DK.SC_SHOT
     if not cut then   -- about to reach something, or the view got blocked: cut to the next shot now
@@ -4921,6 +5088,7 @@ function script.update(dt)
   pbFx.cutup = math.max(0, pbFx.cutup - dt)
   pcall(lbUpdate, dt)
   pcall(updateDriftTest, dt)
+  pcall(DK.PR.update, dt)
   local okFl, errFl = pcall(DK.FL.update, dt, car)
   if not okFl and not loggedErr.flames then loggedErr.flames = true; ac.log('MkElite HUD: exhaust pops failed: ' .. tostring(errFl)) end
   local okWs, errWs = pcall(WSYNC.update, dt)
@@ -5061,7 +5229,10 @@ function script.drawUI()
   local screen = ui.windowSize()
   mouse = ui.mousePos()
   clicked = ui.mouseClicked(ui.MouseButton.Left)
-  if DK.SC.active then return end            -- showcase cameras: clean picture, no HUD
+  if DK.SC.active then                       -- showcase cameras: clean picture, no HUD
+    if (DK.SC.idx or 0) ~= 0 then pcall(DK.drawSpectating, screen) end
+    return
+  end
   if settingsOpen then drawSettingsWindow(screen) end
   if welcome.t > 0 then pcall(drawWelcome, screen) end
   pcall(drawLbReminder, screen)
@@ -5119,6 +5290,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.race = race
   H.SC = DK.SC
   H.FL = DK.FL
+  H.PR = DK.PR
   H.DK = DK
   H.forceDrift = FORCE_DRIFT
   H.clipGap = clipGap
