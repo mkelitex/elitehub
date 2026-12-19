@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'cutup'
-local HUD_BUILD = '2026-12-19.1'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-19.2'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -3992,11 +3992,12 @@ end
 
 ---------------------------------------------------------------------------
 -- KERS EXHAUST POPS: hold the KERS key (AC's own KERS binding, keyboard / wheel / gamepad) at full throttle
--- above 15 mph and the exhausts pop: flames on FL_ON seconds, off FL_OFF seconds, repeating, until KERS is
--- let go. CSP's own flame particles (ac.Particles.Flame), from each car's flames.ini exhaust positions.
+-- above 15 mph for FL_DELAY seconds and the exhausts pop: flames on FL_ON seconds, off FL_OFF seconds, repeating,
+-- until KERS is let go (or throttle / speed drops, which also restarts the delay). CSP's own flame particles (ac.Particles.Flame), from each car's flames.ini exhaust positions.
 -- Everyone sees everyone's: the on / off goes to the other players like the walking sync.
 ---------------------------------------------------------------------------
-DK.FL_ON, DK.FL_OFF = 0.2, 0.2
+DK.FL_ON, DK.FL_OFF = 0.15, 0.05
+DK.FL_DELAY = 1.5
 DK.FL_MIN_KMH = 15 * MPH_KMH
 DK.FL_GAS = 0.95          -- "full throttle"
 DK.FL_SPEED = 8           -- m/s the flame leaves the exhaust with, along its flames.ini DIRECTION (CSP carries
@@ -4075,7 +4076,9 @@ DK.FL_OK, DK.FL = pcall(function ()
   function api.update(dt, car)
     api.clock = api.clock + dt
     -- you
-    local want = S.fl_enabled and car and (car.speedKmh or 0) > DK.FL_MIN_KMH and (car.gas or 0) >= DK.FL_GAS and api.kersDown()
+    local held = S.fl_enabled and car and (car.speedKmh or 0) > DK.FL_MIN_KMH and (car.gas or 0) >= DK.FL_GAS and api.kersDown()
+    api.holdT = held and (api.holdT or 0) + dt or 0
+    local want = held and api.holdT >= DK.FL_DELAY - 1e-6
     if want and not active[0] then active[0] = api.clock; send({ on = true }); api.sent = api.clock
     elseif want and api.clock - api.sent > 1 then send({ on = true }); api.sent = api.clock      -- late joiners
     elseif not want and active[0] then active[0] = nil; send({ on = false }) end
