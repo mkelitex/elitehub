@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'cutup'
-local HUD_BUILD = '2026-12-20.2'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-20.3'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -437,7 +437,7 @@ local draft = { active = false, hold = 0, alpha = 0 }
 local gasSmooth = 0
 
 -- welcome card: shown once per connection, when the player first drives off
-local WELCOME_TITLE = 'Welcome to MkElite StreetLegends Server!'
+local WELCOME_TITLE = HUD_EDITION == 'public' and "Welcome to MkElite's Public Drag Server!" or 'Welcome to MkElite StreetLegends Server!'
 local WELCOME_TIME  = 6       -- seconds on screen
 local WELCOME_KMH   = 10      -- speed that counts as "driving off"
 local welcome = { shown = false, t = 0 }
@@ -5241,6 +5241,91 @@ end
 ---------------------------------------------------------------------------
 -- Main loop
 ---------------------------------------------------------------------------
+-- public drag server only: a clickable pop-up at the top every few minutes (Discord / Patreon)
+DK.PROMO = { first = 300, every = 300, show = 12, clock = 0, t = 0, shownN = 0, copied = 0, titleSize = 22,
+  title = "Like this preview? It's only a tiny bit of the full experience.",
+  sub = 'Choose an option to join!',
+  buttons = {
+    { label = 'Discord', url = 'https://discord.com/servers/mkelite-493609038643462149', col = rgbm(0.345, 0.396, 0.949, 1) },
+    { label = 'Patreon', url = 'https://www.patreon.com/MkElite/posts/release-racing-157111760', col = rgbm(0.98, 0.30, 0.33, 1) },
+  },
+}
+DK.PROMO.nextAt = DK.PROMO.first
+
+function DK.promoUpdate(dt)
+  local P = DK.PROMO
+  P.clock = P.clock + dt
+  P.t = math.max(0, P.t - dt)
+  P.copied = math.max(0, P.copied - dt)
+  if P.clock >= P.nextAt then
+    P.nextAt = P.nextAt + P.every
+    P.t, P.shownN = P.show, P.shownN + 1
+    playFile(NEW_PB_SOUND, S.streakVolume, 'join pop-up', 'pb', false, DRIFT_SOUND_SOURCE)
+  end
+end
+
+-- opens the link in the browser; if this CSP can't, the link goes to the clipboard instead
+function DK.promoOpen(url)
+  local ok = type(os.openURL) == 'function' and pcall(os.openURL, url)
+  if ok then return 'opened' end
+  pcall(function () ui.setClipboardText(url) end)
+  DK.PROMO.copied = 4
+  return 'copied'
+end
+
+-- the pop-up's layout (screen px): card and button rectangles
+function DK.promoRects(screen)
+  local k = screen.y / 1080
+  local P = DK.PROMO
+  -- the card is sized to the text it holds (measured with the font it is drawn in), with room on both sides
+  ui.pushDWriteFont(FONT)
+  local tw = math.max(ui.measureDWriteText(P.title, P.titleSize * k).x, ui.measureDWriteText(P.sub, 18 * k).x,
+    ui.measureDWriteText('Link copied: paste it in your browser', 18 * k).x)
+  ui.popDWriteFont()
+  local w, h = math.max(560 * k, tw + 80 * k), 146 * k
+  local x, y = (screen.x - w) * 0.5, 14 * k
+  local bw, bh, gap = 210 * k, 46 * k, 26 * k
+  local bx = (screen.x - (bw * 2 + gap)) * 0.5
+  local by = y + 84 * k
+  return k, vec2(x, y), vec2(x + w, y + h), {
+    { vec2(bx, by), vec2(bx + bw, by + bh) },
+    { vec2(bx + bw + gap, by), vec2(bx + bw * 2 + gap, by + bh) },
+  }
+end
+
+function DK.promoDraw(screen)
+  local P = DK.PROMO
+  local age = P.show - P.t
+  local a = math.min(1, age / 0.3, P.t / 0.5)                 -- fade in 0.3 s, fade out 0.5 s
+  if a <= 0 then return end
+  local k, p1, p2, rects = DK.promoRects(screen)
+  local accent = theme().accent
+  local m = ui.mousePos()
+  ui.drawRectFilled(vec2(p1.x, p1.y + 4 * k), vec2(p2.x, p2.y + 4 * k), rgbm(0, 0, 0, 0.35 * a), 14 * k)
+  ui.drawRectFilled(p1, p2, rgbm(0.03, 0.03, 0.05, 0.88 * a), 14 * k)
+  ui.drawRectFilled(p1, vec2(p2.x, p1.y + 4 * k), rgbm(accent.r, accent.g, accent.b, 0.85 * a), 14 * k)
+  local cx = (p1.x + p2.x) * 0.5
+  text(P.title, P.titleSize * k, vec2(cx, p1.y + 32 * k), rgbm(1, 1, 1, 0.95 * a), 0.5)
+  text(P.copied > 0 and 'Link copied: paste it in your browser' or P.sub, 18 * k, vec2(cx, p1.y + 62 * k),
+    rgbm(accent.r, accent.g, accent.b, a), 0.5)
+  local click = a > 0.5 and ui.mouseClicked(ui.MouseButton.Left)
+  for i, b in ipairs(P.buttons) do
+    local r1, r2 = rects[i][1], rects[i][2]
+    local hover = a > 0.5 and m.x >= r1.x and m.x <= r2.x and m.y >= r1.y and m.y <= r2.y
+    local c = b.col
+    if hover then
+      ui.drawRectFilled(vec2(r1.x - 3 * k, r1.y - 3 * k), vec2(r2.x + 3 * k, r2.y + 3 * k), rgbm(c.r, c.g, c.b, 0.35 * a), 12 * k)
+      ui.drawRectFilled(r1, r2, rgbm(math.min(1, c.r + 0.18), math.min(1, c.g + 0.18), math.min(1, c.b + 0.18), a), 10 * k)
+      ui.drawRect(r1, r2, rgbm(1, 1, 1, a), 10 * k, nil, 2 * k)
+      pcall(function () ui.setMouseCursor(ui.MouseCursor.Hand) end)
+    else
+      ui.drawRectFilled(r1, r2, rgbm(c.r, c.g, c.b, 0.85 * a), 10 * k)
+    end
+    text(b.label, 22 * k, vec2((r1.x + r2.x) * 0.5, (r1.y + r2.y) * 0.5), rgbm(1, 1, 1, a), 0.5)
+    if hover and click then DK.promoOpen(b.url) end
+  end
+end
+
 local function drawWelcome(screen)
   local age = WELCOME_TIME - welcome.t
   local a = math.min(1, age / 0.6, welcome.t / 1.0)          -- fade in 0.6 s, fade out 1 s
@@ -5372,6 +5457,7 @@ function script.update(dt)
     streak.stopped = 0
   end
   if not welcome.shown and car.speedKmh > WELCOME_KMH then welcome.shown, welcome.t = true, WELCOME_TIME end
+  if HUD_EDITION == 'public' then pcall(DK.promoUpdate, dt) end
   welcome.t = math.max(0, welcome.t - dt)
   -- the leaderboard (first L view) shows with the welcome card and goes when it goes; pressing L meanwhile
   -- hands it over to the player
@@ -5490,6 +5576,10 @@ function script.drawUI()
   local screen = ui.windowSize()
   mouse = ui.mousePos()
   clicked = ui.mouseClicked(ui.MouseButton.Left)
+  if DK.PROMO.t > 0 then
+    local okP, errP = pcall(DK.promoDraw, screen)
+    if not okP and not loggedErr.promo then loggedErr.promo = true; ac.log('MkElite HUD: join pop-up failed: ' .. tostring(errP)) end
+  end
   if DK.SC.active then                       -- showcase cameras: clean picture, no HUD
     if (DK.SC.idx or 0) ~= 0 then pcall(DK.drawSpectating, screen) end
     return
@@ -5553,6 +5643,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.FL = DK.FL
   H.PR = DK.PR
   H.DK = DK
+  H.promo = DK.PROMO
   H.draw = draw
   H.MODULES = MODULES
   H.forceDrift = FORCE_DRIFT
