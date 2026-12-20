@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'cutup'
-local HUD_BUILD = '2026-12-20.6'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-20.7'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -3842,6 +3842,77 @@ end
 -- WASD walk, hold Run (Shift) to run, Sprint key to sprint, mouse looks, scroll zooms.
 -- Runs in its own function so its names never clash with the HUD's.
 ---------------------------------------------------------------------------
+-- Mouse capture for walking: the cursor goes back to the middle of the screen every frame, so it never
+-- reaches an edge; the view turns by how far it moved. Where CSP puts the cursor can differ from where
+-- the HUD reads it (window position, display scaling), so the mapping is measured when you step out
+-- (two test moves) and corrected on the fly if the cursor keeps "moving" by the same amount each frame.
+-- No edge turning: if the cursor can't be moved at all, the view only turns while the mouse moves.
+function DK.walkMouse(st, screen)
+  local m = ui.mousePos()
+  local c = vec2(screen.x * 0.5, screen.y * 0.5)
+  local mc = st.mc
+  if not mc then
+    mc = { step = 0, sx = 1, sy = 1, ox = 0, oy = 0, ok = nil, hist = {}, last = nil }
+    st.mc = mc
+  end
+  local function warp(x, y)
+    if not ac.setMousePosition then return false end
+    return pcall(ac.setMousePosition, vec2(x, y))
+  end
+  local dx, dy = 0, 0
+  if mc.ok == false then                       -- can't move the cursor here: plain mouse movement
+    local okD, d = pcall(ui.mouseDelta)
+    if okD and d then dx, dy = d.x, d.y
+    elseif mc.last then dx, dy = m.x - mc.last.x, m.y - mc.last.y end
+    mc.last = m
+    return dx, dy
+  end
+  -- measuring: put the cursor at two known points and see where it shows up
+  local A = vec2(screen.x * 0.4, screen.y * 0.4)
+  local B = vec2(screen.x * 0.6, screen.y * 0.6)
+  if mc.step == 0 then
+    if not warp(A.x, A.y) then mc.ok = false; mc.last = m; return 0, 0 end
+    mc.step = 1; return 0, 0
+  elseif mc.step == 1 then
+    mc.rA = m; warp(B.x, B.y); mc.step = 2; return 0, 0
+  elseif mc.step == 2 then
+    local rA, rB = mc.rA, m
+    local sx, sy = (rB.x - rA.x) / (B.x - A.x), (rB.y - rA.y) / (B.y - A.y)
+    if sx < 0.2 or sy < 0.2 or sx > 5 or sy > 5 then   -- the cursor didn't follow: moving it isn't allowed
+      mc.ok, mc.last = false, m
+      return 0, 0
+    end
+    -- seen = requested * s + o  (in the HUD's coordinates)
+    mc.sx, mc.sy = sx, sy
+    mc.ox, mc.oy = rA.x - A.x * sx, rA.y - A.y * sy
+    mc.ok, mc.step = true, 3
+    warp((c.x - mc.ox) / mc.sx, (c.y - mc.oy) / mc.sy)
+    return 0, 0
+  end
+  -- running: how far it moved from the middle since last frame, then back to the middle
+  dx, dy = m.x - c.x, m.y - c.y
+  -- the exact same small "movement" every frame for a second is a mapping error, not a hand: fold it in
+  local h = mc.hist
+  h[#h + 1] = { dx, dy }
+  if #h > 60 then table.remove(h, 1) end
+  if #h == 60 then
+    local mx, my = 0, 0
+    for _, v in ipairs(h) do mx, my = mx + v[1], my + v[2] end
+    mx, my = mx / 60, my / 60
+    local vx, vy = 0, 0
+    for _, v in ipairs(h) do vx, vy = vx + (v[1] - mx) ^ 2, vy + (v[2] - my) ^ 2 end
+    local small = math.abs(mx) <= 4 and math.abs(my) <= 4            -- mapping errors are a few px at most
+    if small and (math.abs(mx) > 1e-4 or math.abs(my) > 1e-4) and vx / 60 < 0.02 and vy / 60 < 0.02 then
+      mc.ox, mc.oy = mc.ox + mx, mc.oy + my
+      dx, dy = 0, 0
+      for i = 1, #h do h[i] = nil end
+    end
+  end
+  if math.abs(dx) > screen.x * 0.4 or math.abs(dy) > screen.y * 0.4 then dx, dy = 0, 0 end   -- alt-tab etc.
+  if not warp((c.x - mc.ox) / mc.sx, (c.y - mc.oy) / mc.sy) then mc.ok, mc.last = false, m end
+  return dx, dy
+end
+
 local WALK_OK, WALK = pcall(function ()
   local HS = S
   local W = setmetatable({}, { __index = function (_, k) return HS['walk_' .. k] end,
@@ -3850,11 +3921,13 @@ local WALK_OK, WALK = pcall(function ()
   local EXIT_MAX_KMH = 5      -- can only step out below this speed
   local ENTER_DIST   = 4.0    -- m, how close to the car F gets you back in
   local HOLD_RETURN  = 1.5    -- s, hold F anywhere to go straight back to the car
-  local ACCEL, DECEL = 6, 9   -- how quickly you speed up / slow down
   local STEP_UP      = 0.55   -- m, highest step you can walk up
   local FOV_MIN, FOV_MAX = 20, 100
-  local EDGE_ZONE    = 0.04   -- outer 4% of the screen: the view keeps turning while the cursor is there
-  local EDGE_SPEED   = 2.4    -- rad/s at the very edge (scaled by mouse sensitivity)
+  -- smoothing (second-order springs): f = how fast it follows (Hz), z = damping (1 = no overshoot)
+  local LOOK_F, LOOK_Z = 11, 1.0       -- mouse look: ~30 ms, takes out jitter without feeling laggy
+  local MOVE_F, MOVE_Z = 1.6, 1.0      -- body speed: eases into a walk / run and out of it
+  local EYE_F, EYE_Z   = 4.5, 0.85     -- eye height over steps and kerbs
+  local LAND_F, LAND_Z = 3.2, 0.45     -- the knees giving a little when you land a jump
   local LOCK_ANGLE   = math.rad(12)   -- a car must be within this angle of screen centre to lock on
   local LOCK_RANGE   = 400    -- m
   local DOUBLE_CLICK = 0.35   -- s between two right clicks to keep the lock on without holding
@@ -3862,9 +3935,28 @@ local WALK_OK, WALK = pcall(function ()
   local GRAVITY      = 9.81
   local function wrapAngle(a) return (a + math.pi) % (2 * math.pi) - math.pi end
 
+  -- a spring that follows a target: smooth, frame-rate independent, stable at any dt
+  local function spring(f, z, r, x0)
+    return { k1 = z / (math.pi * f), k2 = 1 / ((2 * math.pi * f) ^ 2), k3 = (r or 0) * z / (2 * math.pi * f),
+             xp = x0 or 0, y = x0 or 0, yd = 0 }
+  end
+  local function follow(sp, x, dt, xd)
+    if dt <= 0 then return sp.y end
+    xd = xd or (x - sp.xp) / dt
+    sp.xp = x
+    local k2 = math.max(sp.k2, dt * dt / 2 + dt * sp.k1 / 2, dt * sp.k1)
+    sp.y = sp.y + dt * sp.yd
+    sp.yd = sp.yd + dt * (x + sp.k3 * xd - sp.y - sp.k1 * sp.yd) / k2
+    return sp.y
+  end
+  local function reset(sp, x) sp.xp, sp.y, sp.yd = x, x, 0 end
+
   local st = { active = false, x = 0, y = 0, z = 0, yaw = 0, pitch = 0, vx = 0, vz = 0,
                phase = 0, t = 0, fov = 70, fovTarget = 70, holdF = 0, msg = nil, msgT = 0,
-               lastMouse = nil, rollWarned = false, speed = 0, lockIdx = nil, lockName = nil, rmbWas = false }
+               lastMouse = nil, rollWarned = false, speed = 0, lockIdx = nil, lockName = nil, rmbWas = false,
+               sYaw = spring(LOOK_F, LOOK_Z), sPitch = spring(LOOK_F, LOOK_Z), sVx = spring(MOVE_F, MOVE_Z),
+               sVz = spring(MOVE_F, MOVE_Z), sEye = spring(EYE_F, EYE_Z), sLand = spring(LAND_F, LAND_Z),
+               sAmp = spring(2.5, 1), sLean = spring(3, 1), mc = nil }
   local cam = nil
   local DOWN = vec3(0, -1, 0)
   local rayFrom, rayDir, hitP, hitN = vec3(), vec3(), vec3(), vec3()
@@ -3902,7 +3994,10 @@ local WALK_OK, WALK = pcall(function ()
     st.yaw, st.pitch = math.atan2(lx, lz), 0
     st.vx, st.vz, st.phase, st.holdF = 0, 0, 0, 0
     st.fov, st.fovTarget = W.fov, W.fov
-    st.active, st.rollWarned, st.lastMouse, st.warped, st.edgeStuck = true, false, nil, false, 0
+    st.active, st.rollWarned, st.lastMouse = true, false, nil
+    st.mc = nil                                  -- mouse capture: measured again each time you step out
+    reset(st.sYaw, st.yaw); reset(st.sPitch, 0); reset(st.sVx, 0); reset(st.sVz, 0)
+    reset(st.sEye, st.y); reset(st.sLand, 0); reset(st.sAmp, 0); reset(st.sLean, 0)
     st.air, st.vy, st.sticky, st.rmbLastT, st.lockIdx = false, 0, false, nil, nil
     say('F near the car to get back in  ·  hold F to return from anywhere', 4)
   end
@@ -4009,14 +4104,16 @@ local WALK_OK, WALK = pcall(function ()
     local wx, wz = fx * f + rx * sd, fz * f + rz * sd
     local wl = math.sqrt(wx * wx + wz * wz)
     if wl > 0 then wx, wz = wx / wl * target, wz / wl * target end
-    local k = math.min(1, dt * (wl > 0 and ACCEL or DECEL))
-    st.vx, st.vz = st.vx + (wx - st.vx) * k, st.vz + (wz - st.vz) * k
+    -- speed eases in and out (a spring per axis, so turning while walking also curves smoothly)
+    st.vx, st.vz = follow(st.sVx, wx, dt, 0), follow(st.sVz, wz, dt, 0)
+    if wl == 0 and st.vx * st.vx + st.vz * st.vz < 0.0004 then st.vx, st.vz = 0, 0; reset(st.sVx, 0); reset(st.sVz, 0) end
     st.speed = math.sqrt(st.vx * st.vx + st.vz * st.vz)
 
     -- walls stop you; the ground carries you (up steps, down slopes)
     local mx, mz = st.vx * dt, st.vz * dt
     if st.speed > 0.01 and blocked(st.x, st.y, st.z, mx, mz, st.speed * dt + 0.35) then
       st.vx, st.vz, mx, mz = 0, 0, 0, 0
+      reset(st.sVx, 0); reset(st.sVz, 0)
     end
     local nx, nz = st.x + mx, st.z + mz
     -- jump: only from the ground; gravity brings you back down onto whatever is below
@@ -4028,41 +4125,62 @@ local WALK_OK, WALK = pcall(function ()
       st.vy = st.vy - GRAVITY * dt
       st.y = st.y + st.vy * dt
       local floor = ground(st.x, st.y + 0.3, st.z)
-      if floor and st.y <= floor and st.vy <= 0 then st.y, st.vy, st.air = floor, 0, false end
+      if floor and st.y <= floor and st.vy <= 0 then
+        st.sLand.yd = st.sLand.yd + math.max(st.vy, -12) * 0.35 * W.shake   -- knees give a little, then recover
+        st.y, st.vy, st.air = floor, 0, false
+      end
       if not floor and st.vy < -30 then st.vy = -30 end
     else
       local gy = ground(nx, st.y, nz)
       if gy and gy - st.y <= STEP_UP then
         st.x, st.z = nx, nz
-        st.y = st.y + (gy - st.y) * math.min(1, dt * (gy > st.y and 14 or 20))
+        st.y = gy                            -- feet on the ground; the eye follows it smoothly below
       elseif not gy then
         st.x, st.z = nx, nz                  -- no surface found: keep height
       else
         st.vx, st.vz = 0, 0                   -- too high to step up
+        reset(st.sVx, 0); reset(st.sVz, 0)
       end
     end
 
-    -- head bob: footsteps get stronger and faster from walk to run to sprint
+    -- head motion. One stride = two steps. Per step the head dips at the footfall and rises over the
+    -- planted foot (a smooth wave, no corner); per stride it sways a little toward the planted foot.
+    -- Everything fades in and out with speed, and the step rate goes up from walk to run to sprint.
     local sp = st.speed
-    local stepHz = 1.7 + 0.32 * sp
-    st.phase = st.phase + dt * stepHz * math.pi
-    local moving = clampv(sp / 1.0, 0, 1)
-    local amp = (0.028 + 0.011 * sp) * W.shake * moving
-    local bobY = (0.5 - math.abs(math.sin(st.phase))) * amp
-    local sway = math.sin(st.phase * 0.5) * amp * 0.55
-    local roll = math.sin(st.phase * 0.5) * math.rad(0.55 + 0.15 * sp) * W.shake * moving
-    local nod = math.sin(st.phase) * math.rad(0.35) * W.shake * moving
-    local breathe = math.sin(st.t * 1.6) * 0.004 * W.shake * (1 - moving)
+    local stepHz = sp < 0.05 and 0 or (1.55 + 0.30 * sp)            -- steps per second
+    st.phase = st.phase + dt * stepHz * math.pi                       -- pi per step
+    local moving = follow(st.sAmp, clampv(sp / 1.2, 0, 1), dt, 0)
+    local amp = (0.022 + 0.010 * sp) * W.shake * moving
+    local bobY = -math.cos(2 * st.phase) * amp * 0.5                  -- low at each footfall
+    local sway = math.sin(st.phase) * amp * 0.6                       -- side to side, once per stride
+    local roll = math.sin(st.phase) * math.rad(0.45 + 0.12 * sp) * W.shake * moving
+    local nod = math.sin(2 * st.phase - 0.6) * math.rad(0.30 + 0.05 * sp) * W.shake * moving
+    local breathe = math.sin(st.t * 1.5) * 0.004 * W.shake * (1 - moving)
+    -- leaning into a strafe
+    local fx0, fz0 = math.sin(st.yaw), math.cos(st.yaw)
+    local side = st.vx * -fz0 + st.vz * fx0
+    roll = roll + follow(st.sLean, -side * math.rad(0.9) * W.shake, dt, 0)
+    local land = follow(st.sLand, 0, dt, 0)
+    -- on the ground the eye glides over steps and kerbs; in the air it follows the jump exactly
+    local eyeBase
+    if st.air then reset(st.sEye, st.y); eyeBase = st.y else eyeBase = follow(st.sEye, st.y, dt) end
 
     st.fov = st.fov + (st.fovTarget - st.fov) * math.min(1, dt * 10)
 
+    -- the view follows the mouse through a short spring: smooth, still immediate
+    local vyaw = follow(st.sYaw, st.yaw, dt)
+    local vpitch = follow(st.sPitch, st.pitch, dt)
+    st.vyaw, st.vpitch = vyaw, vpitch
+
     if cam then
-      local cp, ce = math.cos(st.pitch + nod), math.sin(st.pitch + nod)
-      local eye = st.y + W.eye + bobY + breathe
+      local lfx, lfz = math.sin(vyaw), math.cos(vyaw)
+      local lrx, lrz = -lfz, lfx
+      local cp, ce = math.cos(vpitch + nod), math.sin(vpitch + nod)
+      local eye = eyeBase + W.eye + bobY + breathe + land
       pcall(function ()
-        cam.transform.position:set(st.x + rx * sway, eye, st.z + rz * sway)
-        cam.transform.look:set(fx * cp, ce, fz * cp)
-        cam.transform.up:set(rx * math.sin(roll), math.cos(roll), rz * math.sin(roll))
+        cam.transform.position:set(st.x + lrx * sway, eye, st.z + lrz * sway)
+        cam.transform.look:set(lfx * cp, ce, lfz * cp)
+        cam.transform.up:set(lrx * math.sin(roll), math.cos(roll), lrz * math.sin(roll))
         cam.fov = st.fov
       end)
     end
@@ -4075,48 +4193,12 @@ local WALK_OK, WALK = pcall(function ()
       return
     end
     if not settingsVisible then
-      local dx, dy = 0, 0
-      local m = ui.mousePos()
-      local center = vec2(screen.x * 0.5, screen.y * 0.5)
-      -- best case: put the cursor back in the middle every frame and turn by how far it moved, so it never
-      -- reaches an edge. If CSP doesn't allow that here, fall back to turning at the screen edges.
-      local warping = st.warpOk ~= false and ac.setMousePosition ~= nil
-      if warping then
-        if st.warped then dx, dy = m.x - center.x, m.y - center.y end
-        local scale = 1
-        pcall(function () scale = ac.getUI().uiScale or 1 end)
-        local okW = pcall(ac.setMousePosition, vec2(center.x * scale, center.y * scale))
-        if not okW then st.warpOk, warping = false, false end
-        st.warped = okW
-        -- the cursor should be back near the middle each frame; if it sits at an edge for half a second,
-        -- moving it isn't allowed here: switch to edge turning
-        local atEdge = m.x <= 2 or m.y <= 2 or m.x >= screen.x - 2 or m.y >= screen.y - 2
-        st.edgeStuck = atEdge and (st.edgeStuck or 0) + 1 / 60 or 0
-        if st.edgeStuck > 0.5 then st.warpOk, warping, st.warped = false, false, false; dx, dy = 0, 0 end
-      end
-      if not warping then
-        local ok, d = pcall(ui.mouseDelta)
-        if ok and d then dx, dy = d.x, d.y
-        else
-          if st.lastMouse then dx, dy = m.x - st.lastMouse.x, m.y - st.lastMouse.y end
-        end
-      end
-      st.lastMouse = m
+      local dx, dy = DK.walkMouse(st, screen)
       local sens = 0.0022 * W.sens * (st.fov / 70)     -- slower when zoomed in
       local sx, sy = (W.invertX and 1 or -1), (W.invertY and -1 or 1)
-      -- the cursor can't be re-centred from a server script, so at a screen edge the view keeps
-      -- turning that way (faster the deeper into the edge): no limit to how far you can look
-      local dtUI = 1 / 60
-      pcall(function () dtUI = ac.getUI().dt or dtUI end)
-      local ex, ey = 0, 0
-      local zx, zy = screen.x * EDGE_ZONE, screen.y * EDGE_ZONE
-      if warping then zx, zy = -1, -1 end   -- cursor stays centred: no edge turning
-      if m.x <= zx then ex = -(1 - m.x / zx) elseif m.x >= screen.x - zx then ex = 1 - (screen.x - m.x) / zx end
-      if m.y <= zy then ey = -(1 - m.y / zy) elseif m.y >= screen.y - zy then ey = 1 - (screen.y - m.y) / zy end
-      local edgeRate = EDGE_SPEED * W.sens * (st.fov / 70) * dtUI
       if not st.lockIdx then
-        st.yaw = st.yaw + (dx * sens + ex * edgeRate) * sx
-        st.pitch = clampv(st.pitch - (dy * sens + ey * edgeRate) * sy, math.rad(-85), math.rad(85))
+        st.yaw = st.yaw + dx * sens * sx
+        st.pitch = clampv(st.pitch - dy * sens * sy, math.rad(-85), math.rad(85))
       end
       local wheel = ui.mouseWheel()
       if wheel ~= 0 then st.fovTarget = clampv(st.fovTarget - wheel * 5, FOV_MIN, FOV_MAX) end
