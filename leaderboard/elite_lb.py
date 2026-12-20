@@ -142,7 +142,7 @@ class Verifier:
                 data = json.loads(r.read().decode('utf-8', 'replace'))
             for c in (data.get('players') or {}).get('Cars') or []:
                 if c.get('IsConnected') and c.get('DriverName'):
-                    found.add((str(c['DriverName']).strip().lower(), str(c.get('Model') or '')))
+                    found.add((str(c['DriverName']).strip().lower(), str(c.get('Model') or '').lower()))
         except Exception as e:  # server down / wrong port: nobody verified from it
             log(f'verify: could not read {url}/api/details: {e}')
         with self.lock:
@@ -155,9 +155,10 @@ class Verifier:
         if not self.urls:
             return ''
         n = name.strip().lower()
+        c = car.lower() if car is not None else None   # CSP gives the car id in lower case, the server as in its folder name
         for u in self.urls:
             for pn, model in self.players(u):
-                if pn == n and (car is None or model == car):
+                if pn == n and (c is None or model == c):
                     return u
         return None
 
