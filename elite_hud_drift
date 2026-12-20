@@ -8,7 +8,7 @@
   - Every module can be switched on/off, dragged and resized (settings window)
   - H hides/unhides the HUD (changeable in settings), J opens/closes the settings window
   - Settings: press J, the gear icon on the drag timer, or the chat "extras" menu
-  - 10 themes, picked in settings
+  - 10 themes + the ProStreet layout, picked in settings
 
   IMAGE SKINS
   Images are read from the player's PC:  <AC folder>/apps/lua/mkelite_hud/<theme id>/
@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-19.2'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-20.1'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -181,6 +181,9 @@ local THEMES = {
   { id = 'stealth', name = 'Stealth', band = rgbm(0.00, 0.00, 0.00, 0.30), edgeIn = rgbm(1.00, 1.00, 1.00, 0.15), edgeOut = rgbm(0.00, 0.00, 0.00, 0.20), red = rgbm(0.80, 0.30, 0.30, 0.60), tick = rgbm(1.00, 1.00, 1.00, 0.60), label = rgbm(1.00, 1.00, 1.00, 0.55), plate = rgbm(0.00, 0.00, 0.00, 0.30), text = rgbm(1.00, 1.00, 1.00, 0.80), unit = rgbm(1.00, 1.00, 1.00, 0.50), draft = rgbm(1.00, 1.00, 1.00, 0.75), needle = rgbm(1.00, 1.00, 1.00, 0.85), accent = rgbm(0.70, 0.70, 0.70, 1.00), panel = rgbm(0.00, 0.00, 0.00, 0.55), panelHead = rgbm(0.00, 0.00, 0.00, 0.70), glow = nil },
 }
 -- END THEMES
+-- ProStreet: its own layout, not just colours (NFS ProStreet: curved segment tach on the right with the boost as a
+-- green line along it, no numbers, red gear box, digital readouts). Drawn entirely in code, no images.
+THEMES[#THEMES + 1] = { id = 'prostreet', name = 'ProStreet', style = 'prostreet', band = rgbm(0.05, 0.05, 0.06, 0.75), edgeIn = rgbm(0.62, 0.63, 0.66, 0.60), edgeOut = rgbm(0.00, 0.00, 0.00, 0.60), red = rgbm(0.92, 0.12, 0.10, 0.95), tick = rgbm(1.00, 1.00, 1.00, 1.00), label = rgbm(1.00, 1.00, 1.00, 1.00), plate = rgbm(0.07, 0.07, 0.08, 0.78), text = rgbm(1.00, 1.00, 1.00, 1.00), unit = rgbm(0.85, 0.86, 0.88, 1.00), draft = rgbm(1.00, 1.00, 1.00, 1.00), needle = rgbm(1.00, 1.00, 1.00, 1.00), accent = rgbm(0.47, 0.95, 0.22, 1.00), panel = rgbm(0.05, 0.05, 0.06, 0.90), panelHead = rgbm(0.10, 0.10, 0.11, 0.96), glow = nil }
 local THEME_BY_ID = {}
 for _, t in ipairs(THEMES) do THEME_BY_ID[t.id] = t end
 
@@ -203,11 +206,11 @@ local ROWS = {
 ---------------------------------------------------------------------------
 
 local MODULES = {
-  { id = 'rpm',    name = 'RPM gauge',          w = 270, h = 520, x = 0.007,  y = 0.035, s = 1.92 },
+  { id = 'rpm',    name = 'RPM gauge',          w = 270, h = 520, x = 0.007,  y = 0.035, s = 1.92, ps = { x = 0.898, y = 0.495, s = 1.0 } },
   { id = 'boost',  name = 'Boost gauge',        w = 200, h = 440, x = 0.885,  y = 0.540, s = 1.0 },
-  { id = 'shift',  name = 'Shift light',        w = 90,  h = 90,  x = 0.477,  y = 0.140, s = 1.0 },
-  { id = 'speed',  name = 'Speed',              w = 280, h = 80,  x = 0.800,  y = 0.300, s = 1.0 },
-  { id = 'draft',  name = 'Drafting',           w = 280, h = 50,  x = 0.800,  y = 0.374, s = 1.0 },
+  { id = 'shift',  name = 'Shift light',        w = 90,  h = 90,  x = 0.477,  y = 0.140, s = 1.0, ps = { x = 0.4766, y = 0.870, s = 1.0 } },
+  { id = 'speed',  name = 'Speed',              w = 280, h = 80,  x = 0.800,  y = 0.300, s = 1.0, ps = { x = 0.872, y = 0.710, s = 1.0 } },
+  { id = 'draft',  name = 'Drafting',           w = 280, h = 50,  x = 0.800,  y = 0.374, s = 1.0, ps = { x = 0.8406, y = 0.440, s = 1.0 } },
   { id = 'rating', name = 'Shift text (Perfect / Over Rev / Streak)', w = 360, h = 100,  x = 0.4068, y = 0.231, s = 1.0 },
   { id = 'drag',   name = 'Drag timer',         w = 280, h = 0,   x = 0.800,  y = 0.015, s = 1.0 },
   { id = 'race',   name = 'Drag strip (tree + results)', w = 260, h = 250, x = 0.285, y = 0.030, s = 1.0 },
@@ -277,6 +280,11 @@ for _, m in ipairs(MODULES) do
   defaults['x_' .. m.id]  = m.x
   defaults['y_' .. m.id]  = m.y
   defaults['s_' .. m.id]  = m.s
+  if m.ps then   -- each layout style keeps its own positions for these (-9 = never saved: use that style's defaults)
+    for _, pre in ipairs({ 'lc_', 'lp_' }) do
+      defaults[pre .. 'x_' .. m.id], defaults[pre .. 'y_' .. m.id], defaults[pre .. 's_' .. m.id] = -9, -9, -9
+    end
+  end
 end
 for _, row in ipairs(ROWS) do
   defaults['dts_' .. row.key] = row.on == true  -- shown by default: 0-60, 60-130, 1/4 mile
@@ -2386,6 +2394,7 @@ end
 local RPM = { cx = 300, cy = 260, R = 280, a0 = math.rad(125), a1 = math.rad(235) }
 
 function draw.rpm(o, k, car)
+  if DK.isPS() then return DK.psRpm(o, k, car) end
   local th = theme()
   local lim = shift.limiter
   local maxScale = math.ceil((lim + 250) / 1000) * 1000
@@ -2548,6 +2557,7 @@ function draw.boost(o, k, car)
 end
 
 function draw.shift(o, k, _, editing)
+  if DK.isPS() then return DK.psShift(o, k, editing) end
   local state = shift.state
   if not editing and (state == 'idle' or shift.blackout > 0) then return end  -- only when it's time to shift
   if state == 'idle' then state = 'blue' end   -- placeholder so it can be placed in edit mode
@@ -2571,6 +2581,7 @@ function draw.shift(o, k, _, editing)
 end
 
 function draw.speed(o, k, car)
+  if DK.isPS() then return DK.psSpeed(o, k, car) end
   local th = theme()
   if not tryImage('speed_plate.png', o, vec2(o.x + 280 * k, o.y + 80 * k)) then
     D.quad(vec2(o.x + 26 * k, o.y + 6 * k), vec2(o.x + 280 * k, o.y + 6 * k),
@@ -2585,11 +2596,13 @@ end
 function draw.draft(o, k, _, editing)
   local a = editing and math.max(draft.alpha, 0.5) or draft.alpha
   if a <= 0.01 then return end
+  if DK.isPS() then return DK.psText('DRAFTING', 34 * k, vec2(o.x + 272 * k, o.y + 25 * k), rgbm(1, 1, 1, 1), 1, a, k) end
   local th = theme()
   text('DRAFTING', 38 * k, vec2(o.x + 272 * k, o.y + 25 * k), fade(th.draft, a), 1, th.glow and fade(th.glow, a))
 end
 
 function draw.rating(o, k, _, editing)
+  if DK.isPS() then return DK.psRating(o, k, editing) end
   local c = vec2(o.x + 180 * k, o.y + 30 * k)
   if rating.over > 0 and rating.t <= 0 then        -- red shift light: "Over Rev!"
     local a = clamp(rating.over / OVER_FADE, 0, 1)
@@ -2921,7 +2934,7 @@ local function dragRowsShown()
   return n
 end
 local DRAG_PLATE = 76   -- each drag timer plate is a speedo-sized plate (80 px) overlapping by 4
-local function dragHeight() return (1 + dragRowsShown()) * DRAG_PLATE + 4 end
+local function dragHeight() return (1 + dragRowsShown()) * (DK.isPS() and DK.PS_PLATE or DRAG_PLATE) + 4 end
 
 
 function draw.race(o, k, _, editing)
@@ -3007,6 +3020,7 @@ local function dragPlate(o, k, y)
 end
 
 function draw.drag(o, k, car, editing)
+  if DK.isPS() then return DK.psDrag(o, k) end
   local th = theme()
   local dim = fade(th.text, 0.35)
   local y = 0
@@ -3066,14 +3080,249 @@ function draw.drag(o, k, car, editing)
 end
 
 ---------------------------------------------------------------------------
+-- ProStreet layout (theme 'prostreet'). All vector drawing, no images.
+---------------------------------------------------------------------------
+DK.PS_SIZE = { rpm = { 170, 520 }, speed = { 120, 56 } }   -- module boxes that differ from the classic ones
+DK.PS_PLATE = 58                                           -- drag timer plate height
+DK.PS_GREEN = rgbm(0.47, 0.95, 0.22, 1)
+-- tach: an arc of a big circle centred far to the left, so the bar stands upright at the bottom and leans left
+-- toward the top; module units (170 x 520)
+DK.PS_TACH = { cx = -1050, cy = 505, R = 1200, top = -math.asin(485 / 1200), segs = 40, w = 36 }
+DK.PS_BOOST_MIN = 30      -- boost line full scale: 30 psi, or the car's peak seen so far if higher
+
+function DK.isPS() return theme().style == 'prostreet' end
+
+-- picking a theme of another layout style swaps the cluster module positions: each style keeps its own
+function DK.setTheme(id)
+  local old = theme().style or 'classic'
+  S.theme = id
+  local new = theme().style or 'classic'
+  if old == new then return end
+  local pre = { classic = 'lc_', prostreet = 'lp_' }
+  for _, m in ipairs(MODULES) do
+    if m.ps then
+      local po, pn = pre[old], pre[new]
+      S[po .. 'x_' .. m.id], S[po .. 'y_' .. m.id], S[po .. 's_' .. m.id] = S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id]
+      if (S[pn .. 'x_' .. m.id] or -9) > -5 then
+        S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = S[pn .. 'x_' .. m.id], S[pn .. 'y_' .. m.id], S[pn .. 's_' .. m.id]
+      else
+        local d = new == 'prostreet' and m.ps or m
+        S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = d.x, d.y, d.s
+      end
+    end
+  end
+end
+
+-- white text with a dark outline, like the game's pop-up text
+function DK.psText(str, size, pos, col, align, a, k)
+  a = a or 1
+  local r = math.max(1.2, 2 * (k or 1))
+  local sh = rgbm(0, 0, 0, 0.85 * a)
+  for i = 0, 7 do
+    local ang = i * math.pi / 4
+    text(str, size, vec2(pos.x + math.cos(ang) * r, pos.y + math.sin(ang) * r), sh, align)
+  end
+  text(str, size, pos, fade(col, a), align)
+end
+
+-- 7-segment digits (with faint unlit "8"s behind, like an LCD). Right-aligned at x, centred on y. Returns the width.
+DK.SEG = { ['0'] = 'abcdef', ['1'] = 'bc', ['2'] = 'abdeg', ['3'] = 'abcdg', ['4'] = 'bcfg', ['5'] = 'acdfg',
+           ['6'] = 'acdefg', ['7'] = 'abc', ['8'] = 'abcdefg', ['9'] = 'abcdfg', ['-'] = 'g', [' '] = '' }
+function DK.seg7(str, x, y, h, col, ghost)
+  local w, t, gap = h * 0.52, h * 0.13, h * 0.16
+  local slant = h * 0.14
+  local function wid(ch) return ch == '.' and t * 1.7 or w end
+  local total = 0
+  for i = 1, #str do total = total + wid(str:sub(i, i)) + (i > 1 and gap or 0) end
+  local x0, y0 = x - total - slant, y - h * 0.5
+  local function seg(ox, x1, y1, x2, y2, c)
+    local function P(px, py) return vec2(ox + px + slant * (1 - py / h), y0 + py) end
+    D.quad(P(x1, y1), P(x2, y1), P(x2, y2), P(x1, y2), c)
+  end
+  local SEGS = {
+    a = { t, 0, w - t, t }, d = { t, h - t, w - t, h }, g = { t, h / 2 - t / 2, w - t, h / 2 + t / 2 },
+    f = { 0, t * 0.9, t, h / 2 - t * 0.4 }, b = { w - t, t * 0.9, w, h / 2 - t * 0.4 },
+    e = { 0, h / 2 + t * 0.4, t, h - t * 0.9 }, c = { w - t, h / 2 + t * 0.4, w, h - t * 0.9 },
+  }
+  local cx = x0
+  for i = 1, #str do
+    local ch = str:sub(i, i)
+    if ch == '.' then
+      seg(cx, t * 0.35, h - t * 1.1, t * 1.45, h, col)
+    else
+      local on = DK.SEG[ch] or ''
+      for name, r in pairs(SEGS) do
+        local lit = on:find(name, 1, true) ~= nil
+        if lit then seg(cx, r[1], r[2], r[3], r[4], col)
+        elseif ghost then seg(cx, r[1], r[2], r[3], r[4], ghost) end
+      end
+    end
+    cx = cx + wid(ch) + gap
+  end
+  return total
+end
+
+-- dark readout box with a thin light edge
+function DK.psBox(p1, p2, k)
+  D.rectF(vec2(p1.x - 1.5 * k, p1.y - 1.5 * k), vec2(p2.x + 1.5 * k, p2.y + 1.5 * k), rgbm(0.55, 0.56, 0.60, 0.55), 3 * k)
+  D.rectF(p1, p2, rgbm(0.06, 0.06, 0.07, 0.82), 2 * k)
+end
+
+function DK.psRpm(o, k, car)
+  local T5 = DK.PS_TACH
+  local c = vec2(o.x + T5.cx * k, o.y + T5.cy * k)
+  local R, top = T5.R * k, T5.top
+  local ri, ro = R - (T5.w + 4) * k, R - 4 * k
+  local lim = shift.limiter
+  local maxScale = lim * 1.06
+  -- bezel: dark band with light edges
+  arc(c, (ri + ro) * 0.5, top - 0.004, 0.004, rgbm(0.04, 0.04, 0.05, 0.80), (T5.w + 10) * k)
+  arc(c, ro + 5 * k, top - 0.004, 0.004, rgbm(0.62, 0.63, 0.66, 0.55), 2 * k)
+  arc(c, ri - 5 * k, top - 0.004, 0.004, rgbm(0.62, 0.63, 0.66, 0.35), 1.5 * k)
+  -- segments, bottom to top; lit up to the RPM. Green = perfect shift zone, red = limiter zone.
+  local perfectV, redV = S.perfect * lim, OVERREV_RATIO * lim
+  local state = shift.state
+  local n = T5.segs
+  for i = 0, n - 1 do
+    local v = (i + 0.5) / n * maxScale
+    local a0 = lerp(0, top, (i + 0.12) / n)
+    local a1 = lerp(0, top, (i + 0.88) / n)
+    local zone = v >= redV and 'red' or (v >= perfectV and 'green' or nil)
+    local lit = car.rpm > (i + 0.25) / n * maxScale
+    local col
+    if lit then
+      if state == 'red' or zone == 'red' then col = rgbm(1, 0.16, 0.12, 1)
+      elseif state == 'green' or zone == 'green' then col = DK.PS_GREEN
+      else col = rgbm(0.96, 0.96, 0.97, 1) end
+    else
+      col = zone == 'red' and rgbm(0.55, 0.08, 0.07, 0.85) or (zone == 'green' and rgbm(0.16, 0.42, 0.10, 0.85) or rgbm(0.30, 0.31, 0.33, 0.60))
+    end
+    D.quad(polar(c, ri, a0), polar(c, ro, a0), polar(c, ro, a1), polar(c, ri, a1), col)
+  end
+  -- boost: green line along the outside of the tach, from the bottom up
+  local psi = (car.turboBoost or 0) * 14.5038
+  local full = math.max(DK.PS_BOOST_MIN, boostFx.peak or 0)
+  arc(c, R + 6 * k, top, 0, rgbm(0.10, 0.12, 0.10, 0.55), 5 * k)
+  if psi > 0.2 then
+    arc(c, R + 6 * k, lerp(0, top, clamp(psi / full, 0, 1)), 0, DK.PS_GREEN, 4 * k)
+  end
+  -- gear: red box to the left, near the top
+  local g = car.gear
+  local gs = g < 0 and 'R' or (g == 0 and 'N' or tostring(g))
+  local b1, b2 = vec2(o.x + 2 * k, o.y + 112 * k), vec2(o.x + 36 * k, o.y + 152 * k)
+  D.rectF(vec2(b1.x - 1.5 * k, b1.y - 1.5 * k), vec2(b2.x + 1.5 * k, b2.y + 1.5 * k), rgbm(0, 0, 0, 0.7), 3 * k)
+  D.rectF(b1, b2, rgbm(0.80, 0.08, 0.07, 0.95), 2 * k)
+  text(gs, 32 * k, vec2((b1.x + b2.x) * 0.5, (b1.y + b2.y) * 0.5), rgbm(1, 1, 1, 1), 0.5)
+end
+
+function DK.psSpeed(o, k, car)
+  DK.psBox(o, vec2(o.x + 120 * k, o.y + 56 * k), k)
+  local v = S.speedKmh and car.speedKmh or car.speedKmh / MPH_KMH
+  DK.seg7(string.format('%d', math.floor(v + 0.5)), o.x + 110 * k, o.y + 28 * k, 34 * k, rgbm(0.96, 0.96, 0.97, 1), rgbm(1, 1, 1, 0.07))
+end
+
+function DK.psShift(o, k, editing)
+  local state = shift.state
+  if not editing and (state == 'idle' or shift.blackout > 0) then return end
+  if state == 'idle' then state = 'blue' end
+  local alpha = state == 'blue' and lerp(0.35, 1, shift.state == 'idle' and 0.5 or shift.intensity) or 1
+  local col = state == 'red' and rgbm(0.95, 0.12, 0.10, 1) or (state == 'green' and DK.PS_GREEN or rgbm(0.92, 0.92, 0.95, 1))
+  local c = vec2(o.x + 45 * k, o.y + 45 * k)
+  D.circleF(c, 31 * k, rgbm(0.05, 0.05, 0.06, 0.65 * alpha), 40)
+  D.circle(c, 31 * k, rgbm(0, 0, 0, 0.6 * alpha), 40, 7 * k)
+  D.circle(c, 30 * k, fade(col, alpha), 40, 4 * k)
+  local tp, bl, br = vec2(c.x, c.y - 15 * k), vec2(c.x - 14 * k, c.y + 10 * k), vec2(c.x + 14 * k, c.y + 10 * k)
+  D.quad(tp, br, bl, bl, fade(col, alpha))
+end
+
+function DK.psRating(o, k, editing)
+  local c = vec2(o.x + 180 * k, o.y + 30 * k)
+  local white = rgbm(1, 1, 1, 1)
+  if rating.over > 0 and rating.t <= 0 then
+    local a = shift.state == 'red' and 1 or clamp(rating.over / OVER_FADE, 0, 1)
+    return DK.psText('Over Rev!', 40 * k, c, rgbm(1, 0.22, 0.18, 1), 0.5, a, k)
+  end
+  if rating.t <= 0 and race.launchT > 0 then
+    local lt = race.launchT
+    local lage = LAUNCH_SHOW - lt
+    local lpop = lage < 0.15 and lerp(1.25, 1, lage / 0.15) or 1
+    return DK.psText('Perfect Launch!', 40 * k * lpop, c, white, 0.5, clamp(lt / 0.4, 0, 1), k)
+  end
+  local t = rating.t
+  local a = clamp(t / 0.4, 0, 1)
+  if editing then a = math.max(a, 0.5) end
+  if a <= 0.01 then return end
+  local age = PERFECT_SHOW - t
+  local pop = (not editing and age < 0.15) and lerp(1.25, 1, age / 0.15) or 1
+  DK.psText('Perfect Shift!', 40 * k * pop, c, white, 0.5, a, k)
+  local n = editing and math.max(streak.count, 3) or streak.count
+  if n >= 2 then DK.psText('Streak x' .. n, 28 * k * pop, vec2(c.x, c.y + 42 * k), DK.PS_GREEN, 0.5, a, k) end
+end
+
+-- drag timer: a label over a digital readout per plate ("DRAG TIME" style)
+function DK.psDrag(o, k)
+  local white, dim = rgbm(1, 1, 1, 1), rgbm(1, 1, 1, 0.35)
+  local ghost = rgbm(1, 1, 1, 0.07)
+  local H = DK.PS_PLATE
+  local function plate(y, label, val, col, sub, subCol)
+    DK.psText(label, 17 * k, vec2(o.x + 120 * k, o.y + (y + 10) * k), rgbm(0.92, 0.93, 0.95, 1), 0.5, 1, k * 0.6)
+    local b1, b2 = vec2(o.x + 40 * k, o.y + (y + 21) * k), vec2(o.x + 200 * k, o.y + (y + 53) * k)
+    DK.psBox(b1, b2, k)
+    if val:match('^[%d%.%- ]+$') then DK.seg7(val, b2.x - 8 * k, (b1.y + b2.y) * 0.5, 24 * k, col, ghost)
+    else text(val, 18 * k, vec2((b1.x + b2.x) * 0.5, (b1.y + b2.y) * 0.5), col, 0.5) end
+    if sub then text(sub, 14 * k, vec2(o.x + 207 * k, o.y + (y + 37) * k), subCol or rgbm(1, 1, 1, 0.65), 0) end
+  end
+  local y = 0
+  local big, bigCol
+  if T.state == 'running' and T.run then big, bigCol = string.format('%.2f', T.clock - (T.run.tZero or T.clock)), COL.run
+  elseif T.state == 'ready' then big, bigCol = 'READY', DK.PS_GREEN
+  else big, bigCol = 'STOP TO ARM', dim end
+  local last = T.lastId and T.results[T.lastId]
+  plate(y, 'DRAG TIME', big, bigCol, last and (last.valid and 'VALID' or 'INVALID'), last and (last.valid and COL.valid or COL.invalid))
+  y = y + H
+  for _, row in ipairs(ROWS) do
+    if S['dts_' .. row.key] then
+      local res = T.results[row.id]
+      local tracker = T.roll[row.id]
+      local val, col = '--.--', dim
+      if res then
+        val = string.format('%.2f', res.time)
+        col = not res.valid and COL.invalid or (res.newPB and DK.PS_GREEN or white)
+      elseif tracker and tracker.active then
+        val, col = string.format('%.1f', T.clock - tracker.t), DK.PS_GREEN
+      end
+      local sub, subCol
+      local fxT = row.id == '1/4' and res and res.newPB and pbFx.quarter or 0
+      if fxT > 0 then sub, subCol = 'NEW PB', DK.PS_GREEN
+      elseif res and res.trap then sub = string.format('%.0f %s', TRAP_UNIT == 'kmh' and res.trap or res.trap / MPH_KMH, TRAP_UNIT == 'kmh' and 'KM/H' or 'MPH')
+      else
+        local best = pbTime(row)
+        if best then sub = string.format('PB %.2f', best) end
+      end
+      plate(y, row.tag, val, col, sub, subCol)
+      y = y + H
+    end
+  end
+end
+
+---------------------------------------------------------------------------
 -- Layout editing (drag to move, drag corner / mouse wheel to resize)
 ---------------------------------------------------------------------------
 local drag = nil   -- { id, mode = 'move'|'size', startMouse, startX, startY, startS }
 
-local function moduleH(m) return m.id == 'drag' and dragHeight() or m.h end
-function DK.moduleW(m) return m.id == 'board' and DK.boardWidth(DK.boardView()) or m.w end
+local function moduleH(m)
+  if m.id == 'drag' then return dragHeight() end
+  if DK.isPS() and DK.PS_SIZE[m.id] then return DK.PS_SIZE[m.id][2] end
+  return m.h
+end
+function DK.moduleW(m)
+  if m.id == 'board' then return DK.boardWidth(DK.boardView()) end
+  if DK.isPS() and DK.PS_SIZE[m.id] then return DK.PS_SIZE[m.id][1] end
+  return m.w
+end
 local function moduleShown(m)
   if not S['on_' .. m.id] then return false end
+  if m.id == 'boost' and DK.isPS() then return false end   -- ProStreet: boost is the green line on the tach
   if m.id == 'drift' then return driftOn() end
   if m.id == 'cutup' then return DK.cutupOn() end
   if m.id == 'progress' then return editMode or (race.prog ~= nil and race.prog.on) end
@@ -4809,7 +5058,7 @@ local function settingsUI()
   for i, t in ipairs(THEMES) do
     if (i - 1) % 4 ~= 0 then ui.sameLine() end
     local label = (t.id == theme().id and '> ' or '') .. t.name .. '##theme_' .. t.id
-    if ui.button(label) then S.theme = t.id end
+    if ui.button(label) then DK.setTheme(t.id) end
   end
   ui.separator()
 
@@ -4920,7 +5169,8 @@ local function settingsUI()
   if ui.checkbox('Boost gauge shake + flames near max boost', S.boostFx) then S.boostFx = not S.boostFx end
   if ui.button('Reset layout') then
     for _, m in ipairs(MODULES) do
-      S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = m.x, m.y, m.s
+      local d = DK.isPS() and m.ps or m
+      S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = d.x, d.y, d.s
     end
   end
   ui.sameLine()
@@ -5295,6 +5545,8 @@ if rawget(_G, '__MKHUD_TEST') then
   H.FL = DK.FL
   H.PR = DK.PR
   H.DK = DK
+  H.draw = draw
+  H.MODULES = MODULES
   H.forceDrift = FORCE_DRIFT
   H.clipGap = clipGap
   H.fmtInt = fmtInt
