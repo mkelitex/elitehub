@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-20.3'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-20.4'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -218,7 +218,7 @@ local MODULES = {
   { id = 'drift',  name = 'Drift score',        w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'drift' and 0.200 or 0.010, s = 1.0 },
   { id = 'cutup',  name = 'Cut up score',       w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'cutup' and 0.035 or 0.010, s = 1.0 },
   { id = 'progress', name = 'Race progress (drag strip)', w = 150, h = 380, x = 0.195, y = 0.400, s = 1.0 },
-  { id = 'board',  name = 'Leaderboard (L)',    w = 340, h = 330, x = 0.010, y = 0.420, s = 1.0 },
+  { id = 'board',  name = 'Leaderboard (L)',    w = 340, h = 354, x = 0.010, y = 0.420, s = 1.0 },
 }
 
 local LAYOUT_VERSION = 8
@@ -2905,6 +2905,21 @@ function DK.boardColumn(x, o, k, board, title, editing, all)
   end
 end
 
+-- the hint along the top: what the next press of L shows
+DK.LB_HINT_H = 24
+DK.LB_BOARD_NAME = { drag = '1/4 mile', drift = 'drift', tandem = 'tandem', cutup = 'cut up' }
+function DK.lbHint(view)
+  local order, nxt = DK.lbOrder(), nil
+  for i, b in ipairs(order) do if b == view then nxt = order[i + 1] end end
+  local key = btnName(BTN.board, 'L')
+  if not nxt then return 'Press ' .. key .. ' to close' end
+  local v = DK.LB_VIEWS[nxt]
+  local what = DK.LB_BOARD_NAME[v[1].board] or v[1].board
+  if #v > 1 then what = what .. ' + ' .. (DK.LB_BOARD_NAME[v[2].board] or v[2].board) end
+  if v.all then return 'Press ' .. key .. ' for ALL cars  ·  overall ' .. what .. ' records' end
+  return 'Press ' .. key .. ' for ' .. what .. ' records of your car'
+end
+
 -- which view the board shows (the first one of this server type while closed, for placing it)
 function DK.boardView()
   return LB.open or DK.lbOrder()[1]
@@ -2920,14 +2935,19 @@ function draw.board(o, k, _, editing)
   local view = DK.boardView()
   local v = DK.LB_VIEWS[view] or DK.LB_VIEWS.drag
   local cw = (v.all and DK.LB_COL_W_ALL or DK.LB_COL_W) * k
-  local W, H = #v * cw, 330 * k
+  local hh = DK.LB_HINT_H * k
+  local W, H = #v * cw, (330 + DK.LB_HINT_H) * k
   D.rectF(o, vec2(o.x + W, o.y + H), th.plate, 6 * k)
   D.rectF(o, vec2(o.x + W, o.y + 3 * k), th.accent, 0)
   ui.pushDWriteFont(DT_FONT_BOLD)
+  -- top band: what the next press of L shows
+  ui.dwriteDrawText(DK.lbHint(view), 13 * k, vec2(o.x + 14 * k, o.y + 8 * k), A(th.text))
+  D.rectF(vec2(o.x + 10 * k, o.y + hh + 2 * k), vec2(o.x + W - 10 * k, o.y + hh + 3 * k), fade(th.unit, 0.3), 0)
+  local oc = vec2(o.x, o.y + hh)
   for i, c in ipairs(v) do
     local x = o.x + (i - 1) * cw
-    if i > 1 then D.rectF(vec2(x, o.y + 12 * k), vec2(x + 1 * k, o.y + H - 12 * k), fade(th.unit, 0.35), 0) end
-    DK.boardColumn(x, o, k, c.board, c.title, editing, v.all)
+    if i > 1 then D.rectF(vec2(x, oc.y + 12 * k), vec2(x + 1 * k, o.y + H - 12 * k), fade(th.unit, 0.35), 0) end
+    DK.boardColumn(x, oc, k, c.board, c.title, editing, v.all)
   end
   ui.popDWriteFont()
 end
