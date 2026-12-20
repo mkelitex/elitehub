@@ -42,6 +42,9 @@ LOWER_IS_BETTER = {'drag': True, 'drift': False, 'tandem': False, 'cutup': False
 
 # sanity limits: anything outside these is rejected as impossible
 DRAG_MIN_S, DRAG_MAX_S = 4.0, 60.0        # 1/4 mile time
+# NHRA server: cars run 3.x s, so times down to NHRA_DRAG_MIN_S are accepted from these servers only
+NHRA_SERVERS = ('154.53.44.125:8089',)
+NHRA_DRAG_MIN_S = 3.0
 TRAP_MAX_KMH = 600.0
 DRIFT_MAX_PTS_PER_S = 80000.0             # HUD formula tops out at 400 km/h x full angle x2 x99 combo
 DRIFT_MAX_CLIP_BONUS = 250000.0           # clip bonuses on top (2,500 each, 100 clips)
@@ -195,7 +198,7 @@ class Service:
             return 400, {'ok': False, 'error': 'bad value'}
 
         if board == 'drag':
-            if not (DRAG_MIN_S <= value <= DRAG_MAX_S) or (extra is not None and not (0 < extra <= TRAP_MAX_KMH)):
+            if not (NHRA_DRAG_MIN_S <= value <= DRAG_MAX_S) or (extra is not None and not (0 < extra <= TRAP_MAX_KMH)):
                 return 422, {'ok': False, 'error': 'impossible time'}
         elif board == 'cutup':
             try:
@@ -225,6 +228,9 @@ class Service:
         server = self.verifier.find(name, car)
         if server is None:
             return 403, {'ok': False, 'error': 'not connected to the server with this car'}
+        # under 4 s only counts from the NHRA server
+        if board == 'drag' and value < DRAG_MIN_S and not is_nhra(server):
+            return 422, {'ok': False, 'error': 'impossible time'}
 
         db = connect(self.db_path)
         try:
@@ -352,6 +358,13 @@ def same_server(stored, current):
     if sp is None or sp != cp:
         return False
     return sh == ch or sh in LOOPBACK
+
+
+def is_nhra(server):
+    """Is this the NHRA server (or its local 127.0.0.1 address with the same port)?"""
+    if not server:
+        return False
+    return any(same_server(server, 'http://' + n) for n in NHRA_SERVERS)
 
 
 def make_handler(service):
