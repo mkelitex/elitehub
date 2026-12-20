@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-20.5'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-20.4'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1165,55 +1165,11 @@ local function btnName(b, fallback)
   return (ok and n and n ~= '') and n or fallback
 end
 
--- >>> VOLUME TEST (temporary, remove this block + its 2 hooks to revert) >>>
--- M: set CSP's master volume to 50%, M again: put it back. Shows on screen what CSP answered.
-DK.VT = { btn = makeButton('__MKELITE_HUD_VOLTEST', 0x4D), on = false, orig = nil, until_ = 0, lines = {} }
-function DK.VT.channel() return (ac.AudioChannel and ac.AudioChannel.Main) or 'main' end
-function DK.VT.get()
-  if type(ac.getAudioVolume) ~= 'function' then return nil, 'ac.getAudioVolume missing' end
-  local ok, v = pcall(ac.getAudioVolume, DK.VT.channel())
-  if not ok then return nil, tostring(v) end
-  return tonumber(v), nil
-end
-function DK.VT.set(v)
-  if type(ac.setAudioVolume) ~= 'function' then return false, 'ac.setAudioVolume missing on this CSP / blocked for server scripts' end
-  local ok, e = pcall(ac.setAudioVolume, DK.VT.channel(), v)
-  if not ok then return false, tostring(e) end
-  return true, nil
-end
-function DK.VT.pct(v) return v and string.format('%d%%', math.floor(v * 100 + 0.5)) or '?' end
-function DK.VT.key()
-  local VT = DK.VT
-  local before, gErr = VT.get()
-  local target
-  if not VT.on then VT.orig, target = before, 0.5 else target = VT.orig or 1 end
-  local ok, sErr = VT.set(target)
-  local after = VT.get()
-  if ok then VT.on = not VT.on end
-  VT.lines = {
-    'VOLUME TEST (M): ' .. (ok and ((VT.on and 'master set to ' or 'master restored to ') .. DK.VT.pct(target)) or 'could not set master volume'),
-    'before: ' .. (before and DK.VT.pct(before) or ('unreadable (' .. tostring(gErr) .. ')')) .. '   now reads: ' .. DK.VT.pct(after),
-  }
-  if not ok then VT.lines[3] = 'error: ' .. tostring(sErr) end
-  VT.until_ = os.clock() + 6
-  ac.log('MkElite HUD volume test: ' .. table.concat(VT.lines, ' | '))
-end
-function DK.VT.draw(screen)
-  local k = screen.y / 1080
-  local a = math.min(1, (DK.VT.until_ - os.clock()) / 0.5)
-  for i, l in ipairs(DK.VT.lines) do
-    text(l, 20 * k, vec2(screen.x * 0.5, screen.y * 0.62 + (i - 1) * 28 * k), rgbm(1, 1, 1, a), 0.5, rgbm(0, 0, 0, a))
-  end
-end
--- <<< VOLUME TEST <<<
-
 local function updateKeys()
   -- read every toggle once per frame, then ignore them while the player is typing
   local hidePressed, dragPressed, setPressed = BTN.hide:pressed(), BTN.drag:pressed(), BTN.settings:pressed()
   local boardPressed = BTN.board:pressed()
-  local vtPressed = DK.VT and DK.VT.btn:pressed()   -- VOLUME TEST hook
   if isTyping() then return end
-  if vtPressed then pcall(DK.VT.key) end            -- VOLUME TEST hook
   if boardPressed then lbCycle() end
   if hidePressed then S.hidden = not S.hidden end
   if dragPressed then S.on_drag = not S.on_drag end
@@ -5640,7 +5596,6 @@ function script.drawUI()
   local screen = ui.windowSize()
   mouse = ui.mousePos()
   clicked = ui.mouseClicked(ui.MouseButton.Left)
-  if DK.VT and DK.VT.until_ > os.clock() then pcall(DK.VT.draw, screen) end   -- VOLUME TEST hook
   if DK.PROMO.t > 0 then
     local okP, errP = pcall(DK.promoDraw, screen)
     if not okP and not loggedErr.promo then loggedErr.promo = true; ac.log('MkElite HUD: join pop-up failed: ' .. tostring(errP)) end
