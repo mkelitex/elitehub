@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-20.1'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-20.2'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -206,10 +206,10 @@ local ROWS = {
 ---------------------------------------------------------------------------
 
 local MODULES = {
-  { id = 'rpm',    name = 'RPM gauge',          w = 270, h = 520, x = 0.007,  y = 0.035, s = 1.92, ps = { x = 0.898, y = 0.495, s = 1.0 } },
+  { id = 'rpm',    name = 'RPM gauge',          w = 270, h = 520, x = 0.007,  y = 0.035, s = 1.92, ps = { x = 0.875, y = 0.324, s = 1.0 } },
   { id = 'boost',  name = 'Boost gauge',        w = 200, h = 440, x = 0.885,  y = 0.540, s = 1.0 },
   { id = 'shift',  name = 'Shift light',        w = 90,  h = 90,  x = 0.477,  y = 0.140, s = 1.0, ps = { x = 0.4766, y = 0.870, s = 1.0 } },
-  { id = 'speed',  name = 'Speed',              w = 280, h = 80,  x = 0.800,  y = 0.300, s = 1.0, ps = { x = 0.872, y = 0.710, s = 1.0 } },
+  { id = 'speed',  name = 'Speed',              w = 280, h = 80,  x = 0.800,  y = 0.300, s = 1.0, ps = { x = 0.8335, y = 0.594, s = 1.38 } },
   { id = 'draft',  name = 'Drafting',           w = 280, h = 50,  x = 0.800,  y = 0.374, s = 1.0, ps = { x = 0.8406, y = 0.440, s = 1.0 } },
   { id = 'rating', name = 'Shift text (Perfect / Over Rev / Streak)', w = 360, h = 100,  x = 0.4068, y = 0.231, s = 1.0 },
   { id = 'drag',   name = 'Drag timer',         w = 280, h = 0,   x = 0.800,  y = 0.015, s = 1.0 },
@@ -221,7 +221,7 @@ local MODULES = {
   { id = 'board',  name = 'Leaderboard (L)',    w = 340, h = 330, x = 0.010, y = 0.420, s = 1.0 },
 }
 
-local LAYOUT_VERSION = 7
+local LAYOUT_VERSION = 8
 
 local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer = 0,
   opacity = 1.0,          -- fixed HUD opacity
@@ -331,6 +331,14 @@ end
 if (S.layoutVer or 0) < 7 and HUD_EDITION == 'cutup' and not FORCE_DRIFT then   -- cut up: score at the top, no shift light
   S.x_cutup, S.y_cutup = 0.4063, 0.035
   S.on_shift = false
+end
+if (S.layoutVer or 0) < 8 then                 -- ProStreet tach reshaped: its cluster spots start over
+  for _, m in ipairs(MODULES) do
+    if m.ps then
+      if S.theme == 'prostreet' then S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = m.ps.x, m.ps.y, m.ps.s end
+      S['lp_x_' .. m.id], S['lp_y_' .. m.id], S['lp_s_' .. m.id] = -9, -9, -9
+    end
+  end
 end
 S.layoutVer = LAYOUT_VERSION
 
@@ -3082,12 +3090,12 @@ end
 ---------------------------------------------------------------------------
 -- ProStreet layout (theme 'prostreet'). All vector drawing, no images.
 ---------------------------------------------------------------------------
-DK.PS_SIZE = { rpm = { 170, 520 }, speed = { 120, 56 } }   -- module boxes that differ from the classic ones
+DK.PS_SIZE = { rpm = { 180, 690 }, speed = { 120, 56 } }   -- module boxes that differ from the classic ones
 DK.PS_PLATE = 58                                           -- drag timer plate height
 DK.PS_GREEN = rgbm(0.47, 0.95, 0.22, 1)
--- tach: an arc of a big circle centred far to the left, so the bar stands upright at the bottom and leans left
--- toward the top; module units (170 x 520)
-DK.PS_TACH = { cx = -1050, cy = 505, R = 1200, top = -math.asin(485 / 1200), segs = 40, w = 36 }
+-- tach: a bow, an arc of a big circle centred far to the left a little below the middle, so both ends curve
+-- back left and the middle bulges right; module units (180 x 690), fills from the bottom end (bot) to the top (top)
+DK.PS_TACH = { cx = -1210, cy = 400, R = 1360, top = -math.asin(390 / 1360), bot = math.asin(280 / 1360), segs = 40, w = 50 }
 DK.PS_BOOST_MIN = 30      -- boost line full scale: 30 psi, or the car's peak seen so far if higher
 
 function DK.isPS() return theme().style == 'prostreet' end
@@ -3171,22 +3179,22 @@ end
 function DK.psRpm(o, k, car)
   local T5 = DK.PS_TACH
   local c = vec2(o.x + T5.cx * k, o.y + T5.cy * k)
-  local R, top = T5.R * k, T5.top
+  local R, top, bot = T5.R * k, T5.top, T5.bot
   local ri, ro = R - (T5.w + 4) * k, R - 4 * k
   local lim = shift.limiter
   local maxScale = lim * 1.06
   -- bezel: dark band with light edges
-  arc(c, (ri + ro) * 0.5, top - 0.004, 0.004, rgbm(0.04, 0.04, 0.05, 0.80), (T5.w + 10) * k)
-  arc(c, ro + 5 * k, top - 0.004, 0.004, rgbm(0.62, 0.63, 0.66, 0.55), 2 * k)
-  arc(c, ri - 5 * k, top - 0.004, 0.004, rgbm(0.62, 0.63, 0.66, 0.35), 1.5 * k)
+  arc(c, (ri + ro) * 0.5, top - 0.004, bot + 0.004, rgbm(0.04, 0.04, 0.05, 0.80), (T5.w + 10) * k)
+  arc(c, ro + 5 * k, top - 0.004, bot + 0.004, rgbm(0.62, 0.63, 0.66, 0.55), 2 * k)
+  arc(c, ri - 5 * k, top - 0.004, bot + 0.004, rgbm(0.62, 0.63, 0.66, 0.35), 1.5 * k)
   -- segments, bottom to top; lit up to the RPM. Green = perfect shift zone, red = limiter zone.
   local perfectV, redV = S.perfect * lim, OVERREV_RATIO * lim
   local state = shift.state
   local n = T5.segs
   for i = 0, n - 1 do
     local v = (i + 0.5) / n * maxScale
-    local a0 = lerp(0, top, (i + 0.12) / n)
-    local a1 = lerp(0, top, (i + 0.88) / n)
+    local a0 = lerp(bot, top, (i + 0.12) / n)
+    local a1 = lerp(bot, top, (i + 0.88) / n)
     local zone = v >= redV and 'red' or (v >= perfectV and 'green' or nil)
     local lit = car.rpm > (i + 0.25) / n * maxScale
     local col
@@ -3202,17 +3210,17 @@ function DK.psRpm(o, k, car)
   -- boost: green line along the outside of the tach, from the bottom up
   local psi = (car.turboBoost or 0) * 14.5038
   local full = math.max(DK.PS_BOOST_MIN, boostFx.peak or 0)
-  arc(c, R + 6 * k, top, 0, rgbm(0.10, 0.12, 0.10, 0.55), 5 * k)
+  arc(c, R + 6 * k, top, bot, rgbm(0.10, 0.12, 0.10, 0.55), 5 * k)
   if psi > 0.2 then
-    arc(c, R + 6 * k, lerp(0, top, clamp(psi / full, 0, 1)), 0, DK.PS_GREEN, 4 * k)
+    arc(c, R + 6 * k, lerp(bot, top, clamp(psi / full, 0, 1)), bot, DK.PS_GREEN, 4 * k)
   end
   -- gear: red box to the left, near the top
   local g = car.gear
   local gs = g < 0 and 'R' or (g == 0 and 'N' or tostring(g))
-  local b1, b2 = vec2(o.x + 2 * k, o.y + 112 * k), vec2(o.x + 36 * k, o.y + 152 * k)
+  local b1, b2 = vec2(o.x + 4 * k, o.y + 118 * k), vec2(o.x + 58 * k, o.y + 184 * k)
   D.rectF(vec2(b1.x - 1.5 * k, b1.y - 1.5 * k), vec2(b2.x + 1.5 * k, b2.y + 1.5 * k), rgbm(0, 0, 0, 0.7), 3 * k)
   D.rectF(b1, b2, rgbm(0.80, 0.08, 0.07, 0.95), 2 * k)
-  text(gs, 32 * k, vec2((b1.x + b2.x) * 0.5, (b1.y + b2.y) * 0.5), rgbm(1, 1, 1, 1), 0.5)
+  text(gs, 50 * k, vec2((b1.x + b2.x) * 0.5, (b1.y + b2.y) * 0.5), rgbm(1, 1, 1, 1), 0.5)
 end
 
 function DK.psSpeed(o, k, car)
