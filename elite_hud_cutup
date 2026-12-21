@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'cutup'
-local HUD_BUILD = '2026-12-21.9'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-21.10'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -276,7 +276,8 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   fl_enabled = true,      -- KERS exhaust pops
   fl_size = 0.6,          -- their flame size (CSP's default flame particle is 0.2)
   sc_dist = 40, sc_height = 22, sc_fov = 18,    -- drag side camera: metres out, metres up, zoom (FOV)
-  sc_aimUp = 0, sc_aimFwd = 0 }                 -- ...and where it aims: above / ahead of the car (moves the car in the picture)
+  sc_aimUp = 0, sc_aimFwd = 0,
+  sc_auto = true }                              -- drag side camera: auto framing per lane on the drag strip                 -- ...and where it aims: above / ahead of the car (moves the car in the picture)
 for _, m in ipairs(MODULES) do
   defaults['on_' .. m.id] = true
   defaults['x_' .. m.id]  = m.x
@@ -5107,6 +5108,30 @@ function DK.sideRelease()
     V.releasing = DK.SC_RELEASE_FRAMES
   end
 end
+-- Auto framing per lane, set in game by MkElite: { distance, height, zoom, car up/down, car left/right }.
+-- Lane 1 is the lane farthest from the camera, lane 4 the nearest. Between lanes the values blend by
+-- how far across the car is, so changing lanes moves the camera over smoothly.
+DK.SIDE.laneCam = { { 45, 5, 16, -4.2, 2.1 }, { 40, 8, 14, -2.2, 1.8 }, { 40, 10, 12, -1.3, 2.0 }, { 32, 11, 13, 1.4, 2.0 } }
+function DK.sideAuto(p, r)
+  if not race.available or math.abs(r.z) < 0.5 then return nil end   -- drag strip only, car pointing down it
+  local sg = r.z > 0 and 1 or -1
+  local ord = {}
+  for i, z in ipairs(DK.STG.lanes) do ord[i] = z * sg end            -- across the strip, towards the camera
+  table.sort(ord)
+  local s, n, x = p.z * sg, #ord, nil
+  if s <= ord[1] then x = 1 elseif s >= ord[n] then x = n
+  else
+    for i = 1, n - 1 do
+      if s <= ord[i + 1] then x = i + (s - ord[i]) / (ord[i + 1] - ord[i]); break end
+    end
+  end
+  local i0 = math.min(math.floor(x), n)
+  local i1, t = math.min(i0 + 1, n), x - i0
+  local A, B, o = DK.SIDE.laneCam[i0], DK.SIDE.laneCam[i1], {}
+  for k = 1, 5 do o[k] = A[k] + (B[k] - A[k]) * t end
+  return o, x
+end
+
 function DK.sideUpdate(car, dt, typing)
   local V = DK.SIDE
   if V.releasing and V.cam then                 -- hand the camera back over a few frames (same as the cinematic)
@@ -5140,6 +5165,7 @@ function DK.sideUpdate(car, dt, typing)
     local c = ac.grabCamera('MkElite drag side camera')
     if not c then V.on = false; return end
     V.cam = c
+    V.used, V.autoCur = nil, nil                -- fresh camera: start right on the framing, no swoop
     pcall(function () c.ownShare = 1; c.dofFactor = 0 end)
   end
   -- heading: the car's, smoothed a little so small wiggles don't shake the picture
@@ -5165,7 +5191,25 @@ function DK.sideUpdate(car, dt, typing)
   local p = vec3(cp.x + vel.x * V.dtS, cp.y + vel.y * V.dtS, cp.z + vel.z * V.dtS)
   local dist, height = S.sc_dist or V.dist, S.sc_height or V.height     -- adjustable in J
   local pos = vec3(p.x + r.x * dist * V.sign - fw.x * V.back, p.y + height, p.z + r.z * dist * V.sign - fw.z * V.back)
-  local ahead, up = V.lookAhead + (S.sc_aimFwd or 0), V.lookUp + (S.sc_aimUp or 0)   -- J: where in the picture the car sits
+  local fov, aUp, aFwd = S.sc_fov or V.fov, S.sc_aimUp or 0, S.sc_aimFwd or 0
+  local want, laneX = nil, nil
+  if S.sc_auto ~= false then want, laneX = DK.sideAuto(p, r) end
+  V.autoLane = laneX
+  if want then                                  -- auto: glide towards this lane's framing
+    local c = V.autoCur
+    if not c then
+      c = V.used and { V.used[1], V.used[2], V.used[3], V.used[4], V.used[5] } or { want[1], want[2], want[3], want[4], want[5] }
+      V.autoCur = c
+    end
+    local a = math.min(1, dt * 4)
+    for k = 1, 5 do c[k] = c[k] + (want[k] - c[k]) * a end
+    dist, height, fov, aUp, aFwd = c[1], c[2], c[3], c[4], c[5]
+    pos = vec3(p.x + r.x * dist * V.sign - fw.x * V.back, p.y + height, p.z + r.z * dist * V.sign - fw.z * V.back)
+  else
+    V.autoCur = nil
+  end
+  V.used = { dist, height, fov, aUp, aFwd }
+  local ahead, up = V.lookAhead + aFwd, V.lookUp + aUp   -- where in the picture the car sits
   local tgt = vec3(p.x + fw.x * ahead, p.y + up, p.z + fw.z * ahead)
   local d = tgt - pos
   local dl = math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
@@ -5173,7 +5217,7 @@ function DK.sideUpdate(car, dt, typing)
     V.cam.transform.position:set(pos.x, pos.y, pos.z)
     V.cam.transform.look:set(d.x / dl, d.y / dl, d.z / dl)
     V.cam.transform.up:set(0, 1, 0)
-    V.cam.fov = S.sc_fov or V.fov
+    V.cam.fov = fov
     V.cam.ownShare = 1
   end)
 end
@@ -5450,6 +5494,15 @@ local function settingsUI()
 
   if DK.sideOn() then
     DK.title('Drag side camera (' .. btnName(BTN.side, 'O') .. ')')
+    if ui.checkbox('Auto adjust to cover all lanes', S.sc_auto ~= false) then S.sc_auto = not (S.sc_auto ~= false) end
+    if S.sc_auto ~= false then
+      local u = DK.SIDE.used
+      if DK.SIDE.cam and DK.SIDE.autoLane and u then
+        ui.text(string.format('Lane %.1f: %.0f m out, %.0f m up, zoom %.0f deg', DK.SIDE.autoLane, u[1], u[2], u[3]))
+      else
+        ui.text('On the drag strip the camera frames your lane by itself; the sliders below are used elsewhere')
+      end
+    end
     local v1, c1 = ui.slider('##scDist', S.sc_dist, 5, 80, 'Distance: %.0f m')
     if c1 then S.sc_dist = v1 end
     local v2, c2 = ui.slider('##scHeight', S.sc_height, 1, 50, 'Height: %.0f m')
@@ -5460,7 +5513,7 @@ local function settingsUI()
     if c4 then S.sc_aimUp = v4 end
     local v5, c5 = ui.slider('##scAimFwd', S.sc_aimFwd, -40, 40, 'Car left / right in picture: %.1f m')
     if c5 then S.sc_aimFwd = v5 end
-    if ui.button('Camera defaults') then S.sc_dist, S.sc_height, S.sc_fov, S.sc_aimUp, S.sc_aimFwd = 40, 22, 18, 0, 0 end
+    if ui.button('Camera defaults') then S.sc_dist, S.sc_height, S.sc_fov, S.sc_aimUp, S.sc_aimFwd, S.sc_auto = 40, 22, 18, 0, 0, true end
     ui.separator()
   end
 
