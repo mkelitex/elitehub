@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'public'
-local HUD_BUILD = '2026-12-20.8'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-21.1'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1158,6 +1158,7 @@ local BTN = {
   sprint   = makeButton('__MKELITE_WALK_SPRINT', 0),       -- not set: pick one in settings
   jump     = makeButton('__MKELITE_WALK_JUMP', 0x20),      -- Space
   board    = makeButton('__MKELITE_HUD_LEADERBOARD', 0x4C), -- L
+  pits     = makeButton('__MKELITE_HUD_PITS', 0x5A),        -- Z: teleport to pits
 }
 
 local function btnName(b, fallback)
@@ -1169,7 +1170,9 @@ local function updateKeys()
   -- read every toggle once per frame, then ignore them while the player is typing
   local hidePressed, dragPressed, setPressed = BTN.hide:pressed(), BTN.drag:pressed(), BTN.settings:pressed()
   local boardPressed = BTN.board:pressed()
+  local pitsPressed = BTN.pits:pressed()
   if isTyping() then return end
+  if pitsPressed then pcall(DK.pitPress) end
   if boardPressed then lbCycle() end
   if hidePressed then S.hidden = not S.hidden end
   if dragPressed then S.on_drag = not S.on_drag end
@@ -5184,6 +5187,7 @@ local function settingsUI()
   keyRow('Hide / show HUD', BTN.hide)
   keyRow('Show / hide drag timer', BTN.drag)
   keyRow('Leaderboard (press again to switch / close)', BTN.board)
+  keyRow('Teleport to pits (below 60 MPH)', BTN.pits)
   ui.separator()
 
   ui.text('Leaderboard')
@@ -5535,6 +5539,7 @@ function script.update(dt)
   pbFx.quarter, pbFx.drift = math.max(0, pbFx.quarter - dt), math.max(0, pbFx.drift - dt)
   pbFx.cutup = math.max(0, pbFx.cutup - dt)
   pcall(lbUpdate, dt)
+  pcall(DK.pitUpdate, dt)
   pcall(updateDriftTest, dt)
   pcall(DK.PR.update, dt)
   local okFl, errFl = pcall(DK.FL.update, dt, car)
@@ -5578,6 +5583,66 @@ function script.update(dt)
     local pos = car.position
     dtStep(dt, car.speedKmh, pos.x, pos.y, pos.z)
   end
+end
+
+-- Teleport to pits (Z by default): only below 60 MPH, and not in a menu, chat, replay, pause, J or walking.
+-- Hint "Press Z to teleport to pits" every 7 minutes, the first 5 times only. The count is kept in the
+-- player's own CSP storage (all servers and editions share it), so it never comes back once used up.
+DK.PIT = { maxKmh = 60 * MPH_KMH, every = 420, show = 6, hintMax = 5, t = 0, showT = 0, msg = nil, msgT = 0,
+  store = ac.storage({ hintsShown = 0 }, 'mkelite_pithint_') }
+function DK.pitBusy()
+  local sim = ac.getSim()
+  if sim.isPaused or sim.isReplayActive then return 'busy' end
+  local okM, inMenu = pcall(function () return sim.isInMainMenu end)
+  if okM and inMenu then return 'busy' end
+  if settingsOpen or editMode or isTyping() then return 'busy' end
+  if WALK_OK and WALK.active() then return 'busy' end
+  return nil
+end
+function DK.pitPress()
+  if DK.pitBusy() then return 'busy' end
+  local car = ac.getCar(0)
+  if not car then return 'busy' end
+  if car.speedKmh >= DK.PIT.maxKmh then
+    DK.PIT.msg, DK.PIT.msgT = 'Slow down below 60 MPH to teleport to pits', 2.5
+    return 'fast'
+  end
+  local ok = type(ac.tryToTeleportToPits) == 'function' and pcall(ac.tryToTeleportToPits)
+  if not ok then
+    DK.PIT.msg, DK.PIT.msgT = "Teleport to pits isn't available on this CSP version", 3
+    return 'unavailable'
+  end
+  DK.PIT.showT, DK.PIT.msgT = 0, 0
+  return 'teleported'
+end
+function DK.pitUpdate(dt)
+  local P = DK.PIT
+  P.showT = math.max(0, P.showT - dt)
+  P.msgT = math.max(0, P.msgT - dt)
+  if (P.store.hintsShown or 0) >= P.hintMax then return end
+  P.t = P.t + dt
+  if P.t >= P.every then
+    P.t = 0
+    P.showT = P.show
+    P.store.hintsShown = (P.store.hintsShown or 0) + 1
+  end
+end
+function DK.pitDraw(screen)
+  local P = DK.PIT
+  local str, t, total
+  if P.msgT > 0 then str, t, total = P.msg, P.msgT, 99
+  elseif P.showT > 0 then str, t, total = 'Press ' .. btnName(BTN.pits, 'Z') .. ' to teleport to pits', P.showT, P.show
+  else return end
+  local a = math.min(1, (total - t) / 0.3, t / 0.6)
+  local k = screen.y / 1080
+  local size = 26 * k
+  local c = vec2(screen.x * 0.5, screen.y * 0.79)
+  ui.pushDWriteFont(FONT)
+  local sz = ui.measureDWriteText(str, size)
+  ui.popDWriteFont()
+  ui.drawRectFilled(vec2(c.x - sz.x * 0.5 - 20 * k, c.y - sz.y * 0.5 - 9 * k), vec2(c.x + sz.x * 0.5 + 20 * k, c.y + sz.y * 0.5 + 9 * k),
+    rgbm(0.03, 0.03, 0.05, 0.5 * a), 10 * k)
+  text(str, size, c, rgbm(1, 1, 1, a), 0.5)
 end
 
 -- "Press L to see leaderboards!" every few minutes, bottom centre, fades in and out
@@ -5689,6 +5754,7 @@ function script.drawUI()
   if settingsOpen then drawSettingsWindow(screen) end
   if welcome.t > 0 then pcall(drawWelcome, screen) end
   pcall(drawLbReminder, screen)
+  pcall(DK.pitDraw, screen)
   pcall(WALK.drawUI, screen, settingsOpen)
   if WALK.active() then return end           -- walking: gauges are hidden, only the walking hint shows
   if S.hidden and not editMode then return end
@@ -5745,6 +5811,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.FL = DK.FL
   H.PR = DK.PR
   H.DK = DK
+  H.BTN = BTN
   H.promo = DK.PROMO
   H.draw = draw
   H.MODULES = MODULES
