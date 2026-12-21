@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-21.1'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-21.2'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -5370,6 +5370,19 @@ function DK.promoUpdate(dt)
   end
 end
 
+-- a left click, read every way CSP offers it (some builds only report some of them to server scripts):
+-- ImGui's clicked / released, plus our own check of the button going down
+function DK.promoClick()
+  local P = DK.PROMO
+  local function q(f) local ok, v = pcall(f); return ok and v == true end
+  local down = q(function () return ui.mouseDown(ui.MouseButton.Left) end)
+    or q(function () return ac.getUI().isMouseLeftKeyDown end)
+  local pressed = down and not P.wasDown
+  P.wasDown = down
+  return pressed or q(function () return ui.mouseClicked(ui.MouseButton.Left) end)
+    or q(function () return ui.mouseReleased(ui.MouseButton.Left) end)
+end
+
 -- opens the link in the browser; if this CSP can't, the link goes to the clipboard instead
 function DK.promoOpen(url)
   local ok = type(os.openURL) == 'function' and pcall(os.openURL, url)
@@ -5414,7 +5427,8 @@ function DK.promoDraw(screen)
   text(P.title, P.titleSize * k, vec2(cx, p1.y + 32 * k), rgbm(1, 1, 1, 0.95 * a), 0.5)
   text(P.copied > 0 and 'Link copied: paste it in your browser' or P.sub, 18 * k, vec2(cx, p1.y + 62 * k),
     rgbm(accent.r, accent.g, accent.b, a), 0.5)
-  local click = a > 0.5 and ui.mouseClicked(ui.MouseButton.Left)
+  P.frame = (P.frame or 0) + 1
+  local click = a > 0.5 and DK.promoClick()
   for i, b in ipairs(P.buttons) do
     local r1, r2 = rects[i][1], rects[i][2]
     local hover = a > 0.5 and m.x >= r1.x and m.x <= r2.x and m.y >= r1.y and m.y <= r2.y
@@ -5428,7 +5442,12 @@ function DK.promoDraw(screen)
       ui.drawRectFilled(r1, r2, rgbm(c.r, c.g, c.b, 0.85 * a), 10 * k)
     end
     text(b.label, 22 * k, vec2((r1.x + r2.x) * 0.5, (r1.y + r2.y) * 0.5), rgbm(1, 1, 1, a), 0.5)
-    if hover and click then DK.promoOpen(b.url) end
+    if hover and not P.hoverLogged then P.hoverLogged = true; ac.log('MkElite HUD join pop-up: mouse over ' .. b.label) end
+    P.opened = P.opened or {}
+    if hover and click and P.frame - (P.opened[b.label] or -999) > 45 then   -- one click = one open, even if CSP
+      P.opened[b.label] = P.frame                                            -- reports both press and release
+      ac.log('MkElite HUD join pop-up: ' .. b.label .. ' clicked -> ' .. tostring(DK.promoOpen(b.url)))
+    end
   end
 end
 
