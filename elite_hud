@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-21.4'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-21.5'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -5060,14 +5060,14 @@ function DK.updateShowcase(car, dt, typing)
   end
 end
 
--- Drag side camera (O by default, drag servers only): the camera sits beside your car, locked to it and
+-- Drag side camera (O by default, drag servers only): the camera sits on your car's right, locked to it and
 -- high enough to see the other lanes past it. O again or any AC camera key (F1-F7) gives AC's cameras
 -- back. The cinematic, walking, a replay or J take the camera for a while; it comes back after them.
 -- While it's on: the lane status along the top (LANE OPEN / APPROACH / PRE-STAGE / STAGED / READY / GO! /
 -- RED LIGHT / your ET), and the tree and the race progress in the top right (the drag timer and drag
 -- strip boxes are hidden meanwhile, they'd sit in the same corner).
 DK.SIDE = { editions = { street = true, public = true }, on = false, cam = nil, releasing = nil,
-  sign = 1, fwd = nil, sideT = 0, keysWere = {},
+  sign = 1, fwd = nil, sideT = 0, keysWere = {}, dtS = nil,
   dist = 7.0, height = 3.0, back = 0.6, lookUp = 0.7, lookAhead = 1.4, fov = 46,
   hide = { drag = true, race = true, progress = true } }
 function DK.sideOn() return DK.SIDE.editions[HUD_EDITION] == true end
@@ -5078,8 +5078,8 @@ function DK.sideToggle()
   V.on = not V.on
   if V.on then V.fwd, V.sideT = nil, 0 end
 end
-function DK.sideRight(f) return vec3(f.z, 0, -f.x) end
--- which side the camera goes: away from the other cars in the lanes next to you (so they show past your car)
+function DK.sideRight(f) return vec3(-f.z, 0, f.x) end   -- the car's right
+-- (not used: the camera always sits on the car's right) which side has the other cars
 function DK.sidePick(car)
   local V = DK.SIDE
   local f = V.fwd or car.look
@@ -5150,11 +5150,15 @@ function DK.sideUpdate(car, dt, typing)
     local nl = math.sqrt(nx * nx + nz * nz)
     V.fwd = nl > 1e-3 and vec3(nx / nl, 0, nz / nl) or f
   end
-  V.sideT = V.sideT - dt
-  if V.sideT <= 0 and not race.staged and race.tree ~= 6 then V.sideT = 1; pcall(DK.sidePick, car) end
   local fw = V.fwd
   local r = DK.sideRight(fw)
-  local p = car.position
+  -- the car moves on by this frame's step before the picture is drawn with these camera values: aim at
+  -- where it will be (position + velocity x this frame's time), or at speed the camera trails it by a
+  -- different amount every frame and the car looks like it shakes
+  V.dtS = dt
+  local vel = car.velocity or vec3(0, 0, 0)
+  local cp = car.position
+  local p = vec3(cp.x + vel.x * V.dtS, cp.y + vel.y * V.dtS, cp.z + vel.z * V.dtS)
   local pos = vec3(p.x + r.x * V.dist * V.sign - fw.x * V.back, p.y + V.height, p.z + r.z * V.dist * V.sign - fw.z * V.back)
   local tgt = vec3(p.x + fw.x * V.lookAhead, p.y + V.lookUp, p.z + fw.z * V.lookAhead)
   local d = tgt - pos
@@ -5569,12 +5573,13 @@ function DK.promoClick()
 end
 
 -- opens the link in the browser; if this CSP can't, the link goes to the clipboard instead
-function DK.promoOpen(url)
+function DK.promoOpen(url, label)
   local ok = type(os.openURL) == 'function' and pcall(os.openURL, url)
-  if ok then return 'opened' end
-  pcall(function () ui.setClipboardText(url) end)
-  DK.PROMO.copied = 4
-  return 'copied'
+  pcall(function () ui.setClipboardText(url) end)        -- always copied too: works even if the browser didn't open
+  DK.PROMO.copied = 5
+  DK.PROMO.copiedMsg = ok and ('Opening ' .. (label or 'link') .. '... link also copied, paste it in your browser if nothing opens')
+    or 'Link copied: paste it in your browser'
+  return ok and 'opened' or 'copied'
 end
 
 -- the pop-up's layout (screen px): card and button rectangles
@@ -5584,7 +5589,7 @@ function DK.promoRects(screen)
   -- the card is sized to the text it holds (measured with the font it is drawn in), with room on both sides
   ui.pushDWriteFont(FONT)
   local tw = math.max(ui.measureDWriteText(P.title, P.titleSize * k).x, ui.measureDWriteText(P.sub, 18 * k).x,
-    ui.measureDWriteText('Link copied: paste it in your browser', 18 * k).x)
+    ui.measureDWriteText('Opening Patreon... link also copied, paste it in your browser if nothing opens', 18 * k).x)
   ui.popDWriteFont()
   local w, h = math.max(560 * k, tw + 80 * k), 146 * k
   local x, y = (screen.x - w) * 0.5, 14 * k
@@ -5610,7 +5615,7 @@ function DK.promoDraw(screen)
   ui.drawRectFilled(p1, vec2(p2.x, p1.y + 4 * k), rgbm(accent.r, accent.g, accent.b, 0.85 * a), 14 * k)
   local cx = (p1.x + p2.x) * 0.5
   text(P.title, P.titleSize * k, vec2(cx, p1.y + 32 * k), rgbm(1, 1, 1, 0.95 * a), 0.5)
-  text(P.copied > 0 and 'Link copied: paste it in your browser' or P.sub, 18 * k, vec2(cx, p1.y + 62 * k),
+  text(P.copied > 0 and (P.copiedMsg or 'Link copied: paste it in your browser') or P.sub, 18 * k, vec2(cx, p1.y + 62 * k),
     rgbm(accent.r, accent.g, accent.b, a), 0.5)
   P.frame = (P.frame or 0) + 1
   local click = a > 0.5 and DK.promoClick()
@@ -5631,7 +5636,8 @@ function DK.promoDraw(screen)
     P.opened = P.opened or {}
     if hover and click and P.frame - (P.opened[b.label] or -999) > 45 then   -- one click = one open, even if CSP
       P.opened[b.label] = P.frame                                            -- reports both press and release
-      ac.log('MkElite HUD join pop-up: ' .. b.label .. ' clicked -> ' .. tostring(DK.promoOpen(b.url)))
+      P.t = math.max(P.t, P.show * 0.75)                  -- stays up a while after a click
+      ac.log('MkElite HUD join pop-up: ' .. b.label .. ' clicked -> ' .. tostring(DK.promoOpen(b.url, b.label)))
     end
   end
 end
