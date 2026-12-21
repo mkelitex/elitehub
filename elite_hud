@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-21.6'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-21.7'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -274,7 +274,8 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   cu_best = 0,            -- best cut up run
   sc_enabled = true,      -- showcase cameras after 10 s parked with no input
   fl_enabled = true,      -- KERS exhaust pops
-  fl_size = 0.6 }         -- their flame size (CSP's default flame particle is 0.2)
+  fl_size = 0.6,          -- their flame size (CSP's default flame particle is 0.2)
+  sc_dist = 40, sc_height = 22, sc_fov = 18 }   -- drag side camera: metres out, metres up, zoom (FOV)
 for _, m in ipairs(MODULES) do
   defaults['on_' .. m.id] = true
   defaults['x_' .. m.id]  = m.x
@@ -5150,6 +5151,7 @@ function DK.sideUpdate(car, dt, typing)
     local nl = math.sqrt(nx * nx + nz * nz)
     V.fwd = nl > 1e-3 and vec3(nx / nl, 0, nz / nl) or f
   end
+  pcall(DK.stgUpdate, car, dt)
   local fw = V.fwd
   local r = DK.sideRight(fw)
   -- the car moves on by this frame's step before the picture is drawn with these camera values: aim at
@@ -5159,7 +5161,8 @@ function DK.sideUpdate(car, dt, typing)
   local vel = car.velocity or vec3(0, 0, 0)
   local cp = car.position
   local p = vec3(cp.x + vel.x * V.dtS, cp.y + vel.y * V.dtS, cp.z + vel.z * V.dtS)
-  local pos = vec3(p.x + r.x * V.dist * V.sign - fw.x * V.back, p.y + V.height, p.z + r.z * V.dist * V.sign - fw.z * V.back)
+  local dist, height = S.sc_dist or V.dist, S.sc_height or V.height     -- adjustable in J
+  local pos = vec3(p.x + r.x * dist * V.sign - fw.x * V.back, p.y + height, p.z + r.z * dist * V.sign - fw.z * V.back)
   local tgt = vec3(p.x + fw.x * V.lookAhead, p.y + V.lookUp, p.z + fw.z * V.lookAhead)
   local d = tgt - pos
   local dl = math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
@@ -5167,12 +5170,38 @@ function DK.sideUpdate(car, dt, typing)
     V.cam.transform.position:set(pos.x, pos.y, pos.z)
     V.cam.transform.look:set(d.x / dl, d.y / dl, d.z / dl)
     V.cam.transform.up:set(0, 1, 0)
-    V.cam.fov = V.fov
+    V.cam.fov = S.sc_fov or V.fov
     V.cam.ownShare = 1
   end)
 end
 
--- the status line for this player, worked out from the drag tree's published data
+-- Staging the way the ZMAX track's own boards time it (the track's laptimer shares nothing, so the HUD
+-- uses the same geometry and timings): 4 lanes, pre-stage beam 0.525 m behind the stage beam, a stage box
+-- just behind the beam (0.346 m long, 1.3 m either side of the lane centre), staged = in the box at
+-- 0.5 m/s or less, READY after 1.5 s of that, approach window 25 m.
+DK.STG = { lanes = { -15.77, -6.36, 3.25, 12.50 }, band = 4.70, boxZ = 1.30, preGap = 0.525, rollout = 0.027,
+  boxLen = 0.346, eps = 0.02, stopMs = 0.5, dwell = 1.5, approach = 25, dwellT = 0 }
+function DK.stgWhere(car)
+  local G = DK.STG
+  local stX = L('race_stage_x')
+  if not stX or not car or not car.position then return nil end
+  local p = car.position
+  local lane, dz
+  for i, cz in ipairs(G.lanes) do
+    local d = math.abs(p.z - cz)
+    if d <= G.band and (not dz or d < dz) then lane, dz = i, d end
+  end
+  local boxHi = stX - G.rollout
+  local inBox = lane ~= nil and dz <= G.boxZ and p.x >= boxHi - G.boxLen and p.x <= boxHi
+  return { lane = lane, behind = stX - p.x, x = p.x, stX = stX, inBox = inBox }
+end
+function DK.stgUpdate(car, dt)
+  local G = DK.STG
+  local w = race.available and DK.stgWhere(car)
+  if w and w.inBox and (car.speedKmh or 0) / 3.6 <= G.stopMs then G.dwellT = G.dwellT + dt else G.dwellT = 0 end
+end
+
+-- the status line for this player
 function DK.sideStatus(car)
   if race.result and race.result.t > 0 then
     local res = race.result
@@ -5187,23 +5216,23 @@ function DK.sideStatus(car)
   if race.lane then
     if race.fs then return 'RED LIGHT', COL.red end
     if race.tree == 6 then return 'GO!', COL.green end
-    if race.staged then
-      if race.tree >= 3 and race.tree <= 5 then return 'READY', rgbm(1, 0.62, 0.1, 1) end
+  end
+  local G = DK.STG
+  local w = DK.stgWhere(car)
+  if not w then return nil end
+  if w.lane and w.behind <= G.approach then
+    if w.inBox then
+      if G.dwellT >= G.dwell then return 'READY', rgbm(0.24, 0.92, 0.36, 1) end
       return 'STAGED', rgbm(1, 1, 1, 1)
     end
-    local stageX = L('race_stage_x')
-    if stageX and car.position.x > stageX - 2.5 then return 'PRE-STAGE', rgbm(1, 1, 1, 1) end
-    return 'APPROACH', rgbm(1, 0.85, 0.3, 1)
+    if w.x >= w.stX - G.preGap - G.eps and w.x < w.stX - G.eps then return 'PRE-STAGE', rgbm(1, 1, 1, 1) end
+    if w.x < w.stX - G.eps then return 'APPROACH', rgbm(1, 0.85, 0.3, 1) end
+    return nil                                               -- past the beam without a run
   end
-  -- not in a lane yet: rolling up to the start with a lane free
-  local stageX = L('race_stage_x')
-  if stageX then
-    local behind = stageX - car.position.x
-    if behind > 0 and behind < 150 then
-      for _, ln in ipairs(RACE_LANES) do
-        local o = laneVal(ln, 'owner')
-        if o == nil or o < 0 then return 'LANE OPEN', COL.green end
-      end
+  if w.behind > G.approach and w.behind < 150 then
+    for _, ln in ipairs(RACE_LANES) do
+      local o = laneVal(ln, 'owner')
+      if o == nil or o < 0 then return 'LANE OPEN', COL.green end
     end
   end
   return nil
@@ -5408,6 +5437,18 @@ local function settingsUI()
   ui.text('Exhaust flames')
   DK.FL.settingsUI()
   ui.separator()
+
+  if DK.sideOn() then
+    ui.text('Drag side camera (' .. btnName(BTN.side, 'O') .. ')')
+    local v1, c1 = ui.slider('##scDist', S.sc_dist, 5, 80, 'Distance: %.0f m')
+    if c1 then S.sc_dist = v1 end
+    local v2, c2 = ui.slider('##scHeight', S.sc_height, 1, 50, 'Height: %.0f m')
+    if c2 then S.sc_height = v2 end
+    local v3, c3 = ui.slider('##scFov', S.sc_fov, 8, 70, 'Zoom (field of view): %.0f deg')
+    if c3 then S.sc_fov = v3 end
+    if ui.button('Camera defaults') then S.sc_dist, S.sc_height, S.sc_fov = 40, 22, 18 end
+    ui.separator()
+  end
 
   ui.text('Drag strip (tracks with the drag tree only)')
   if ui.checkbox('Tree countdown', S.raceTree) then S.raceTree = not S.raceTree end
