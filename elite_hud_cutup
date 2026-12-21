@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'cutup'
-local HUD_BUILD = '2026-12-21.8'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-21.9'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -275,7 +275,8 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   sc_enabled = true,      -- showcase cameras after 10 s parked with no input
   fl_enabled = true,      -- KERS exhaust pops
   fl_size = 0.6,          -- their flame size (CSP's default flame particle is 0.2)
-  sc_dist = 40, sc_height = 22, sc_fov = 18 }   -- drag side camera: metres out, metres up, zoom (FOV)
+  sc_dist = 40, sc_height = 22, sc_fov = 18,    -- drag side camera: metres out, metres up, zoom (FOV)
+  sc_aimUp = 0, sc_aimFwd = 0 }                 -- ...and where it aims: above / ahead of the car (moves the car in the picture)
 for _, m in ipairs(MODULES) do
   defaults['on_' .. m.id] = true
   defaults['x_' .. m.id]  = m.x
@@ -5164,7 +5165,8 @@ function DK.sideUpdate(car, dt, typing)
   local p = vec3(cp.x + vel.x * V.dtS, cp.y + vel.y * V.dtS, cp.z + vel.z * V.dtS)
   local dist, height = S.sc_dist or V.dist, S.sc_height or V.height     -- adjustable in J
   local pos = vec3(p.x + r.x * dist * V.sign - fw.x * V.back, p.y + height, p.z + r.z * dist * V.sign - fw.z * V.back)
-  local tgt = vec3(p.x + fw.x * V.lookAhead, p.y + V.lookUp, p.z + fw.z * V.lookAhead)
+  local ahead, up = V.lookAhead + (S.sc_aimFwd or 0), V.lookUp + (S.sc_aimUp or 0)   -- J: where in the picture the car sits
+  local tgt = vec3(p.x + fw.x * ahead, p.y + up, p.z + fw.z * ahead)
   local d = tgt - pos
   local dl = math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
   pcall(function ()
@@ -5454,7 +5456,11 @@ local function settingsUI()
     if c2 then S.sc_height = v2 end
     local v3, c3 = ui.slider('##scFov', S.sc_fov, 8, 70, 'Zoom (field of view): %.0f deg')
     if c3 then S.sc_fov = v3 end
-    if ui.button('Camera defaults') then S.sc_dist, S.sc_height, S.sc_fov = 40, 22, 18 end
+    local v4, c4 = ui.slider('##scAimUp', S.sc_aimUp, -15, 15, 'Car up / down in picture: %.1f m')
+    if c4 then S.sc_aimUp = v4 end
+    local v5, c5 = ui.slider('##scAimFwd', S.sc_aimFwd, -40, 40, 'Car left / right in picture: %.1f m')
+    if c5 then S.sc_aimFwd = v5 end
+    if ui.button('Camera defaults') then S.sc_dist, S.sc_height, S.sc_fov, S.sc_aimUp, S.sc_aimFwd = 40, 22, 18, 0, 0 end
     ui.separator()
   end
 
@@ -5623,7 +5629,8 @@ end
 
 -- opens the link in the browser; if this CSP can't, the link goes to the clipboard instead
 function DK.promoOpen(url, label)
-  local ok = type(os.openURL) == 'function' and pcall(os.openURL, url)
+  -- true: the system browser, not the Steam overlay's (in game CSP may send links to the overlay)
+  local ok = type(os.openURL) == 'function' and pcall(os.openURL, url, true)
   pcall(function () ui.setClipboardText(url) end)        -- always copied too: works even if the browser didn't open
   DK.PROMO.copied = 5
   DK.PROMO.copiedMsg = ok and ('Opening ' .. (label or 'link') .. '... link also copied, paste it in your browser if nothing opens')
