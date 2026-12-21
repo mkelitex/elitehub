@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-21.3'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-21.4'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1160,6 +1160,7 @@ local BTN = {
   board    = makeButton('__MKELITE_HUD_LEADERBOARD', 0x4C), -- L
   pits     = makeButton('__MKELITE_HUD_PITS', 0x5A),        -- Z: teleport to pits
   awd      = makeButton('__MKELITE_HUD_AWD', 0x47),         -- G: AWD / RWD on AWD cars (flips Extra B)
+  side     = makeButton('__MKELITE_HUD_SIDECAM', 0x4F),     -- O: drag side camera (drag servers)
 }
 
 local function btnName(b, fallback)
@@ -1173,7 +1174,9 @@ local function updateKeys()
   local boardPressed = BTN.board:pressed()
   local pitsPressed = BTN.pits:pressed()
   local awdPressed = BTN.awd:pressed()
+  local sidePressed = BTN.side:pressed()
   if isTyping() then return end
+  if sidePressed then pcall(DK.sideToggle) end
   if pitsPressed then pcall(DK.pitPress) end
   if awdPressed then pcall(DK.awdPress) end
   if boardPressed then lbCycle() end
@@ -3357,6 +3360,7 @@ end
 local function moduleShown(m)
   if not S['on_' .. m.id] then return false end
   if m.id == 'boost' and DK.isPS() then return false end   -- ProStreet: boost is the green line on the tach
+  if DK.SIDE and DK.SIDE.on and DK.SIDE.cam and DK.SIDE.hide[m.id] then return false end   -- drag side camera layout
   if m.id == 'drift' then return driftOn() end
   if m.id == 'cutup' then return DK.cutupOn() end
   if m.id == 'progress' then return editMode or (race.prog ~= nil and race.prog.on) end
@@ -5056,6 +5060,182 @@ function DK.updateShowcase(car, dt, typing)
   end
 end
 
+-- Drag side camera (O by default, drag servers only): the camera sits beside your car, locked to it and
+-- high enough to see the other lanes past it. O again or any AC camera key (F1-F7) gives AC's cameras
+-- back. The cinematic, walking, a replay or J take the camera for a while; it comes back after them.
+-- While it's on: the lane status along the top (LANE OPEN / APPROACH / PRE-STAGE / STAGED / READY / GO! /
+-- RED LIGHT / your ET), and the tree and the race progress in the top right (the drag timer and drag
+-- strip boxes are hidden meanwhile, they'd sit in the same corner).
+DK.SIDE = { editions = { street = true, public = true }, on = false, cam = nil, releasing = nil,
+  sign = 1, fwd = nil, sideT = 0, keysWere = {},
+  dist = 7.0, height = 3.0, back = 0.6, lookUp = 0.7, lookAhead = 1.4, fov = 46,
+  hide = { drag = true, race = true, progress = true } }
+function DK.sideOn() return DK.SIDE.editions[HUD_EDITION] == true end
+function DK.sideActive() return DK.SIDE.on end
+function DK.sideToggle()
+  if not DK.sideOn() then return end
+  local V = DK.SIDE
+  V.on = not V.on
+  if V.on then V.fwd, V.sideT = nil, 0 end
+end
+function DK.sideRight(f) return vec3(f.z, 0, -f.x) end
+-- which side the camera goes: away from the other cars in the lanes next to you (so they show past your car)
+function DK.sidePick(car)
+  local V = DK.SIDE
+  local f = V.fwd or car.look
+  local r = DK.sideRight(f)
+  local sum, n = 0, 0
+  local okS, sim = pcall(ac.getSim)
+  for i = 1, (okS and sim and sim.carsCount or 1) - 1 do
+    local o = ac.getCar(i)
+    if o and o.position then
+      local d = o.position - car.position
+      local along = d.x * f.x + d.z * f.z
+      local lat = d.x * r.x + d.z * r.z
+      if math.abs(along) < 60 and math.abs(lat) > 1.5 and math.abs(lat) < 40 then sum, n = sum + lat, n + 1 end
+    end
+  end
+  if n > 0 and math.abs(sum) > 0.5 then V.sign = sum > 0 and -1 or 1 end
+end
+function DK.sideRelease()
+  local V = DK.SIDE
+  if V.cam and not V.releasing then
+    DK.scBackToAC(V.cam)
+    V.releasing = DK.SC_RELEASE_FRAMES
+  end
+end
+function DK.sideUpdate(car, dt, typing)
+  local V = DK.SIDE
+  if V.releasing and V.cam then                 -- hand the camera back over a few frames (same as the cinematic)
+    DK.scBackToAC(V.cam)
+    V.releasing = V.releasing - 1
+    if V.releasing <= 0 then pcall(function () V.cam:dispose() end); V.cam, V.releasing = nil, nil end
+  end
+  if not V.on or not DK.sideOn() then
+    V.on = false
+    if V.cam then DK.sideRelease() end
+    for k = 0x70, 0x76 do V.keysWere[k] = ac.isKeyDown(k) == true end
+    return
+  end
+  -- an AC camera key (F1-F7): back to AC's own cameras
+  local camKey = false
+  for k = 0x70, 0x76 do
+    local down = ac.isKeyDown(k) == true
+    if down and not V.keysWere[k] and not typing then camKey = true end
+    V.keysWere[k] = down
+  end
+  if camKey then V.on = false; DK.sideRelease(); return end
+  -- someone else has the camera for now: step aside, come back after
+  local sim = ac.getSim()
+  local away = DK.SC.active or DK.SC.releasing or WALK.active() or sim.isReplayActive or settingsOpen
+  if away then
+    if V.cam then DK.sideRelease() end
+    return
+  end
+  if V.releasing then return end
+  if not V.cam then
+    local c = ac.grabCamera('MkElite drag side camera')
+    if not c then V.on = false; return end
+    V.cam = c
+    pcall(function () c.ownShare = 1; c.dofFactor = 0 end)
+  end
+  -- heading: the car's, smoothed a little so small wiggles don't shake the picture
+  local look = car.look
+  local fl = math.sqrt(look.x * look.x + look.z * look.z)
+  local f = fl > 1e-3 and vec3(look.x / fl, 0, look.z / fl) or (V.fwd or vec3(0, 0, 1))
+  if not V.fwd then V.fwd = f
+  else
+    local a = math.min(1, dt * 4)
+    local nx, nz = V.fwd.x + (f.x - V.fwd.x) * a, V.fwd.z + (f.z - V.fwd.z) * a
+    local nl = math.sqrt(nx * nx + nz * nz)
+    V.fwd = nl > 1e-3 and vec3(nx / nl, 0, nz / nl) or f
+  end
+  V.sideT = V.sideT - dt
+  if V.sideT <= 0 and not race.staged and race.tree ~= 6 then V.sideT = 1; pcall(DK.sidePick, car) end
+  local fw = V.fwd
+  local r = DK.sideRight(fw)
+  local p = car.position
+  local pos = vec3(p.x + r.x * V.dist * V.sign - fw.x * V.back, p.y + V.height, p.z + r.z * V.dist * V.sign - fw.z * V.back)
+  local tgt = vec3(p.x + fw.x * V.lookAhead, p.y + V.lookUp, p.z + fw.z * V.lookAhead)
+  local d = tgt - pos
+  local dl = math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+  pcall(function ()
+    V.cam.transform.position:set(pos.x, pos.y, pos.z)
+    V.cam.transform.look:set(d.x / dl, d.y / dl, d.z / dl)
+    V.cam.transform.up:set(0, 1, 0)
+    V.cam.fov = V.fov
+    V.cam.ownShare = 1
+  end)
+end
+
+-- the status line for this player, worked out from the drag tree's published data
+function DK.sideStatus(car)
+  if race.result and race.result.t > 0 then
+    local res = race.result
+    if res.kind == 'red' then return 'RED LIGHT', COL.red end
+    local mph
+    local q = T.results and T.results['1/4']
+    if q and q.trap and q.valid then mph = q.trap / MPH_KMH end
+    local et = res.et and string.format('ET %.3f', res.et) or 'FINISHED'
+    return et .. (mph and string.format('  ·  %d MPH', math.floor(mph + 0.5)) or ''), theme().accent
+  end
+  if not race.available then return nil end
+  if race.lane then
+    if race.fs then return 'RED LIGHT', COL.red end
+    if race.tree == 6 then return 'GO!', COL.green end
+    if race.staged then
+      if race.tree >= 3 and race.tree <= 5 then return 'READY', rgbm(1, 0.62, 0.1, 1) end
+      return 'STAGED', rgbm(1, 1, 1, 1)
+    end
+    local stageX = L('race_stage_x')
+    if stageX and car.position.x > stageX - 2.5 then return 'PRE-STAGE', rgbm(1, 1, 1, 1) end
+    return 'APPROACH', rgbm(1, 0.85, 0.3, 1)
+  end
+  -- not in a lane yet: rolling up to the start with a lane free
+  local stageX = L('race_stage_x')
+  if stageX then
+    local behind = stageX - car.position.x
+    if behind > 0 and behind < 150 then
+      for _, ln in ipairs(RACE_LANES) do
+        local o = laneVal(ln, 'owner')
+        if o == nil or o < 0 then return 'LANE OPEN', COL.green end
+      end
+    end
+  end
+  return nil
+end
+
+function DK.sideTree(o, k)
+  D.rectF(o, vec2(o.x + 60 * k, o.y + 238 * k), rgbm(0.04, 0.04, 0.05, 0.75), 10 * k)
+  local cx = o.x + 30 * k
+  local function bulb(y, r, on, col)
+    local base = vec2(cx, o.y + y * k)
+    if on then D.circleF(base, (r + 6) * k, rgbm(col.r, col.g, col.b, 0.25), 20) end
+    D.circleF(base, r * k, on and col or rgbm(0.15, 0.15, 0.17, 0.85), 20)
+  end
+  local white, amber, green, red = rgbm(1, 1, 1, 1), rgbm(1, 0.62, 0.1, 1), rgbm(0.24, 0.92, 0.36, 1), rgbm(1, 0.2, 0.16, 1)
+  bulb(20, 8, race.lane ~= nil, white)              -- pre-stage: you're in a lane
+  bulb(44, 8, race.staged, white)                   -- stage: you're staged
+  bulb(80, 13, race.tree == 3, amber)
+  bulb(114, 13, race.tree == 4, amber)
+  bulb(148, 13, race.tree == 5, amber)
+  bulb(184, 13, race.tree == 6 and not race.fs, green)
+  bulb(218, 13, race.fs, red)
+end
+
+function DK.sideDraw(screen)
+  if not DK.SIDE.on or not DK.SIDE.cam then return end
+  local car = ac.getCar(0)
+  if not car then return end
+  local k = screen.y / 1080
+  local msg, col = DK.sideStatus(car)
+  if msg then text(msg, 46 * k, vec2(screen.x * 0.5, 44 * k), col, 0.5, rgbm(0, 0, 0, 1)) end
+  -- tree (forced on while you're in a lane, or once the tree is counting down) + race progress, top right
+  local tx = screen.x - 78 * k
+  if race.available and (race.lane or race.fs) then DK.sideTree(vec2(tx, 18 * k), k) end
+  if race.prog and race.prog.on then pcall(draw.progress, vec2(tx - 200 * k, 6 * k), k * 0.72, car, false) end   -- clear of the speed plate below
+end
+
 local resetArmedUntil = nil
 local function settingsUI()
   ui.text('Modules')
@@ -5192,6 +5372,7 @@ local function settingsUI()
   keyRow('Leaderboard (press again to switch / close)', BTN.board)
   keyRow('Teleport to pits (below 60 MPH)', BTN.pits)
   if DK.awdOn() then keyRow('AWD / RWD switch (AWD cars)', BTN.awd) end
+  if DK.sideOn() then keyRow('Drag side camera', BTN.side) end
   ui.separator()
 
   ui.text('Leaderboard')
@@ -5556,6 +5737,11 @@ function script.update(dt)
     pcall(DK.scStop)
     if not loggedErr.showcase then loggedErr.showcase = true; ac.log('MkElite HUD: showcase failed: ' .. tostring(errSc)) end
   end
+  local okSd, errSd = pcall(DK.sideUpdate, car, dt, isTyping())
+  if not okSd then
+    DK.SIDE.on = false; pcall(DK.sideRelease)
+    if not loggedErr.side then loggedErr.side = true; ac.log('MkElite HUD: side camera failed: ' .. tostring(errSd)) end
+  end
   updateShift(car, dt)
   updateBoostFx(car, dt)
   pcall(updateRace, dt)
@@ -5893,6 +6079,7 @@ function script.drawUI()
     end
   end
   HUD_A = 1
+  pcall(DK.sideDraw, screen)
 end
 
 -- test hook (ignored in game)
@@ -5921,6 +6108,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.FL = DK.FL
   H.PR = DK.PR
   H.DK = DK
+  H.race = race
   H.BTN = BTN
   H.promo = DK.PROMO
   H.draw = draw
