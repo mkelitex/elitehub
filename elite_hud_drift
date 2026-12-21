@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-21.12'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-21.13'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -5132,7 +5132,8 @@ function DK.sideAuto(p, r)
   return o, x
 end
 
--- past the 1/4-mile line: climb to 30 m over 3 s (trees stand beyond the finish), back down over 3 s
+-- past the 1/4-mile line: climb to 30 m over 3 s of driving on (trees stand beyond the finish).
+-- It follows the car: reversing brings it back down the same way, stopped holds it, before the line it comes down.
 DK.SIDE.raiseTo, DK.SIDE.raiseSec = 30, 3
 function DK.sidePastFinish(p)
   local stX = race.available and L('race_stage_x')
@@ -5216,7 +5217,10 @@ function DK.sideUpdate(car, dt, typing)
   else
     V.autoCur = nil
   end
-  V.raiseT = math.max(0, math.min(1, (V.raiseT or 0) + (DK.sidePastFinish(p) and dt or -dt) / V.raiseSec))
+  local along = vel.x * fw.x + vel.z * fw.z                       -- + driving on down the strip, - reversing
+  local dir = 0
+  if not DK.sidePastFinish(p) or along < -0.5 then dir = -1 elseif along > 0.5 then dir = 1 end
+  V.raiseT = math.max(0, math.min(1, (V.raiseT or 0) + dir * dt / V.raiseSec))
   if V.raiseT > 0 and height < V.raiseTo then
     local e = V.raiseT * V.raiseT * (3 - 2 * V.raiseT)           -- eased, no jolt at the start or end
     height = height + (V.raiseTo - height) * e
