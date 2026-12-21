@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'cutup'
-local HUD_BUILD = '2026-12-21.2'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-21.3'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1159,6 +1159,7 @@ local BTN = {
   jump     = makeButton('__MKELITE_WALK_JUMP', 0x20),      -- Space
   board    = makeButton('__MKELITE_HUD_LEADERBOARD', 0x4C), -- L
   pits     = makeButton('__MKELITE_HUD_PITS', 0x5A),        -- Z: teleport to pits
+  awd      = makeButton('__MKELITE_HUD_AWD', 0x47),         -- G: AWD / RWD on AWD cars (flips Extra B)
 }
 
 local function btnName(b, fallback)
@@ -1171,8 +1172,10 @@ local function updateKeys()
   local hidePressed, dragPressed, setPressed = BTN.hide:pressed(), BTN.drag:pressed(), BTN.settings:pressed()
   local boardPressed = BTN.board:pressed()
   local pitsPressed = BTN.pits:pressed()
+  local awdPressed = BTN.awd:pressed()
   if isTyping() then return end
   if pitsPressed then pcall(DK.pitPress) end
+  if awdPressed then pcall(DK.awdPress) end
   if boardPressed then lbCycle() end
   if hidePressed then S.hidden = not S.hidden end
   if dragPressed then S.on_drag = not S.on_drag end
@@ -5188,6 +5191,7 @@ local function settingsUI()
   keyRow('Show / hide drag timer', BTN.drag)
   keyRow('Leaderboard (press again to switch / close)', BTN.board)
   keyRow('Teleport to pits (below 60 MPH)', BTN.pits)
+  if DK.awdOn() then keyRow('AWD / RWD switch (AWD cars)', BTN.awd) end
   ui.separator()
 
   ui.text('Leaderboard')
@@ -5559,6 +5563,7 @@ function script.update(dt)
   pbFx.cutup = math.max(0, pbFx.cutup - dt)
   pcall(lbUpdate, dt)
   pcall(DK.pitUpdate, dt)
+  pcall(DK.awdUpdate, dt)
   pcall(updateDriftTest, dt)
   pcall(DK.PR.update, dt)
   local okFl, errFl = pcall(DK.FL.update, dt, car)
@@ -5653,6 +5658,91 @@ function DK.pitDraw(screen)
   elseif P.showT > 0 then str, t, total = 'Press ' .. btnName(BTN.pits, 'Z') .. ' to teleport to pits', P.showT, P.show
   else return end
   local a = math.min(1, (total - t) / 0.3, t / 0.6)
+  local k = screen.y / 1080
+  local size = 26 * k
+  local c = vec2(screen.x * 0.5, screen.y * 0.79)
+  ui.pushDWriteFont(FONT)
+  local sz = ui.measureDWriteText(str, size)
+  ui.popDWriteFont()
+  ui.drawRectFilled(vec2(c.x - sz.x * 0.5 - 20 * k, c.y - sz.y * 0.5 - 9 * k), vec2(c.x + sz.x * 0.5 + 20 * k, c.y + sz.y * 0.5 + 9 * k),
+    rgbm(0.03, 0.03, 0.05, 0.5 * a), 10 * k)
+  text(str, size, c, rgbm(1, 1, 1, a), 0.5)
+end
+
+-- AWD / RWD (G by default): on cars whose drivetrain.ini says AWD, flips the car's Extra B switch.
+-- The car's own script (in its data) watches Extra B, does the switching and shows its own message.
+-- CSP numbers the extra switches either from 0 or from 1: the HUD tries B as 1, checks a moment later
+-- which switch actually flipped, and if it was A it puts A back and uses 2 from then on.
+-- Hint "Need to warm up your tires? ..." every 8 minutes while in an AWD car, 10 times per player in total
+-- (kept in the player's own CSP storage, shared by all servers), with the new PB sound.
+DK.AWD = { carId = nil, isAwd = false, idx = nil, pending = nil,
+  editions = { street = true },               -- servers that have it (add public = true to turn it on there)
+  every = 480, show = 7, hintMax = 10, t = 0, showT = 0,
+  store = ac.storage({ hintsShown = 0 }, 'mkelite_awdhint_') }
+function DK.awdOn() return DK.AWD.editions[HUD_EDITION] == true end
+function DK.awdCheck()
+  local id = ac.getCarID(0)
+  if id == DK.AWD.carId then return DK.AWD.isAwd end
+  DK.AWD.carId, DK.AWD.isAwd = id, false
+  local ok, ini = pcall(ac.INIConfig.carData, 0, 'drivetrain.ini')
+  local sec = ok and ini and ini.sections and ini.sections.TRACTION
+  local t = sec and sec.TYPE and tostring(sec.TYPE[1] or ''):upper() or ''
+  DK.AWD.isAwd = t:sub(1, 3) == 'AWD'
+  return DK.AWD.isAwd
+end
+function DK.awdFlip(car, idx)
+  DK.AWD.pending = { idx = idx, t = 0.4, a = car.extraA, b = car.extraB }
+  return pcall(ac.setExtraSwitch, idx, not car.extraB)
+end
+function DK.awdPress()
+  if not DK.awdOn() or DK.pitBusy() then return 'busy' end
+  local car = ac.getCar(0)
+  if not car or not DK.awdCheck() then return 'not awd' end
+  if DK.AWD.pending then return 'busy' end
+  if type(ac.setExtraSwitch) ~= 'function' or not DK.awdFlip(car, DK.AWD.idx or 1) then
+    DK.AWD.pending = nil
+    DK.PIT.msg, DK.PIT.msgT = "AWD / RWD switching isn't available on this CSP version", 3
+    return 'unavailable'
+  end
+  DK.AWD.showT = 0
+  return 'switched'
+end
+function DK.awdUpdate(dt)
+  local A = DK.AWD
+  if not DK.awdOn() then return end
+  A.showT = math.max(0, A.showT - dt)
+  local car = ac.getCar(0)
+  -- did the switch we flipped turn out to be B?
+  local p = A.pending
+  if p and car then
+    p.t = p.t - dt
+    if car.extraB ~= p.b then
+      A.idx, A.pending = p.idx, nil
+    elseif p.t <= 0 then
+      A.pending = nil
+      if p.idx == 1 and car.extraA ~= p.a then          -- 1 was A: put A back, B is 2
+        pcall(ac.setExtraSwitch, 1, p.a)
+        A.idx = 2
+        DK.awdFlip(car, 2)
+      else
+        DK.PIT.msg, DK.PIT.msgT = "Couldn't switch AWD / RWD from the HUD on this CSP version", 3
+      end
+    end
+  end
+  -- hint, only while sitting in an AWD car
+  if (A.store.hintsShown or 0) >= A.hintMax or not car or not DK.awdCheck() then return end
+  A.t = A.t + dt
+  if A.t >= A.every then
+    A.t, A.showT = 0, A.show
+    A.store.hintsShown = (A.store.hintsShown or 0) + 1
+    playFile(NEW_PB_SOUND, S.streakVolume, 'AWD hint', 'pb', false, DRIFT_SOUND_SOURCE)
+  end
+end
+function DK.awdDraw(screen)
+  local A = DK.AWD
+  if A.showT <= 0 or DK.PIT.msgT > 0 or DK.PIT.showT > 0 then return end
+  local str = 'Need to warm up your tires? Switch to RWD mode by pressing ' .. btnName(BTN.awd, 'G')
+  local a = math.min(1, (A.show - A.showT) / 0.3, A.showT / 0.6)
   local k = screen.y / 1080
   local size = 26 * k
   local c = vec2(screen.x * 0.5, screen.y * 0.79)
@@ -5774,6 +5864,7 @@ function script.drawUI()
   if welcome.t > 0 then pcall(drawWelcome, screen) end
   pcall(drawLbReminder, screen)
   pcall(DK.pitDraw, screen)
+  pcall(DK.awdDraw, screen)
   pcall(WALK.drawUI, screen, settingsOpen)
   if WALK.active() then return end           -- walking: gauges are hidden, only the walking hint shows
   if S.hidden and not editMode then return end
