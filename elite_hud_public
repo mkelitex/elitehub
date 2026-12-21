@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'public'
-local HUD_BUILD = '2026-12-20.7'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-20.8'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -820,7 +820,7 @@ local function lbFetch(board, all)
   if id.car == '' then return end
   local key = board .. (all and '@server' or '')
   local path = all and string.format('/top?board=%s&scope=server&limit=10&player=%s&name=%s', board, urlenc(id.pid), urlenc(id.name))
-    or string.format('/top?board=%s&car=%s&limit=10&player=%s', board, urlenc(id.car), urlenc(id.pid))
+    or string.format('/top?board=%s&car=%s&limit=10&player=%s&name=%s', board, urlenc(id.car), urlenc(id.pid), urlenc(id.name))
   lbRequest('GET', path, nil,
     function (err, status, data)
       -- each list has its own status, so one list failing doesn't blank the other

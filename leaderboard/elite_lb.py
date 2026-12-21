@@ -44,6 +44,9 @@ LOWER_IS_BETTER = {'drag': True, 'drift': False, 'tandem': False, 'cutup': False
 DRAG_MIN_S, DRAG_MAX_S = 4.0, 60.0        # 1/4 mile time
 # NHRA server: cars run 3.x s, so times down to NHRA_DRAG_MIN_S are accepted from these servers only
 NHRA_SERVERS = ('154.53.44.125:8089',)
+# servers with their own separate leaderboard (their cars aren't comparable with the other servers):
+# records set there are kept apart under '<car>@<pool>' and never mix with the other servers' records
+POOL_SERVERS = {'154.53.44.125:8085': 'arcade'}
 NHRA_DRAG_MIN_S = 3.0
 TRAP_MAX_KMH = 600.0
 DRIFT_MAX_PTS_PER_S = 80000.0             # HUD formula tops out at 400 km/h x full angle x2 x99 combo
@@ -229,6 +232,7 @@ class Service:
         server = self.verifier.find(name, car)
         if server is None:
             return 403, {'ok': False, 'error': 'not connected to the server with this car'}
+        plain_car, car = car, pool_car(car, server)  # a server with its own board keeps its records apart
         # under 4 s only counts from the NHRA server
         if board == 'drag' and value < DRAG_MIN_S and not is_nhra(server):
             return 422, {'ok': False, 'error': 'impossible time'}
@@ -239,7 +243,7 @@ class Service:
                 return 403, {'ok': False, 'error': 'banned'}
             row = db.execute('SELECT id, value FROM records WHERE board=? AND car=? AND player_id=?', (board, car, pid)).fetchone()
             improved = row is None or better(board, value, row['value'])
-            car_name = clean_name(d.get('carName') or car, 64)
+            car_name = clean_name(d.get('carName') or plain_car, 64)
             track = clean_name(d.get('track'), 64)
             if row is None:
                 db.execute('INSERT INTO records (board, car, car_name, player_id, player_name, value, extra, track, created, server) '
@@ -271,6 +275,10 @@ class Service:
         except ValueError:
             limit = 10
         pid = clean_name((q.get('player') or [''])[0], 64)
+        name = clean_name((q.get('name') or [''])[0])
+        shown = car
+        if name and POOL_SERVERS:                    # on a server with its own board: that pool's records
+            car = pool_car(car, self.verifier.find(name))
         db = connect(self.db_path)
         try:
             rows = db.execute(f'SELECT player_id, player_name, value, extra, created, car_name FROM records '
@@ -288,8 +296,8 @@ class Service:
                 if mine:
                     you = {'rank': rank_of(db, board, car, mine['value']), 'value': mine['value'], 'extra': mine['extra']}
             total = db.execute('SELECT COUNT(*) FROM records WHERE board=? AND car=?', (board, car)).fetchone()[0]
-            car_name = rows[0]['car_name'] if rows else car
-            return 200, {'ok': True, 'board': board, 'car': car, 'carName': car_name, 'rows': out, 'you': you, 'total': total}
+            car_name = rows[0]['car_name'] if rows else shown
+            return 200, {'ok': True, 'board': board, 'car': shown, 'carName': car_name, 'rows': out, 'you': you, 'total': total}
         finally:
             db.close()
 
@@ -359,6 +367,21 @@ def same_server(stored, current):
     if sp is None or sp != cp:
         return False
     return sh == ch or sh in LOOPBACK
+
+
+def pool_of(server):
+    """The separate pool this server's records go to ('' = the shared one)."""
+    if not server:
+        return ''
+    for addr, pool in POOL_SERVERS.items():
+        if same_server(server, 'http://' + addr):
+            return pool
+    return ''
+
+
+def pool_car(car, server):
+    pool = pool_of(server)
+    return car + '@' + pool if pool else car
 
 
 def is_nhra(server):
