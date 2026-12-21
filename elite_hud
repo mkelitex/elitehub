@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-21.7'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-21.8'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -5063,7 +5063,8 @@ end
 
 -- Drag side camera (O by default, drag servers only): the camera sits on your car's right, locked to it and
 -- high enough to see the other lanes past it. O again or any AC camera key (F1-F7) gives AC's cameras
--- back. The cinematic, walking, a replay or J take the camera for a while; it comes back after them.
+-- back. The cinematic, walking or a replay take the camera for a while; it comes back after them. With J
+-- open it stays on, so the camera sliders can be tuned while watching.
 -- While it's on: the lane status along the top (LANE OPEN / APPROACH / PRE-STAGE / STAGED / READY / GO! /
 -- RED LIGHT / your ET), and the tree and the race progress in the top right (the drag timer and drag
 -- strip boxes are hidden meanwhile, they'd sit in the same corner).
@@ -5128,7 +5129,7 @@ function DK.sideUpdate(car, dt, typing)
   if camKey then V.on = false; DK.sideRelease(); return end
   -- someone else has the camera for now: step aside, come back after
   local sim = ac.getSim()
-  local away = DK.SC.active or DK.SC.releasing or WALK.active() or sim.isReplayActive or settingsOpen
+  local away = DK.SC.active or DK.SC.releasing or WALK.active() or sim.isReplayActive   -- J stays live: tune it and watch
   if away then
     if V.cam then DK.sideRelease() end
     return
@@ -5269,16 +5270,23 @@ function DK.sideDraw(screen)
   if race.prog and race.prog.on then pcall(draw.progress, vec2(tx - 200 * k, 6 * k), k * 0.72, car, false) end   -- clear of the speed plate below
 end
 
+-- section titles in J: CSP's larger title font (plain text if this CSP doesn't have it)
+function DK.title(t)
+  local okF = pcall(function () ui.pushFont(ui.Font.Title) end)
+  ui.text(t)
+  if okF then pcall(ui.popFont) end
+end
+
 local resetArmedUntil = nil
 local function settingsUI()
-  ui.text('Modules')
+  DK.title('Modules')
   for i, m in ipairs(MODULES) do
     if i % 2 == 0 then ui.sameLine(210) end
     if ui.checkbox(m.name, S['on_' .. m.id]) then S['on_' .. m.id] = not S['on_' .. m.id] end
   end
   ui.separator()
 
-  ui.text('Drift mode')
+  DK.title('Drift mode')
   if FORCE_DRIFT then
     ui.text('Drift server: drift mode is always on here.')
     ui.text('Settings here are saved apart from other servers.')
@@ -5352,7 +5360,7 @@ local function settingsUI()
   if ui.button('Reset best chain') then S.dm_best, S.dm_bestTandem = 0, 0 end
   ui.separator()
 
-  ui.text('Cut up mode (traffic)')
+  DK.title('Cut up mode (traffic)')
   if FORCE_DRIFT then
     ui.text('Not on the drift server.')
   else
@@ -5383,7 +5391,7 @@ local function settingsUI()
   end
   ui.separator()
 
-  ui.text('Theme: ' .. theme().name)
+  DK.title('Theme: ' .. theme().name)
   for i, t in ipairs(THEMES) do
     if (i - 1) % 4 ~= 0 then ui.sameLine() end
     local label = (t.id == theme().id and '> ' or '') .. t.name .. '##theme_' .. t.id
@@ -5393,7 +5401,7 @@ local function settingsUI()
 
   if ui.checkbox('Hide HUD', S.hidden) then S.hidden = not S.hidden end
   if ui.checkbox('Showcase cameras when parked (10 s with no input)', S.sc_enabled) then S.sc_enabled = not S.sc_enabled end
-  ui.text('Keys: click a box, then press a key, wheel or gamepad button')
+  DK.title('Keys: click a box, then press a key, wheel or gamepad button')
   local function keyRow(label, b)
     ui.text(label)
     ui.sameLine(230)
@@ -5408,7 +5416,7 @@ local function settingsUI()
   if DK.sideOn() then keyRow('Drag side camera', BTN.side) end
   ui.separator()
 
-  ui.text('Leaderboard')
+  DK.title('Leaderboard')
   if LB.url == '' then
     ui.text('Not set up on this server.')
   else
@@ -5421,7 +5429,7 @@ local function settingsUI()
   if ui.checkbox('Show speed in km/h (default MPH)', S.speedKmh) then S.speedKmh = not S.speedKmh end
   ui.separator()
 
-  ui.text('Perfect-shift streak sounds')
+  DK.title('Perfect-shift streak sounds')
   local kind = not S.streakSounds and 'off' or (S.streakKind == 'rating' and 'rating' or 'streak')
   if ui.checkbox('Streak sounds', kind == 'streak') then S.streakSounds, S.streakKind = true, 'streak'; preloadStreakSounds() end
   ui.sameLine(150)
@@ -5434,12 +5442,12 @@ local function settingsUI()
   drawSoundLog()
   ui.separator()
 
-  ui.text('Exhaust flames')
+  DK.title('Exhaust flames')
   DK.FL.settingsUI()
   ui.separator()
 
   if DK.sideOn() then
-    ui.text('Drag side camera (' .. btnName(BTN.side, 'O') .. ')')
+    DK.title('Drag side camera (' .. btnName(BTN.side, 'O') .. ')')
     local v1, c1 = ui.slider('##scDist', S.sc_dist, 5, 80, 'Distance: %.0f m')
     if c1 then S.sc_dist = v1 end
     local v2, c2 = ui.slider('##scHeight', S.sc_height, 1, 50, 'Height: %.0f m')
@@ -5450,7 +5458,7 @@ local function settingsUI()
     ui.separator()
   end
 
-  ui.text('Drag strip (tracks with the drag tree only)')
+  DK.title('Drag strip (tracks with the drag tree only)')
   if ui.checkbox('Tree countdown', S.raceTree) then S.raceTree = not S.raceTree end
   ui.sameLine(210)
   if ui.checkbox('Race results (RT / ET / win)', S.raceResults) then S.raceResults = not S.raceResults end
@@ -5459,7 +5467,7 @@ local function settingsUI()
   if ui.checkbox('Win-streak sounds', S.raceWinSounds) then S.raceWinSounds = not S.raceWinSounds end
   ui.separator()
 
-  ui.text('Walking')
+  DK.title('Walking')
   WALK.settingsUI()
   keyRow('Get out / back in', BTN.walk)
   keyRow('Walk forward', BTN.fwd)
@@ -5471,11 +5479,11 @@ local function settingsUI()
   keyRow('Jump (walking)', BTN.jump)
   ui.separator()
 
-  ui.text('Tyre dust')
+  DK.title('Tyre dust')
   DUST.settingsUI()
   ui.separator()
 
-  ui.text('Opacity')
+  DK.title('Opacity')
   if ui.checkbox('Fade with throttle', S.throttleFade) then S.throttleFade = not S.throttleFade end
   if S.throttleFade then
     local v1, c1 = ui.slider('##fadeMin', S.fadeMin * 100, 0, 100, 'No throttle: %.0f%%')
@@ -5488,12 +5496,12 @@ local function settingsUI()
   end
   ui.separator()
 
-  ui.text('Perfect-shift zone starts at')
+  DK.title('Perfect-shift zone starts at')
   local v, changed = ui.slider('##perfect', S.perfect * 100, 70, 99, '%.0f%% of limiter')
   if changed then S.perfect = v / 100 end
   ui.separator()
 
-  ui.text('Drag timer rows')
+  DK.title('Drag timer rows')
   for i, row in ipairs(ROWS) do
     if i % 2 == 0 then ui.sameLine(210) end
     local key = 'dts_' .. row.key
