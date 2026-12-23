@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'public'
-local HUD_BUILD = '2026-12-22.5'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-22.6'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -958,13 +958,41 @@ end
 local PB_FX_TIME = 3.0            -- seconds NEW PB shakes and glows
 local pbFx = { quarter = 0, drift = 0, cutup = 0 }
 
+-- Contact with another car: that run's distance times (1/4 mile and so on) don't count and aren't sent to the
+-- leaderboard. CSP: collidedWith is 0 for the track / walls, above 0 for a car; it can keep an old value, so the
+-- contact has to be there now (depth) and another car has to be close by.
+DK.HIT_BEFORE = 0.5                                -- s: a push just before the start counts too
+function DK.carContact(car, event)
+  local ok, with, depth = pcall(function () return car.collidedWith, car.collisionDepth end)
+  if not ok then ok, with = pcall(function () return car.collidedWith end); depth = nil end
+  if not ok or (tonumber(with) or -1) <= 0 then return false end
+  if not event and tonumber(depth) and depth <= 0 then return false end
+  local p = car.position
+  for i = 1, (ac.getSim().carsCount or 1) - 1 do
+    local c = ac.getCar(i)
+    if c and c.isConnected ~= false and c.position then
+      local dx, dy, dz = c.position.x - p.x, c.position.y - p.y, c.position.z - p.z
+      if dx * dx + dy * dy + dz * dz < 12 * 12 then return true end
+    end
+  end
+  return false
+end
+function DK.contactUpdate(car, event)
+  if DK.carContact(car, event) then T.hitT = T.clock end
+end
+function DK.runHit(run) return run ~= nil and T.hitT ~= nil and T.hitT >= run.tLaunch - DK.HIT_BEFORE end
+-- touches shorter than a frame: CSP's own event, where this version has it
+pcall(function () ac.onCarCollision(0, function () pcall(function () DK.contactUpdate(ac.getCar(0), true) end) end) end)
+
 local function setResult(row, time, trapKmh, slopePct)
   if DK.fakeTime(row, time, trapKmh) then return end
   for id, res in pairs(T.results) do
     if res.pull ~= T.pull then T.results[id] = nil end
   end
   local valid = slopePct > -MAX_DOWNHILL_PCT + 1e-4   -- exactly 2% downhill counts as invalid
-  local res = { time = time, trap = trapKmh, slope = slopePct, valid = valid, pull = T.pull, newPB = false }
+  local hit = row.kind == 'dist' and DK.runHit(T.run)
+  if hit then valid = false end
+  local res = { time = time, trap = trapKmh, slope = slopePct, valid = valid, pull = T.pull, newPB = false, hit = hit }
   if valid then
     local best = pbTime(row)
     if not best or time < best then
@@ -981,6 +1009,7 @@ local function setResult(row, time, trapKmh, slopePct)
   T.results[row.id] = res
   T.lastId = row.id
   if valid and row.id == '1/4' then lbSubmit('drag', time, trapKmh) end
+  if hit and row.id == '1/4' and LB.url ~= '' and S.lb_send then LB.submitErr = 'Not saved: contact with another car' end
 end
 
 local function anyRollActive()
@@ -3122,7 +3151,7 @@ function draw.drag(o, k, car, editing)
   dragPlate(o, k, y)
   local big, bigCol, bigSize
   if T.state == 'running' and T.run then
-    big, bigCol, bigSize = string.format('%.2f', T.clock - (T.run.tZero or T.clock)), COL.run, 62
+    big, bigCol, bigSize = string.format('%.2f', T.clock - (T.run.tZero or T.clock)), DK.runHit(T.run) and COL.invalid or COL.run, 62
   elseif T.state == 'ready' then
     big, bigCol, bigSize = 'READY', th.accent, 40
   else
@@ -3132,7 +3161,7 @@ function draw.drag(o, k, car, editing)
   text('DRAG', 18 * k, vec2(o.x + 206 * k, o.y + (y + 32) * k), th.unit, 0)
   local last = T.lastId and T.results[T.lastId]
   if last then
-    text(last.valid and 'VALID' or 'INVALID', 14 * k, vec2(o.x + 206 * k, o.y + (y + 54) * k), last.valid and COL.valid or COL.invalid, 0)
+    text(last.valid and 'VALID' or (last.hit and 'CONTACT' or 'INVALID'), 14 * k, vec2(o.x + 206 * k, o.y + (y + 54) * k), last.valid and COL.valid or COL.invalid, 0)
   end
   y = y + DRAG_PLATE
 
@@ -3367,11 +3396,11 @@ function DK.psDrag(o, k)
   end
   local y = 0
   local big, bigCol
-  if T.state == 'running' and T.run then big, bigCol = string.format('%.2f', T.clock - (T.run.tZero or T.clock)), COL.run
+  if T.state == 'running' and T.run then big, bigCol = string.format('%.2f', T.clock - (T.run.tZero or T.clock)), DK.runHit(T.run) and COL.invalid or COL.run
   elseif T.state == 'ready' then big, bigCol = 'READY', DK.PS_GREEN
   else big, bigCol = 'STOP TO ARM', dim end
   local last = T.lastId and T.results[T.lastId]
-  plate(y, 'DRAG TIME', big, bigCol, last and (last.valid and 'VALID' or 'INVALID'), last and (last.valid and COL.valid or COL.invalid))
+  plate(y, 'DRAG TIME', big, bigCol, last and (last.valid and 'VALID' or (last.hit and 'CONTACT' or 'INVALID')), last and (last.valid and COL.valid or COL.invalid))
   y = y + H
   for _, row in ipairs(ROWS) do
     if S['dts_' .. row.key] then
@@ -6205,6 +6234,7 @@ function script.update(dt)
   local sim = ac.getSim()
   if not (sim.isPaused or sim.isReplayActive) then
     local pos = car.position
+    pcall(DK.contactUpdate, car)
     dtStep(dt, car.speedKmh, pos.x, pos.y, pos.z)
     local okDp, errDp = pcall(DK.DP.update, car, dt)
     if not okDp and not loggedErr.dplus then loggedErr.dplus = true; ac.log('MkElite HUD: Drag Plus failed: ' .. tostring(errDp)) end
@@ -6706,7 +6736,7 @@ DK.DP = (function ()
     M.log[#M.log + 1] = e
     if #M.log > 20 then table.remove(M.log, 1) end
     R.log = e
-    M.slip = { R = R, old = b, valid = valid, peakG = M.peakG }
+    M.slip = { R = R, old = b, valid = valid, hit = res ~= nil and res.hit, peakG = M.peakG }
     M.slipT = S.dp_slipSec
     if #R.trace == NGRID and valid and (not b or R.split.et < b.et) then
       M.best = { et = R.split.et, mph = R.mph, ft60 = R.split.ft60, ft330 = R.split.ft330, ft660 = R.split.ft660,
@@ -6749,7 +6779,7 @@ DK.DP = (function ()
             R.spinPct = R.spinT / R.gasT * 100
             local tip, col = launchTip(R)
             local old = store.ft60 or -1
-            local isBest = old < 0 or t < old
+            local isBest = (old < 0 or t < old) and not DK.runHit(run)
             M.launch = { ft60 = t, rpm = R.rpm, g = M.peakG, spin = R.spinPct, tip = tip, col = col, old = old > 0 and old or nil,
                          oldRpm = (store.rpm60 or -1) > 0 and store.rpm60 or nil, best = isBest and old > 0 }
             M.launchT = 6
@@ -7086,7 +7116,7 @@ DK.DP = (function ()
       end
       local dl, dc = M.dialLine(R.split.et)
       if dl then lines[#lines + 1] = { dl, dc } end
-      if X.valid == false then lines[#lines + 1] = { 'INVALID: track goes downhill', COL.red } end
+      if X.valid == false then lines[#lines + 1] = { X.hit and 'INVALID: contact with another car' or 'INVALID: track goes downhill', COL.red } end
     end
     local rows = M.slipRows()
     if not X then for _, r in ipairs(DEMO) do rows[#rows + 1] = { label = r[1], v = r[2], big = r[3] } end end
