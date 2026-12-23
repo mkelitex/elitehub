@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-22.4'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-22.5'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -738,6 +738,19 @@ end
 ---------------------------------------------------------------------------
 -- Drag timer core (numbers in, results out)
 ---------------------------------------------------------------------------
+-- A distance time no car could do: quicker than a constant 10 g, or an average above the trap speed.
+function DK.fakeTime(row, time, trapKmh)
+  if row.kind ~= 'dist' then return false end
+  if time < math.sqrt(2 * row.d / 98.1) then return true end
+  return trapKmh ~= nil and trapKmh >= 0 and (row.d - ROLLOUT_FT * FT) / time * 3.6 > trapKmh * 1.05
+end
+-- bests saved by the old rolling-start bug (e.g. 0.49 s for the 1/4 mile): forget them
+for _, row in ipairs(ROWS) do
+  local t = S['dtpb_' .. row.key .. '_t']
+  if t and t >= 0 and DK.fakeTime(row, t, S['dtpb_' .. row.key .. '_v']) then
+    S['dtpb_' .. row.key .. '_t'], S['dtpb_' .. row.key .. '_v'] = -1, -1
+  end
+end
 local function pbTime(row) local t = S['dtpb_' .. row.key .. '_t']; return t >= 0 and t or nil end
 
 local T = {
@@ -946,6 +959,7 @@ local PB_FX_TIME = 3.0            -- seconds NEW PB shakes and glows
 local pbFx = { quarter = 0, drift = 0, cutup = 0 }
 
 local function setResult(row, time, trapKmh, slopePct)
+  if DK.fakeTime(row, time, trapKmh) then return end
   for id, res in pairs(T.results) do
     if res.pull ~= T.pull then T.results[id] = nil end
   end
@@ -1015,6 +1029,13 @@ local function dtStep(dt, speed, x, y, z)
 
   if T.state ~= 'running' then
     if v1 < 1.0 then
+      -- a run is measured from where the car stands now. Crawling without ever quite stopping, the last true
+      -- standstill can be far back (even the previous start line): move the starting spot along
+      local rx, ry, rz = x - T.restX, y - T.restY, z - T.restZ
+      if rx * rx + ry * ry + rz * rz > 0.15 * 0.15 then
+        T.restT, T.restV = now, v1
+        T.restX, T.restY, T.restZ = x, y, z
+      end
       T.stillTime = T.stillTime + dt
       if T.stillTime >= 0.3 then T.state = 'ready' end
     elseif T.state == 'ready' then
@@ -6524,6 +6545,7 @@ DK.DP = (function ()
                 ft1000 = tonumber(f[6]), mph660 = tonumber(f[7]), grip = tonumber(f[8]), road = tonumber(f[9]), trace = {} }
     for v in f[10]:gmatch('[^,]+') do b.trace[#b.trace + 1] = tonumber(v) end
     if not b.et or b.et <= 0 or #b.trace ~= NGRID then return nil end
+    if DK.fakeTime({ kind = 'dist', d = QM }, b.et, (b.mph or -1) * MPH_KMH) then return nil end
     if b.grip and b.grip < 0 then b.grip = nil end
     if b.road and b.road < -90 then b.road = nil end
     return b
