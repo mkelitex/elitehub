@@ -1,0 +1,646 @@
+-- MkElite Damage: car bodies crumple where they are hit. Server script for Assetto Corsa (CSP online script).
+-- Test version: looks only, the car drives as before.
+--
+--   * Your own car's crashes are measured on your PC (that's the only place with the real contact and speed),
+--     then sent to everybody as one small message per hit. Every PC bends the same car the same way from it.
+--   * Hits add up. Glass near a hard hit breaks, a badly crushed front smokes.
+--   * Any teleport (pits, reset) repairs the car.
+--   * No collision change: cars still bump into each other's original shape.
+--
+-- csp_extra_options.ini:
+--   [SCRIPT_...]
+--   SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_damage'
+--   testKeys = 1        ; Ctrl+Shift+1 test hit, Ctrl+Shift+2 repair, Ctrl+Shift+3 status text (default 1 for now)
+--   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
+local BUILD = '2026-12-23.1'
+
+local CFG = { testKeys = 1, intensity = 1.25 }
+pcall(function ()
+  local c = ac.configValues({ testKeys = 1, intensity = 1.25 })
+  CFG.testKeys, CFG.intensity = tonumber(c.testKeys) or 1, tonumber(c.intensity) or 1.25
+end)
+CFG.intensity = math.max(0.3, math.min(2, CFG.intensity))
+
+local MIN_HIT      = 1.4      -- m/s the car's speed has to jump by in a contact: below this it's a rub, no dent
+local HIT_WINDOW   = 0.10     -- s a hit is measured over
+local GLASS_HIT    = 7        -- m/s (25 km/h): glass near the hit breaks
+local SMOKE_DEPTH  = 0.45     -- m of crushed front before it smokes
+local SMOKE_TIME   = 25       -- s
+local MAX_HITS     = 60       -- per car, then it's as wrecked as it gets
+local FRAME_MS     = 2.0      -- work per frame while reading car models in the background
+local FRAME_MS_HIT = 9.0      -- ... and right after a hit, so the dent shows at once
+local SEND_GAP     = 0.22     -- s between messages
+
+local D = {}                  -- everything below hangs on this (and tests can reach it)
+D.cars, D.log, D.stats = {}, {}, { read = 0, bent = 0, noVerts = 0 }
+
+local abs, sqrt, sin, min, max, floor = math.abs, math.sqrt, math.sin, math.min, math.max, math.floor
+local function clamp(v, a, b) return v < a and a or (v > b and b or v) end
+local function note(s)
+  D.log[#D.log + 1] = s
+  if #D.log > 6 then table.remove(D.log, 1) end
+  ac.log('MkElite Damage: ' .. s)
+end
+local clock = os.preciseClock or os.clock
+
+---------------------------------------------------------------------------------------------------
+-- The dent itself. Works in the car's model space. A hit = point on the body, push direction (into the
+-- car), depth D and radius R. The push works like a press with a rounded face: metal it reaches moves in with
+-- it, metal behind is squeezed (crumple zone of length C, nothing ever passes through anything else), folds
+-- appear in the squeezed part, and the squeezed skin bulges outwards.
+-- It depends on the place only, so every panel, part and level of detail there moves together, and every PC
+-- gets the same shape.
+---------------------------------------------------------------------------------------------------
+function D.makeHit(p)          -- p: px py pz (m), nx ny nz (unit), depth, radius (m), seed, dv
+  local h = { px = p.px, py = p.py, pz = p.pz, nx = p.nx, ny = p.ny, nz = p.nz, D = p.depth, R = p.radius, seed = p.seed or 0, dv = p.dv or 0 }
+  h.fold = p.fold or 1
+  h.R2 = h.R * h.R
+  h.C = 0.7 + 2.1 * h.D
+  local s = h.seed * 1.7
+  h.a, h.b, h.c, h.d, h.e, h.f = s, s * 1.3 + 1, s * 0.7 + 2, s * 2.1 + 3, s * 0.4 + 4, s * 1.9 + 5
+  return h
+end
+
+local function tri(v) v = v - floor(v); return v < 0.5 and 4 * v - 1 or 3 - 4 * v end      -- zigzag, -1 .. 1
+
+function D.bend(h, x, y, z)
+  local dx, dy, dz = x - h.px, y - h.py, z - h.pz
+  local nx, ny, nz = h.nx, h.ny, h.nz
+  local s = dx * nx + dy * ny + dz * nz
+  if s >= h.C or s < -1.5 then return x, y, z end
+  local lx, ly, lz = dx - s * nx, dy - s * ny, dz - s * nz
+  local q = (lx * lx + ly * ly + lz * lz) / h.R2
+  if q >= 1 then return x, y, z end
+  local w = (1 - q) * (1 - q) * (1 + 2 * q)              -- flat in the middle, smooth at the edge
+  local dw = h.D * w
+  local t, push = 1, 0
+  if s >= 0 then t = 1 - s / h.C; push = dw * t
+  else push = dw - s * 0.7 * w end                       -- parts sticking out in front of the face are flattened
+  -- folds like sheet metal: flat faces with sharp edges between them. The main ones run across the push (squeezed
+  -- like an accordion, but uneven), others cut through at an angle. They lift the skin outwards and inwards
+  local k = min(1, dw * t * 2.2) * t * h.fold
+  local l = sqrt(lx * lx + ly * ly + lz * lz + 0.03)
+  local fA = tri(s * 2.3 + 0.30 * sin(x * 2.9 + h.a) + 0.22 * sin(z * 2.4 + y * 3.1 + h.b) + h.c) * 0.062
+  local fB = tri((x * 0.8 + z * 0.45 + y) * 1.7 + 0.25 * sin(z * 2.6 - x * 1.7 + h.d) + h.e) * 0.045
+  local fC = tri((x * 0.7 - z * 0.8 + y * 0.5) * 4.3 + 0.2 * sin(y * 7 + h.f) + h.a) * 0.010
+  local o, a = (fA + 0.5 * fB + fC) / l, 0.8 * fB + fC
+  local fx, fy, fz = lx * o + nx * a, ly * o + ny * a + 0.4 * fA, lz * o + nz * a
+  -- bulge: squeezed skin goes outwards, away from the line of the hit (hoods fold up like a tent)
+  local bulge = s > 0 and 0.55 * dw * t * (s / h.C) or 0
+  local up = ly > 0 and 1.5 or 0.5
+  return x + nx * push + fx * k + lx * bulge,
+         y + ny * push + fy * k + ly * bulge * up,
+         z + nz * push + fz * k + lz * bulge
+end
+
+---------------------------------------------------------------------------------------------------
+-- Car models: which meshes to bend and how each one sits in the car (read once, in small steps)
+---------------------------------------------------------------------------------------------------
+-- parts that move on their own (wheels, steering, needles...) keep their shape
+local MOVING = { 'WHEEL', 'SUSP', 'STEER', 'HUB', 'DISC', 'RIM', 'TYRE', 'TIRE', 'ARROW', 'NEEDLE', 'DRIVER', 'SHIFT', 'PADDLE', 'PEDAL',
+                 'CALIPER', 'SEATBELT', 'CINTURE', 'WIPER' }
+local function moving(name)
+  name = name:upper()
+  for _, m in ipairs(MOVING) do if name:find(m, 1, true) then return true end end
+  return false
+end
+
+local job, jobs = nil, {}
+local deadline = 0
+local function breathe() if clock() > deadline then coroutine.yield() end end
+
+local function state(i)
+  local c = D.cars[i]
+  if not c then c = { idx = i, hits = {}, epoch = 0, applied = 0, front = 0 }; D.cars[i] = c end
+  return c
+end
+
+local function rows(m)         -- a matrix as 12 numbers (row vectors, like the game's)
+  return { m.row1.x, m.row1.y, m.row1.z, m.row2.x, m.row2.y, m.row2.z, m.row3.x, m.row3.y, m.row3.z, m.row4.x, m.row4.y, m.row4.z }
+end
+
+local function readModel(i)
+  local c = state(i)
+  local id = ac.getCarID(i)
+  if c.meshes and c.model == id then return true end
+  c.meshes, c.model, c.reading = nil, id, true
+  local root = ac.findNodes('carRoot:' .. i)
+  local body = root:findNodes('BODYTR')
+  local how = 'BODYTR'
+  if body:size() == 0 then body, how = root, 'carRoot' end
+  local all = body:findMeshes('?')
+  local list, seen, skipped = {}, {}, 0
+  for k = 1, all:size() do
+    local ref = all:at(k)
+    local m, ok = nil, true
+    if moving(ref:name() or '') then ok = false end
+    local p = ref:getParent()
+    for _ = 1, 24 do                                     -- up to the body node, collecting each step's placement
+      if not ok or not p or p:size() == 0 then break end
+      local nm = p:name() or ''
+      if nm == 'BODYTR' or (how == 'carRoot' and p == root) then break end
+      if moving(nm) then ok = false; break end
+      local tr = p:getTransformationRaw()
+      if tr then m = m and m:mul(tr) or tr:clone() end
+      p = p:getParent()
+      breathe()
+    end
+    local ctr, rad
+    if ok then ctr, rad = ref:boundingSphere() end
+    if ok and ctr and rad then
+      m = m or mat4x4.identity()
+      local mc = m:transformPoint(ctr)
+      local name = ((ref:name() or '') .. ' ' .. (ref:materialName() or '') .. ' ' .. (ref:shaderName() or '')):lower()
+      local glass = false
+      if name:find('glass', 1, true) or name:find('windscreen', 1, true) or name:find('window', 1, true) or name:find('vetr', 1, true) then
+        local okT, tr = pcall(function () return ref:isTransparent() end)
+        glass = okT and tr == true
+      end
+      list[#list + 1] = { ref = ref, m = rows(m), inv = rows(m:inverse()), x = mc.x, y = mc.y, z = mc.z,
+        r = rad * max(1, sqrt(m.row1.x ^ 2 + m.row1.y ^ 2 + m.row1.z ^ 2)), glass = glass }
+    else skipped = skipped + 1 end
+    breathe()
+  end
+  c.meshes, c.reading = list, nil
+  D.stats.read = D.stats.read + 1
+  note(string.format('%s: %d parts can bend, %d left alone (%s)', tostring(id), #list, skipped, how))
+  return #list > 0
+end
+
+-- bends one mesh by one hit (buffer: the current shape; kept for the next hit)
+local function bendMesh(mesh, h)
+  if mesh.dead then return end
+  if not mesh.vb then
+    -- two copies: one to bend, one untouched for the repair
+    mesh.vb = mesh.ref:getVertices()
+    breathe()
+    mesh.orig = mesh.vb and mesh.ref:getVertices()
+    breathe()
+    if not mesh.orig then mesh.dead, mesh.vb = true, nil; D.stats.noVerts = D.stats.noVerts + 1; return end
+  end
+  local vb, m, v = mesh.vb, mesh.m, mesh.inv
+  local a1, a2, a3, b1, b2, b3, c1, c2, c3, t1, t2, t3 = unpack(m)
+  local i1, i2, i3, j1, j2, j3, k1, k2, k3, u1, u2, u3 = unpack(v)
+  local bend, touched = D.bend, false
+  local E = 0.012
+  for n = 1, #vb do
+    local vert = vb:get(n)
+    local p = vert.pos
+    local px, py, pz = p.x, p.y, p.z
+    local x, y, z = px * a1 + py * b1 + pz * c1 + t1, px * a2 + py * b2 + pz * c2 + t2, px * a3 + py * b3 + pz * c3 + t3
+    local X, Y, Z = bend(h, x, y, z)
+    if X ~= x or Y ~= y or Z ~= z then
+      touched = true
+      -- the normal: bend two small steps along the surface and take what is perpendicular to them now.
+      -- (Working from the surface itself keeps smooth panels smooth across texture seams.)
+      local g = vert.normal
+      local gx, gy, gz = g.x * a1 + g.y * b1 + g.z * c1, g.x * a2 + g.y * b2 + g.z * c2, g.x * a3 + g.y * b3 + g.z * c3
+      local ax, ay, az
+      if abs(gx) < 0.7 then ax, ay, az = 0, gz, -gy else ax, ay, az = -gz, 0, gx end
+      local al = sqrt(ax * ax + ay * ay + az * az)
+      if al > 1e-6 then
+        ax, ay, az = ax / al, ay / al, az / al
+        local bx, by, bz = gy * az - gz * ay, gz * ax - gx * az, gx * ay - gy * ax
+        local px1, py1, pz1 = bend(h, x + ax * E, y + ay * E, z + az * E)
+        local px2, py2, pz2 = bend(h, x + bx * E, y + by * E, z + bz * E)
+        px1, py1, pz1, px2, py2, pz2 = px1 - X, py1 - Y, pz1 - Z, px2 - X, py2 - Y, pz2 - Z
+        gx, gy, gz = py1 * pz2 - pz1 * py2, pz1 * px2 - px1 * pz2, px1 * py2 - py1 * px2
+        local nx, ny, nz = gx * i1 + gy * j1 + gz * k1, gx * i2 + gy * j2 + gz * k2, gx * i3 + gy * j3 + gz * k3
+        local nl = sqrt(nx * nx + ny * ny + nz * nz)
+        if nl > 1e-12 then g.x, g.y, g.z = nx / nl, ny / nl, nz / nl end
+      end
+      p.x, p.y, p.z = X * i1 + Y * j1 + Z * k1 + u1, X * i2 + Y * j2 + Z * k2 + u2, X * i3 + Y * j3 + Z * k3 + u3
+    end
+    if n % 400 == 0 then breathe() end
+  end
+  if touched then mesh.bent, mesh.dirty = true, true end
+end
+
+local function reaches(mesh, h, extra)
+  local dx, dy, dz = mesh.x - h.px, mesh.y - h.py, mesh.z - h.pz
+  local s = dx * h.nx + dy * h.ny + dz * h.nz
+  local r = mesh.r + (extra or 0)
+  if s - r > h.C or s + r < -1.5 then return false end
+  return dx * dx + dy * dy + dz * dz - s * s < (h.R + r) ^ 2
+end
+
+-- works through the hits of a car that aren't on the model yet
+local function applyHits(i)
+  local c = state(i)
+  if not readModel(i) then c.applied = #c.hits; return end
+  while c.applied < #c.hits do
+    local h, epoch = c.hits[c.applied + 1], c.epoch
+    local t0, n = clock(), 0
+    for _, mesh in ipairs(c.meshes) do
+      if reaches(mesh, h) then bendMesh(mesh, h); n = n + 1 end
+      if c.epoch ~= epoch then return end                -- repaired meanwhile
+    end
+    for _, mesh in ipairs(c.meshes) do                   -- all parts change shape together
+      if mesh.dirty then mesh.dirty = nil; mesh.ref:alterVertices(mesh.vb) end
+      if mesh.glass and not mesh.broken and h.dv >= GLASS_HIT and reaches(mesh, h, -0.5 * mesh.r) then
+        mesh.broken = true
+        mesh.ref:setVisible(false)
+      end
+    end
+    c.applied = c.applied + 1
+    D.stats.bent, D.stats.ms = D.stats.bent + 1, (clock() - t0) * 1000
+    c.done = (c.done or 0) + 1
+  end
+end
+
+local function queue(kind, i, first)
+  for _, q in ipairs(jobs) do if q.kind == kind and q.i == i then return end end
+  table.insert(jobs, first and 1 or #jobs + 1, { kind = kind, i = i })
+end
+
+local function repairCar(i, epoch)
+  local c = state(i)
+  local was = #c.hits
+  c.hits, c.applied, c.front, c.smoke = {}, 0, 0, nil
+  c.epoch = epoch or c.epoch
+  if c.meshes then
+    for _, mesh in ipairs(c.meshes) do
+      if mesh.bent then pcall(function () mesh.ref:alterVertices(mesh.orig) end) end
+      if mesh.broken then pcall(function () mesh.ref:setVisible(true) end) end
+      mesh.vb, mesh.orig, mesh.bent, mesh.dirty, mesh.broken = nil, nil, nil, nil, nil
+    end
+  end
+  return was
+end
+
+local function runJobs()
+  local budget = FRAME_MS
+  if job and job.kind == 'hits' or (not job and jobs[1] and jobs[1].kind == 'hits') then budget = FRAME_MS_HIT end
+  deadline = clock() + budget / 1000
+  while clock() < deadline do
+    if not job then
+      job = table.remove(jobs, 1)
+      if not job then return end
+      local j = job
+      j.co = coroutine.create(function () if j.kind == 'hits' then applyHits(j.i) else readModel(j.i) end end)
+    end
+    local ok, err = coroutine.resume(job.co)
+    if not ok then
+      note('car ' .. job.i .. ' failed: ' .. tostring(err))
+      local c = state(job.i)
+      c.applied, c.failed, c.reading = #c.hits, true, nil
+      job = nil
+    elseif coroutine.status(job.co) == 'dead' then
+      local c = state(job.i)
+      local again = job.kind == 'hits' and c.applied < #c.hits
+      local i = job.i
+      job = nil
+      if again then queue('hits', i, true) end
+    end
+  end
+end
+
+---------------------------------------------------------------------------------------------------
+-- Hits
+---------------------------------------------------------------------------------------------------
+local function dims(car)
+  local s, c = vec3(1.9, 1.35, 4.6), vec3(0, 0.65, 0)
+  pcall(function ()
+    local a, b = car.aabbSize, car.aabbCenter
+    if a.x > 0.8 and a.x < 4 and a.y > 0.4 and a.y < 5 and a.z > 1.5 and a.z < 14 then s, c = vec3(a.x, a.y, a.z), vec3(b.x, b.y, b.z) end
+  end)
+  return c, s
+end
+
+-- from what happened to the car (jump in speed, contact point; both in model space) to a dent. nil = no dent
+function D.shape(car, jx, jy, jz, cx, cy, cz, seed, level)
+  local dv = sqrt(jx * jx + jy * jy + jz * jz)
+  if dv < MIN_HIT then return nil end
+  local nx, ny, nz = jx / dv, jy / dv, jz / dv
+  if abs(ny) > 0.8 and level then return nil end         -- on its wheels and pushed up / down: a landing or a curb
+  if level then
+    ny = ny * 0.25
+    local l = sqrt(nx * nx + ny * ny + nz * nz); nx, ny, nz = nx / l, ny / l, nz / l
+  end
+  local C, S = dims(car)
+  local hx, hy, hz = S.x / 2, S.y / 2, S.z / 2
+  -- the contact point, if it makes sense: near the car and on the side the push came from
+  local x, y, z
+  if cx then
+    local ox, oy, oz = cx - C.x, cy - C.y, cz - C.z
+    if abs(ox) < hx * 1.35 and abs(oy) < hy * 1.8 and abs(oz) < hz * 1.35 and abs(ox) + abs(oz) > 0.2
+      and ox * nx + oy * ny + oz * nz < 0.3 then x, y, z = ox, oy, oz end
+  end
+  if not x then x, y, z = 0, -0.1 * hy, 0 end
+  x, y, z = clamp(x, -hx, hx), clamp(y, -hy * 0.55, hy * 0.9), clamp(z, -hz, hz)
+  -- out to the skin, against the push
+  local far = 1e9
+  if abs(nx) > 1e-3 then far = min(far, ((nx > 0 and -hx or hx) - x) / -nx) end
+  if abs(ny) > 1e-3 then far = min(far, ((ny > 0 and -hy or hy) - y) / -ny) end
+  if abs(nz) > 1e-3 then far = min(far, ((nz > 0 and -hz or hz) - z) / -nz) end
+  far = max(0, far)
+  x, y, z = x - nx * far + C.x, y - ny * far + C.y, z - nz * far + C.z
+  local k = CFG.intensity
+  return { px = x, py = y, pz = z, nx = nx, ny = ny, nz = nz, depth = (0.05 + 0.040 * dv) * k, radius = min(1.5, 0.5 + 0.055 * dv), seed = seed, dv = dv }
+end
+
+-- how deep a spot can go in all: ends crumple a lot, doors and roof less (people sit there)
+local function deepest(car, p)
+  local _, S = dims(car)
+  local ends = min(1.05, S.z * 0.21)
+  return (ends * p.nz * p.nz + min(0.45, S.x * 0.24) * p.nx * p.nx + min(0.40, S.y * 0.3) * p.ny * p.ny) * (0.6 + 0.4 * CFG.intensity)
+end
+
+-- numbers as they travel: everybody, the sender included, works from exactly these
+local function pack(p)
+  local function s16(v) return clamp(floor(v * 1000 + 0.5), -32000, 32000) end
+  local function s8(v) return clamp(floor(v * 120 + 0.5), -127, 127) end
+  return { px = s16(p.px), py = s16(p.py), pz = s16(p.pz), nx = s8(p.nx), ny = s8(p.ny), nz = s8(p.nz),
+    depth = clamp(floor(p.depth * 200 + 0.5), 0, 255), radius = clamp(floor(p.radius * 100 + 0.5), 1, 255),
+    seed = p.seed % 256, dv = clamp(floor(p.dv * 4 + 0.5), 0, 255) }
+end
+local function unpackHit(m)
+  local nx, ny, nz = m.nx / 120, m.ny / 120, m.nz / 120
+  local l = max(1e-3, sqrt(nx * nx + ny * ny + nz * nz))
+  return { px = m.px / 1000, py = m.py / 1000, pz = m.pz / 1000, nx = nx / l, ny = ny / l, nz = nz / l,
+    depth = clamp(m.depth / 200, 0, 1.3), radius = clamp(m.radius / 100, 0.1, 2.6), seed = m.seed, dv = m.dv / 4 }
+end
+
+-- glass, sparks and smoke
+local sparks, smoke
+local function burst(i, h)
+  pcall(function ()
+    local car = ac.getCar(i)
+    local w = car.bodyTransform:transformPoint(vec3(h.px, h.py, h.pz))
+    local cam = ac.getSim().cameraPosition
+    if cam and (w.x - cam.x) ^ 2 + (w.z - cam.z) ^ 2 > 150 * 150 then return end
+    sparks = sparks or ac.Particles.Sparks({ color = rgbm(1, 0.62, 0.25, 0.8), life = 2.5, size = 0.18, directionSpread = 1.3, positionSpread = 0.35 })
+    local v = car.velocity
+    sparks:emit(w, vec3(v.x * 0.5, v.y * 0.5 + 2, v.z * 0.5), clamp(h.dv * 4, 5, 60))
+  end)
+end
+
+local function addHit(i, m, quiet)
+  local c, car = state(i), ac.getCar(i)
+  if not car or #c.hits >= MAX_HITS then return false end
+  local p = unpackHit(m)
+  local cap, before = deepest(car, p), 0
+  for _, o in ipairs(c.hits) do                          -- already crushed here? then there is less left to crush
+    local d = sqrt((o.px - p.px) ^ 2 + (o.py - p.py) ^ 2 + (o.pz - p.pz) ^ 2)
+    local same = o.nx * p.nx + o.ny * p.ny + o.nz * p.nz
+    if d < o.R and same > 0 then before = before + o.D * (1 - d / o.R) * same end
+  end
+  p.depth = min(p.depth, max(0.02, cap - before))
+  p.fold = 1 - 0.7 * clamp(before / cap, 0, 1)           -- metal that is folded already doesn't fold much more
+  local h = D.makeHit(p)
+  h.msg = m
+  c.hits[#c.hits + 1] = h
+  if h.nz < -0.5 then
+    c.front = c.front + h.D
+    if c.front >= SMOKE_DEPTH and not c.smoke then c.smoke = { t = SMOKE_TIME, x = h.px, y = h.py, z = h.pz - 0.5 } end
+  end
+  if not quiet then burst(i, h) end
+  queue('hits', i, true)
+  return true
+end
+
+---------------------------------------------------------------------------------------------------
+-- Messages: one per hit. KIND 1 hit, 2 repaired, 3 "I'm new here, who is damaged?"
+---------------------------------------------------------------------------------------------------
+local outbox, sendT, send = {}, 0, nil
+local function post(t, first) if #outbox < 200 then table.insert(outbox, first and 1 or #outbox + 1, t) end end
+
+local function onMessage(sender, m)
+  if not sender or sender.index == 0 then return end
+  local i = sender.index
+  local c = state(i)
+  if m.kind == 1 then
+    if m.epoch ~= c.epoch then repairCar(i, m.epoch) end
+    c.got = c.epochGot == m.epoch and c.got or {}
+    c.epochGot = m.epoch
+    if c.got[m.id] then return end                       -- repeated for a newcomer
+    c.got[m.id] = true
+    addHit(i, { px = m.px, py = m.py, pz = m.pz, nx = m.nx, ny = m.ny, nz = m.nz, depth = m.depth, radius = m.radius, seed = m.seed, dv = m.dv }, m.old == 1)
+  elseif m.kind == 2 then
+    repairCar(i, m.epoch)
+  elseif m.kind == 3 then
+    repairCar(i, m.epoch)
+    local own = state(0)
+    for n, h in ipairs(own.hits) do post({ kind = 1, epoch = own.epoch, id = n, old = 1, hit = h.msg }) end
+  end
+end
+
+local okEv, errEv = pcall(function ()
+  send = ac.OnlineEvent({
+    ac.StructItem.key('mkeliteDamageV1'),
+    kind = ac.StructItem.uint8(), epoch = ac.StructItem.uint8(), id = ac.StructItem.uint8(), old = ac.StructItem.uint8(),
+    px = ac.StructItem.int16(), py = ac.StructItem.int16(), pz = ac.StructItem.int16(),
+    nx = ac.StructItem.int8(), ny = ac.StructItem.int8(), nz = ac.StructItem.int8(),
+    depth = ac.StructItem.uint8(), radius = ac.StructItem.uint8(), seed = ac.StructItem.uint8(), dv = ac.StructItem.uint8(),
+  }, function (sender, m)
+    local ok, err = pcall(onMessage, sender, m)
+    if not ok then note('message failed: ' .. tostring(err)) end
+  end)
+end)
+if not okEv then note('online messages unavailable, others will not see your damage: ' .. tostring(errEv)) end
+
+local function pump(dt)
+  sendT = sendT - dt
+  if sendT > 0 or not send or #outbox == 0 then return end
+  local t = outbox[1]
+  local h = t.hit or {}
+  local ok, res = pcall(send, { kind = t.kind, epoch = t.epoch or 0, id = t.id or 0, old = t.old or 0, px = h.px or 0, py = h.py or 0, pz = h.pz or 0,
+    nx = h.nx or 0, ny = h.ny or 0, nz = h.nz or 0, depth = h.depth or 0, radius = h.radius or 0, seed = h.seed or 0, dv = h.dv or 0 })
+  sendT = SEND_GAP
+  t.tries = (t.tries or 0) + 1
+  if (ok and res ~= false) or t.tries >= 12 then table.remove(outbox, 1) end
+end
+
+---------------------------------------------------------------------------------------------------
+-- Your own car: feel for hits
+---------------------------------------------------------------------------------------------------
+local ME = { hist = {}, t = 0, touch = 0, quiet = 0 }
+
+function D.ownHit(p)
+  if not p then return false end
+  local c = state(0)
+  local m = pack(p)
+  if not addHit(0, m) then return false end
+  c.last = p
+  post({ kind = 1, epoch = c.epoch, id = #c.hits, hit = m })
+  return true
+end
+
+function D.repairOwn()
+  local c = state(0)
+  if #c.hits == 0 then return end
+  repairCar(0, (c.epoch + 1) % 256)
+  for k = #outbox, 1, -1 do if outbox[k].kind == 1 then table.remove(outbox, k) end end
+  post({ kind = 2, epoch = c.epoch }, true)
+  note('repaired')
+end
+
+pcall(function () ac.onCarCollision(0, function () ME.touch = 2 end) end)     -- also catches touches between two frames
+
+local function watch(car, dt)
+  ME.t = ME.t + dt
+  local v, p, H = car.velocity, car.position, ME.hist
+  local last = H[#H]
+  -- teleport: pits, reset, or any other jump
+  local counter
+  pcall(function () counter = car.resetCounter end)
+  local far = last and (p.x - last.px) ^ 2 + (p.y - last.py) ^ 2 + (p.z - last.pz) ^ 2 > max(8, car.speedKmh / 3.6 * dt * 3 + 4) ^ 2
+  if far or (counter and ME.counter and counter ~= ME.counter) then
+    ME.counter, ME.hist, ME.open, ME.quiet, ME.touch = counter, {}, nil, 0.6, 0
+    D.repairOwn()
+    return
+  end
+  ME.counter = counter
+  H[#H + 1] = { t = ME.t, x = v.x, y = v.y, z = v.z, px = p.x, py = p.y, pz = p.z }
+  while #H > 2 and ME.t - H[2].t > 0.4 do table.remove(H, 1) end
+  ME.quiet = max(0, ME.quiet - dt)
+  local touching = ME.touch > 0
+  ME.touch = max(0, ME.touch - 1)
+  pcall(function () if car.collisionDepth > 0 then touching = true end end)
+  if ME.quiet > 0 then return end
+
+  if touching and not ME.open then
+    -- speed just before it, and how it was already changing (launching, braking), so only the hit itself counts
+    local function at(back) for n = #H, 1, -1 do if ME.t - H[n].t >= back then return H[n] end end return H[1] end
+    local a, b = at(0.03 + dt), at(0.16 + dt)
+    local T = a.t - b.t
+    local o = { t = ME.t, a = a, best = 0 }
+    o.ax, o.ay, o.az = 0, 0, 0
+    if T > 0.05 then o.ax, o.ay, o.az = (a.x - b.x) / T, (a.y - b.y) / T, (a.z - b.z) / T end
+    ME.open = o
+  end
+  local o = ME.open
+  if not o then return end
+  local T = ME.t - o.a.t
+  local jx, jy, jz = v.x - o.a.x - o.ax * T, v.y - o.a.y - o.ay * T, v.z - o.a.z - o.az * T
+  local j = jx * jx + jy * jy + jz * jz
+  if (touching or o.was) and j > o.best then o.best, o.jx, o.jy, o.jz = j, jx, jy, jz end
+  if touching then
+    pcall(function ()
+      local c = car.collisionPosition
+      if c.x == c.x and abs(c.x) + abs(c.y) + abs(c.z) > 0.05 then
+        o.n, o.cx, o.cy, o.cz = (o.n or 0) + 1, (o.cx or 0) + c.x, (o.cy or 0) + c.y, (o.cz or 0) + c.z
+      end
+    end)
+  end
+  o.was = touching                                       -- (the frame after a touch still carries its effect)
+  if ME.t - o.t < HIT_WINDOW then return end
+  ME.open = nil
+  if o.best < MIN_HIT * MIN_HIT then return end
+  local w = car.bodyTransform:inverse()
+  local l = w:transformVector(vec3(o.jx, o.jy, o.jz))
+  local seed = floor(ME.t * 1000) % 256
+  local up = car.up
+  local n = o.n
+  local hit = D.shape(car, l.x, l.y, l.z, n and o.cx / n, n and o.cy / n, n and o.cz / n, seed, not up or up.y > 0.5)
+  if hit and D.ownHit(hit) then
+    note(string.format('hit %.0f km/h -> %.0f cm deep%s', hit.dv * 3.6, state(0).hits[#state(0).hits].D * 100, n and '' or ' (no contact point)'))
+    ME.quiet = 0.05
+  end
+end
+
+---------------------------------------------------------------------------------------------------
+-- Every frame
+---------------------------------------------------------------------------------------------------
+local started, connected, smokeT, keyWas, showStatus = 0, {}, 0, {}, CFG.testKeys ~= 0
+
+local function pressed(k)      -- Ctrl + Shift + number
+  local down = ac.isKeyDown(0x11) and ac.isKeyDown(0x10) and ac.isKeyDown(k)
+  local was = keyWas[k]
+  keyWas[k] = down
+  return down and not was
+end
+
+local function testHit()
+  local car = ac.getCar(0)
+  local kinds = { { 0, 0, -1, 0.35, 2 }, { 0, 0, 1, -0.4, -2 }, { -1, 0, -0.15, 0.9, 0.3 }, { 1, 0, 0.1, -0.9, -0.4 }, { -0.35, 0, -0.95, 0.7, 2 } }
+  D.testN = (D.testN or 0) % #kinds + 1
+  local k, dv = kinds[D.testN], 6 + math.random() * 10
+  D.ownHit(D.shape(car, k[1] * dv, 0, k[3] * dv, k[4], 0.45, k[5], math.random(0, 255), true))
+end
+
+local function smokeUpdate(dt)
+  smokeT = smokeT + dt
+  local go = smokeT > 0.05
+  for i, c in pairs(D.cars) do
+    if c.smoke then
+      c.smoke.t = c.smoke.t - dt
+      if c.smoke.t <= 0 then c.smoke = false                 -- burnt out: stays off until repaired
+      elseif go then
+        pcall(function ()
+          local car = ac.getCar(i)
+          if not car or (i > 0 and not car.isConnected) then return end
+          smoke = smoke or ac.Particles.Smoke({ color = rgbm(0.55, 0.55, 0.57, 0.35), colorConsistency = 0.6, thickness = 0.7, life = 3.5, size = 0.18, spreadK = 0.7, growK = 1.2, targetYVelocity = 1.2 })
+          local s, v = c.smoke, car.velocity
+          smoke:emit(car.bodyTransform:transformPoint(vec3(s.x, s.y + 0.35, s.z)), vec3(v.x * 0.8, v.y + 0.8, v.z * 0.8), min(1, s.t / 6))
+        end)
+      end
+    end
+  end
+  if go then smokeT = 0 end
+end
+
+function script.update(dt)
+  if dt <= 0 then return end
+  local car, sim = ac.getCar(0), ac.getSim()
+  if not car then return end
+  started = started + dt
+  local ok, err = pcall(function ()
+    if not (sim.isReplayActive or sim.isPaused) then watch(car, dt) else ME.hist, ME.open = {}, nil end
+  end)
+  if not ok and not D.watchErr then D.watchErr = true; note('crash watch failed: ' .. tostring(err)) end
+
+  if started > 2 and not D.hello then
+    D.hello = true
+    post({ kind = 3, epoch = state(0).epoch })
+    queue('read', 0)
+  end
+  -- others: read their models ahead of time while nothing is going on; forget the damage of those who left
+  for i = 1, (sim.carsCount or 1) - 1 do
+    local c = ac.getCar(i)
+    local on = c ~= nil and c.isConnected == true
+    if on and not connected[i] and started > 4 then
+      connected[i] = true
+      queue('read', i)
+    elseif not on and connected[i] then
+      connected[i] = nil
+      repairCar(i, 0)
+      state(i).got, state(i).epochGot = nil, nil
+    end
+  end
+  runJobs()
+  pump(dt)
+  smokeUpdate(dt)
+
+  if CFG.testKeys ~= 0 then
+    if pressed(0x31) then testHit() end
+    if pressed(0x32) then D.repairOwn() end
+    if pressed(0x33) then showStatus = not showStatus end
+  end
+end
+
+function script.drawUI()
+  if not showStatus then return end
+  local c = state(0)
+  ui.beginOutline()
+  ui.setCursor(vec2(40, 120))
+  ui.text(string.format('MkElite Damage %s (test)   Ctrl+Shift+1 test hit   2 repair   3 hide this', BUILD))
+  ui.setCursor(vec2(40, 140))
+  local m = c.meshes and (#c.meshes .. ' parts can bend') or (c.failed and 'could not read this car' or 'reading the car...')
+  if D.stats.noVerts > 0 then m = m .. string.format(', %d parts locked', D.stats.noVerts) end
+  ui.text(string.format('Your car: %s   hits: %d   last dent took %.0f ms', m, #c.hits, D.stats.ms or 0))
+  for n, s in ipairs(D.log) do
+    ui.setCursor(vec2(40, 140 + n * 18))
+    ui.text(s)
+  end
+  ui.endOutline(rgbm(0, 0, 0, 0.8))
+end
+
+pcall(function () ac.onRelease(function () for i in pairs(D.cars) do repairCar(i) end end) end)
+
+note('build ' .. BUILD)
+if type(__MKDMG_TEST) == 'table' then
+  local H = __MKDMG_TEST
+  H.D, H.state, H.jobs, H.ME, H.outbox, H.onMessage, H.pack, H.unpackHit, H.connected = D, state, jobs, ME, outbox, onMessage, pack, unpackHit, connected
+  H.idle = function () return job == nil and #jobs == 0 end
+end
