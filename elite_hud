@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-23.2'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-23.3'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -288,6 +288,7 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   cu_best = 0,            -- best cut up run
   dp_on = true, dp_tempF = true, dp_tireWin = 12, dp_slipSec = 15, dp_dial = 0,    -- Drag Plus (temperature window in °C)
   hud3d = false, hud3dCurve = 1.0,                 -- HUD floats in 3D at the car; how much it wraps around you
+  hud3dZ = 0, hud3dX = 0, hud3dY = 0,              -- moved forward / right / up, in parts of its distance from you
   el_page = 0,                                     -- ELITE right ring: 0 = by itself, 1 = map, 2 = drag timer
   sc_enabled = true,      -- showcase cameras after 10 s parked with no input
   fl_enabled = true,      -- KERS exhaust pops
@@ -4131,12 +4132,16 @@ function DK.H3.project(C, F, fov, aspect, screen)
   local W = lo
   local _, ez = edge(W)
   local Hh = H.margin * ez * tv
+  -- moved by hand (J). In parts of the distance, so it looks alike on board and in chase views; never into your face
+  local mz = math.max(clamp(S.hud3dZ or 0, -1, 3) * dist, 0.5 - ez)
+  local mx, my = clamp(S.hud3dX or 0, -2, 2) * dist, clamp(S.hud3dY or 0, -2, 2) * dist
   local tn = math.tan(math.rad(fov) * 0.5)
   local tnh = tn * aspect
   return function (u, v)
     local q, y = u * 2 - 1, (0.5 - v) * 2 * Hh
     local x, z = q * W, dist
     if bend >= 0.01 then local r = W / bend; x, z = r * math.sin(q * bend), dist - r * (1 - math.cos(q * bend)) end
+    x, y, z = x + mx, y + my, z + mz
     -- fitted camera -> car -> world -> the real camera
     local cx, cy, cz = a[1] + rx * x + ux * y + fx * z, a[2] + ry * x + uy * y + fy * z, a[3] + rz * x + uz * y + fz * z
     local wx = F[1] + F[4] * cx + F[7] * cy + F[10] * cz - C[1]
@@ -4173,14 +4178,16 @@ function DK.H3.draw(screen, car, rects, drawAll)
   local ok, err = pcall(function ()
     H.canvas:clear(rgbm(0, 0, 0, 0))
     H.canvas:update(function ()
-      if ui.beginPremultipliedAlphaTexture then ui.beginPremultipliedAlphaTexture() end
-      drawAll()
-      if ui.endPremultipliedAlphaTexture then ui.endPremultipliedAlphaTexture() end
+      drawAll()                                          -- painted normally: see-through parts of letters and pictures stay so
     end)
   end)
   if not ok then H.broken = tostring(err) return false end
   local white = rgbm(1, 1, 1, 1)
   local pad = 40 * screen.y / 1080
+  -- What is painted on an empty canvas already has its colors weakened by its transparency. Putting it on the screen
+  -- must not do that a second time (and only this step may be told so: painting that way turned glass and letters white)
+  local pm = ui.beginPremultipliedAlphaTexture and ui.endPremultipliedAlphaTexture
+  if pm then ui.beginPremultipliedAlphaTexture() end
   for j = 0, ny - 1 do for i = 0, nx - 1 do
     local x0, x1, y0, y1 = i / nx * screen.x, (i + 1) / nx * screen.x, j / ny * screen.y, (j + 1) / ny * screen.y
     local used = false
@@ -4191,6 +4198,7 @@ function DK.H3.draw(screen, car, rects, drawAll)
         vec2(i / nx, j / ny), vec2((i + 1) / nx, j / ny), vec2((i + 1) / nx, (j + 1) / ny), vec2(i / nx, (j + 1) / ny))
     end
   end end
+  if pm then ui.endPremultipliedAlphaTexture() end
   return true
 end
 end
@@ -6704,6 +6712,11 @@ local function settingsUI()
   if S.hud3d then
     local v3, c3 = ui.slider('##hud3dCurve', (S.hud3dCurve or 1) * 100, 0, 160, '3D curve: %.0f%%')
     if c3 then S.hud3dCurve = v3 / 100 end
+    for _, q in ipairs({ { 'hud3dZ', -60, 200, 'Back / forward: %.0f' }, { 'hud3dX', -100, 100, 'Left / right: %.0f' }, { 'hud3dY', -100, 100, 'Down / up: %.0f' } }) do
+      local v, ch = ui.slider('##' .. q[1], (S[q[1]] or 0) * 100, q[2], q[3], q[4])
+      if ch then S[q[1]] = v / 100 end
+    end
+    if ui.button('Reset 3D placement') then S.hud3dZ, S.hud3dX, S.hud3dY = 0, 0, 0 end
     if DK.H3.why then ui.text('Now flat: ' .. DK.H3.why) end
   end
   if ui.checkbox('Boost gauge shake + flames near max boost', S.boostFx) then S.boostFx = not S.boostFx end
