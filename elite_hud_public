@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'public'
-local HUD_BUILD = '2026-12-22.3'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-22.4'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -1275,12 +1275,26 @@ function DK.updateProgress(dt)
   P.list = list
 end
 
+-- The result shows the HUD timer's own 1/4-mile time (1 ft rollout), the same one as on the drag plates and the
+-- leaderboard. The track's tree times it from the stage beam, so its number is a little different: it's only
+-- used when the HUD timer has no 1/4 for this race (e.g. you lifted before the end).
+function DK.raceEt(res, dt)
+  local q = T.results['1/4']
+  if q and q ~= res.q0 then res.et, res.hudEt, res.wait = q.time, true, nil; return end
+  if not res.wait then return end
+  res.wait = res.wait - dt                         -- the two finish within a few frames of each other
+  if res.wait <= 0 or not T.run or T.run.done['1/4'] then res.et, res.wait = res.trackEt, nil end
+end
+function DK.raceEtText(res)
+  return res.et and string.format(res.hudEt and 'ET %.2f' or 'ET %.3f', res.et) or nil
+end
+
 local function updateRace(dt)
   race.launchT = math.max(0, race.launchT - dt)
   pcall(DK.updateProgress, dt)
   if race.result then
     race.result.t = race.result.t - dt
-    if race.result.t <= 0 then race.result = nil end
+    if race.result.t <= 0 then race.result = nil else DK.raceEt(race.result, dt) end
   end
 
   race.available = L('race_data_available') == 1
@@ -1318,12 +1332,16 @@ local function updateRace(dt)
   -- result: once per race cycle, when this player finishes or red-lights after green
   local goTime = L('race_go_time_ms') or -1
   local finished = laneVal(lane, 'finished') == 1
+  -- the 1/4 time already there before the green belongs to an earlier run
+  if goTime < 0 or race.q0Cycle ~= cycle then race.q0, race.q0Cycle = T.results['1/4'], cycle end
   if race.doneCycle ~= cycle and goTime >= 0 and (finished or race.fs) then
     race.doneCycle = cycle
     local parts = L('race_participant_count') or 0
     local et = laneVal(lane, 'true_et') or -1
     if et <= 0 then et = laneVal(lane, 'et') or -1 end
-    local res = { rt = (rt and rt >= 0) and rt or nil, et = et > 0 and et or nil, t = RESULT_SHOW, cycle = cycle }
+    local res = { rt = (rt and rt >= 0) and rt or nil, trackEt = et > 0 and et or nil, wait = 1, q0 = race.q0,
+                  t = RESULT_SHOW, cycle = cycle }
+    DK.raceEt(res, 0)
     if race.fs then
       res.kind = 'red'
     elseif parts < 2 then
@@ -3040,7 +3058,7 @@ function draw.race(o, k, _, editing)
   elseif res.kind == 'red' then head, col = 'RED LIGHT', COL.red
   else head, col = 'RUN COMPLETE', th.text end
   local rtS = res.rt and string.format('RT %.3f', res.rt) or 'RT ---'
-  local etS = res.et and string.format('ET %.3f', res.et) or 'ET ---'
+  local etS = DK.raceEtText(res) or 'ET ---'
   local lines = { { head, 32, col, true }, { rtS .. '     ' .. etS, 22, th.text } }
   if (res.streak or 0) >= 2 and res.kind == 'win' then lines[#lines + 1] = { 'Win streak x' .. res.streak, 22, th.text, true } end
 
@@ -5504,7 +5522,7 @@ function DK.sideStatus(car)
     local mph
     local q = T.results and T.results['1/4']
     if q and q.trap and q.valid then mph = q.trap / MPH_KMH end
-    local et = res.et and string.format('ET %.3f', res.et) or 'FINISHED'
+    local et = DK.raceEtText(res) or 'FINISHED'
     return et .. (mph and string.format('  ·  %d MPH', math.floor(mph + 0.5)) or ''), theme().accent
   end
   if not race.available then return nil end
