@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-22.2'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-22.3'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -290,6 +290,7 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   sc_dist = 40, sc_height = 22, sc_fov = 18,    -- drag side camera: metres out, metres up, zoom (FOV)
   sc_aimUp = 0, sc_aimFwd = 0,
   sc_auto = true,
+  sc_smart = true, sc_solo = 48,                -- ...smart zoom: alone = close on your car (% of the screen width), others in lanes = all fit
   sc_raise = true }                             -- ...climb to 30 m past the 1/4-mile line                              -- drag side camera: auto framing per lane on the drag strip                 -- ...and where it aims: above / ahead of the car (moves the car in the picture)
 for _, m in ipairs(MODULES) do
   defaults['on_' .. m.id] = not m.off
@@ -5218,6 +5219,120 @@ function DK.sidePastFinish(p)
   return p.x > stX + (L('race_distance_m') or 402.336)
 end
 
+-- Smart zoom (drag strip, with auto on): alone in the staging area = close on your car; cars in other lanes =
+-- just wide enough for all of them. Works from where the cars really are in the picture, every frame.
+-- box = the part of the screen the cars are kept in (clear of the tach, drag plates and status text).
+DK.SIDE.smart = { back = 33, near = 15, race = 35, minFov = 5, maxFov = 50, x0 = 0.20, x1 = 0.79, y0 = 0.17, y1 = 0.92,
+  inn = {}, dropAt = {}, size = {}, w = 0, n = 0 }
+function DK.sideCarSize(i, c)                      -- length, width, height (dragsters are much longer than street cars)
+  local G = DK.SIDE.smart
+  if not G.size[i] then
+    local l, w, h = 4.8, 2.0, 1.4
+    pcall(function ()
+      local a = c.aabbSize
+      if a.z > 2 and a.z < 12 and a.x > 1 and a.x < 4 and a.y > 0.4 and a.y < 4 then l, w, h = a.z, a.x, a.y end
+    end)
+    G.size[i] = { l, w, h }
+  end
+  return G.size[i]
+end
+function DK.sideLaneOf(z)
+  for i, cz in ipairs(DK.STG.lanes) do if math.abs(z - cz) <= DK.STG.band then return i end end
+  return nil
+end
+-- the other cars that count: in another lane, level with you while staging, within reach during the run
+function DK.sideOthers(car, p, fw, dt)
+  local G, out = DK.SIDE.smart, {}
+  local mine = DK.sideLaneOf(p.z)
+  local stX = L('race_stage_x') or 0
+  local racing = (car.speedKmh or 0) > 40 or p.x > stX + 5
+  for i = 1, (ac.getSim().carsCount or 1) - 1 do
+    local c = ac.getCar(i)
+    local ok = false
+    if mine and c and c.isConnected ~= false and c.position then
+      local v = c.velocity or vec3(0, 0, 0)
+      local q = vec3(c.position.x + v.x * dt, c.position.y + v.y * dt, c.position.z + v.z * dt)
+      local ln = DK.sideLaneOf(q.z)
+      local along = math.abs((q.x - p.x) * fw.x + (q.z - p.z) * fw.z)
+      local reach = racing and G.race or G.near
+      if G.inn[i] then reach = reach * 1.5 end       -- once in, it takes more to leave: no flicking in and out
+      if G.dropAt[i] then reach = math.min(reach, G.dropAt[i] * 0.7) end
+      ok = ln ~= nil and ln ~= mine and along < reach
+      if ok then G.dropAt[i] = nil; out[#out + 1] = { i = i, c = c, p = q, along = along } end
+    else
+      G.dropAt[i] = nil
+    end
+    G.inn[i] = ok or nil
+  end
+  return out
+end
+-- aim and zoom that put these cars into the box, seen from pos. Returns the look direction and tan(fov / 2).
+function DK.sideFit(pos, list, aspect, solo)
+  local G = DK.SIDE.smart
+  local pts, m = {}, vec3(0, 0, 0)
+  for _, e in ipairs(list) do
+    local sz = DK.sideCarSize(e.i, e.c)
+    local l = e.c.look
+    local n = math.max(1e-3, math.sqrt(l.x * l.x + l.z * l.z))
+    local fx, fz = l.x / n, l.z / n
+    for a = -1, 1, 2 do for b = -1, 1, 2 do for h = 0, 1 do
+      local q = vec3(e.p.x + fx * a * sz[1] / 2 - fz * b * sz[2] / 2 - pos.x, e.p.y + h * sz[3] - pos.y,
+        e.p.z + fz * a * sz[1] / 2 + fx * b * sz[2] / 2 - pos.z)
+      pts[#pts + 1] = q
+    end end end
+    m = vec3(m.x + e.p.x - pos.x, m.y + e.p.y - pos.y, m.z + e.p.z - pos.z)
+  end
+  local function unit(v) local n = math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z); return vec3(v.x / n, v.y / n, v.z / n) end
+  local d, t = unit(m), 0.1
+  local lim = math.tan(math.rad(G.minFov) / 2)
+  for _ = 1, 6 do
+    local hl = math.max(1e-3, math.sqrt(d.x * d.x + d.z * d.z))
+    local rx, rz = -d.z / hl, d.x / hl                    -- picture right, picture up
+    local ux, uy, uz = -d.y * d.x / hl, hl, -d.y * d.z / hl
+    local u0, u1, v0, v1 = 1e9, -1e9, 1e9, -1e9
+    for _, q in ipairs(pts) do
+      local z = q.x * d.x + q.y * d.y + q.z * d.z
+      if z < 1 then return nil end                        -- beside / behind the camera: can't be shown
+      local u, v = (q.x * rx + q.z * rz) / z, (q.x * ux + q.y * uy + q.z * uz) / z
+      u0, u1, v0, v1 = math.min(u0, u), math.max(u1, u), math.min(v0, v), math.max(v1, v)
+    end
+    local wide = solo and math.min(solo, G.x1 - G.x0) or (G.x1 - G.x0) / 1.12
+    t = math.max(lim, (u1 - u0) / (2 * wide * aspect), (v1 - v0) / (2 * (G.y1 - G.y0) / 1.12))
+    local du = (u0 + u1) / 2 - (G.x0 + G.x1 - 1) * aspect * t
+    local dv = (v0 + v1) / 2 - (1 - G.y0 - G.y1) * t
+    d = unit(vec3(d.x + rx * du + ux * dv, d.y + uy * dv, d.z + rz * du + uz * dv))
+  end
+  return d, t
+end
+-- what smart zoom wants now (nil = not on the strip / switched off)
+function DK.sideSmart(car, p, r, fw, dist, height, dt)
+  local V, G = DK.SIDE, DK.SIDE.smart
+  local others = DK.sideOthers(car, p, fw, dt)
+  local scr = V.screen
+  local aspect = scr and scr.y > 0 and scr.x / scr.y or 16 / 9
+  while true do
+    -- a car in a lane nearer the camera must not end up right in front of it: move back a little for that
+    -- and the farther apart along the strip, the farther back, up to where lane 4's own camera stands
+    local far = dist
+    local room = math.max(dist, DK.STG.lanes[4] + G.back - (r.z > 0 and p.z or DK.STG.lanes[1] + DK.STG.lanes[4] - p.z))
+    for _, e in ipairs(others) do
+      far = math.max(far, math.min(room, ((e.p.x - p.x) * r.x + (e.p.z - p.z) * r.z) * V.sign + 22 + math.max(0, e.along - 3) * 1.5))
+    end
+    local up = V.raiseT and V.raiseT > 0 and height or height * far / dist
+    local pos = vec3(p.x + r.x * far * V.sign, p.y + up, p.z + r.z * far * V.sign)
+    local list = { { i = 0, c = car, p = p } }
+    for _, e in ipairs(others) do list[#list + 1] = e end
+    local d, t = DK.sideFit(pos, list, aspect, #others == 0 and (S.sc_solo or 48) / 100 or nil)
+    if #others == 0 then G.n = 0; return d, t, far, up end
+    if d and t <= math.tan(math.rad(G.maxFov) / 2) then G.n = #others; return d, t, far, up end
+    -- too far apart for one picture: let go of the farthest one, your own car always stays
+    local w = 1
+    for k, e in ipairs(others) do if e.along > others[w].along then w = k end end
+    G.dropAt[others[w].i], G.inn[others[w].i] = others[w].along, nil
+    table.remove(others, w)
+  end
+end
+
 function DK.sideUpdate(car, dt, typing)
   local V = DK.SIDE
   if V.releasing and V.cam then                 -- hand the camera back over a few frames (same as the cinematic)
@@ -5252,6 +5367,7 @@ function DK.sideUpdate(car, dt, typing)
     if not c then V.on = false; return end
     V.cam = c
     V.used, V.autoCur = nil, nil                -- fresh camera: start right on the framing, no swoop
+    V.smart.cur, V.smart.w, V.smart.inn, V.smart.dropAt = nil, nil, {}, {}
     pcall(function () c.ownShare = 1; c.dofFactor = 0 end)
   end
   -- heading: the car's, smoothed a little so small wiggles don't shake the picture
@@ -5308,6 +5424,43 @@ function DK.sideUpdate(car, dt, typing)
   local tgt = vec3(p.x + fw.x * ahead, p.y + up, p.z + fw.z * ahead)
   local d = tgt - pos
   local dl = math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+  -- smart zoom on top: glides to what it wants, and in and out of the plain lane framing
+  local G = V.smart
+  local on = want ~= nil and S.sc_smart ~= false
+  local sd, st, sDist, sUp
+  if on then sd, st, sDist, sUp = DK.sideSmart(car, p, r, fw, dist, height, dt) end
+  on = sd ~= nil
+  G.on = on
+  if on then
+    -- kept relative to the car's heading; zoom as a logarithm, so zooming feels even
+    local w = { sd.x * fw.x + sd.z * fw.z, sd.y, sd.x * r.x + sd.z * r.z, math.log(st), sDist / dist, sUp / height }
+    local c = G.cur
+    if not c or (G.w or 0) <= 0 then G.cur, G.vel = w, { 0, 0, 0, 0, 0, 0 }
+    else
+      -- springs without overshoot: every move eases in and out. Zooming out is quicker than zooming in
+      local out, n = w[4] > c[4], math.max(1, math.ceil(dt / 0.02))
+      local h = math.min(dt, 0.2) / n
+      for _ = 1, n do
+        for k = 1, 6 do
+          local o = out and 5 or 2.5
+          G.vel[k] = G.vel[k] + (o * o * (w[k] - c[k]) - 2 * o * G.vel[k]) * h
+          c[k] = c[k] + G.vel[k] * h
+        end
+      end
+    end
+  end
+  if G.w == nil then G.w = on and 1 or 0 else G.w = clamp(G.w + (on and dt or -dt) / 0.8, 0, 1) end
+  if G.w > 0 and G.cur then
+    local c, e = G.cur, G.w * G.w * (3 - 2 * G.w)
+    local dd, hh = dist * (1 + (c[5] - 1) * e), height * (1 + (c[6] - 1) * e)
+    pos = vec3(p.x + r.x * dd * V.sign, p.y + hh, p.z + r.z * dd * V.sign)
+    local nx, ny, nz = d.x / dl, d.y / dl, d.z / dl
+    d = vec3(nx + (fw.x * c[1] + r.x * c[3] - nx) * e, ny + (c[2] - ny) * e, nz + (fw.z * c[1] + r.z * c[3] - nz) * e)
+    dl = math.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+    local t0 = math.log(math.tan(math.rad(fov) / 2))
+    fov = math.deg(2 * math.atan(math.exp(t0 + (c[4] - t0) * e)))
+    V.used[1], V.used[2], V.used[3] = dd, hh, fov
+  end
   pcall(function ()
     V.cam.transform.position:set(pos.x, pos.y, pos.z)
     V.cam.transform.look:set(d.x / dl, d.y / dl, d.z / dl)
@@ -5400,6 +5553,7 @@ end
 
 function DK.sideDraw(screen)
   if not DK.SIDE.on or not DK.SIDE.cam then return end
+  DK.SIDE.screen = screen
   local car = ac.getCar(0)
   if not car then return end
   local k = screen.y / 1080
@@ -5592,11 +5746,18 @@ local function settingsUI()
   if DK.sideOn() then
     DK.title('Drag side camera (' .. btnName(BTN.side, 'O') .. ')')
     if ui.checkbox('Auto adjust to cover all lanes', S.sc_auto ~= false) then S.sc_auto = not (S.sc_auto ~= false) end
+    if ui.checkbox('Smart zoom: close when alone, wider to fit other lanes', S.sc_smart ~= false) then S.sc_smart = not (S.sc_smart ~= false) end
+    if S.sc_smart ~= false then
+      if S.sc_auto == false then ui.text('Smart zoom needs "Auto adjust" on.') end
+      local v6, c6 = ui.slider('##scSolo', S.sc_solo, 20, 59, 'Alone: your car fills %.0f%% of the screen width')
+      if c6 then S.sc_solo = v6 end
+    end
     if ui.checkbox('Climb to 30 m past the finish line (clears the trees)', S.sc_raise ~= false) then S.sc_raise = not (S.sc_raise ~= false) end
     if S.sc_auto ~= false then
       local u = DK.SIDE.used
       if DK.SIDE.cam and DK.SIDE.autoLane and u then
-        ui.text(string.format('Lane %.1f: %.0f m out, %.0f m up, zoom %.0f deg', DK.SIDE.autoLane, u[1], u[2], u[3]))
+        ui.text(string.format('Lane %.1f: %.0f m out, %.0f m up, zoom %.0f deg', DK.SIDE.autoLane, u[1], u[2], u[3])
+          .. (DK.SIDE.smart.on and (DK.SIDE.smart.n == 0 and '  (alone)' or string.format('  (%d cars)', DK.SIDE.smart.n + 1)) or ''))
       else
         ui.text('On the drag strip the camera frames your lane by itself.')
         ui.text('The sliders below are used off the strip, or with auto off.')
@@ -5612,7 +5773,7 @@ local function settingsUI()
     if c4 then S.sc_aimUp = v4 end
     local v5, c5 = ui.slider('##scAimFwd', S.sc_aimFwd, -40, 40, 'Car left / right in picture: %.1f m')
     if c5 then S.sc_aimFwd = v5 end
-    if ui.button('Camera defaults') then S.sc_dist, S.sc_height, S.sc_fov, S.sc_aimUp, S.sc_aimFwd, S.sc_auto = 40, 22, 18, 0, 0, true end
+    if ui.button('Camera defaults') then S.sc_dist, S.sc_height, S.sc_fov, S.sc_aimUp, S.sc_aimFwd, S.sc_auto, S.sc_smart, S.sc_solo = 40, 22, 18, 0, 0, true, true, 48 end
     ui.separator()
   end
 
