@@ -25,7 +25,7 @@
     STREETRACE_CENTER_Z = -456.78
     STREETRACE_HEADING  = 87.5        ; direction the race goes, in degrees
     ; optional, the starter model and its animation (without these a stick figure stands in):
-    STREETRACE_STARTER_KN5    = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/racegirl_model_v1.zip'
+    STREETRACE_STARTER_KN5    = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/racegirl_model_v2.zip'
     STREETRACE_STARTER_KSANIM = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/racegirl_anim_v1.zip'
     STREETRACE_ANIM_LENGTH_MS = 82200 ; length of the .ksanim clip
     STREETRACE_ANIM_DROP_MS   = 39950 ; moment in the clip where the hands drop (= GO)
@@ -48,7 +48,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-23.2'
+local BUILD = '2026-12-23.3'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -203,6 +203,9 @@ local KEY = {
 -- the race spot
 ---------------------------------------------------------------------------------------------------
 local SC = { ok = false }
+
+-- servers that still have the first race girl in their settings get the one with the calmer lighting
+if type(CFG.STARTER_KN5) == 'string' then CFG.STARTER_KN5 = CFG.STARTER_KN5:gsub('racegirl_model_v1%.zip', 'racegirl_model_v2.zip') end
 
 local function buildScene()
   SC.ok = not (CFG.CENTER_X == 0 and CFG.CENTER_Y == 0 and CFG.CENTER_Z == 0)
@@ -818,7 +821,8 @@ end
 
 ---------------------------------------------------------------------------------------------------
 -- the crowd. Six different blocks of 12 people, 72 outfits in all, spread over both sides of the road. Every
--- copy of a block leaves other people out, so no two look the same. Each block has three animations: idle (loops), react (cheering, blended in and out) and look, where every position of the clip
+-- copy of a block leaves other people out, so no two look the same. Each block has idle
+-- (a 16 s loop), two cheers and look, where every position of the clip
 -- is one spot on the road that all of them turn to from where they stand.
 ---------------------------------------------------------------------------------------------------
 local CW = { blocks = {}, files = {}, status = 'off', night = nil, t = 0, frame = 0, goSeen = 0, camera = vec3() }
@@ -900,7 +904,7 @@ function CW.start()
               pos = vec3(SC.cx + SC.fx * a + SC.sx * off, SC.sty, SC.cz + SC.fz * a + SC.sz * off),
               lx = lx / l, lz = lz / l, sx = lz / l, sz = -lx / l,   -- facing, and the block's own +X
               phase = rnd(), rate = 0.92 + rnd() * 0.16, lazy = 2.2 + rnd() * 2.2, late = rnd(),
-              look = 0.5, drift = rnd() * 6.28, reactAt = -1e9, mix = 0 }
+              look = 0.5, drift = rnd() * 6.28, lastCheer = -1e9 }
           end
         end
       end
@@ -912,7 +916,7 @@ function CW.start()
   CW.say('downloading, ' .. #CW.blocks .. ' blocks, ' .. CW.people .. ' people')
   local got = 0
   for _, v in ipairs(names) do
-    web.loadRemoteAssets(CFG.CROWD_URL .. 'crowd_' .. v .. '_v2.zip', function (err, folder)
+    web.loadRemoteAssets(CFG.CROWD_URL .. 'crowd_' .. v .. '_v3.zip', function (err, folder)
       if not folder or folder == '' then CW.say('download failed: ' .. v .. ' ' .. tostring(err)) return end
       CW.files[v] = folder .. '/crowd_' .. v
       got = got + 1
@@ -964,7 +968,8 @@ end
 
 function CW.ready(b, root, model)
   local file = CW.files[b.v]
-  b.model, b.idle, b.react, b.lookFile = model, file .. '_idle.ksanim', file .. '_react.ksanim', file .. '_look.ksanim'
+  b.model, b.idle, b.lookFile = model, file .. '_idle.ksanim', file .. '_look.ksanim'
+  b.react = { file .. '_react1.ksanim', file .. '_react2.ksanim' }
   b.lod = { root:findNodes('CROWD_LOD_A'), root:findNodes('CROWD_LOD_B'), root:findNodes('CROWD_LOD_C') }
   b.hair, b.flash = root:findNodes('CROWD_HAIR'), root:findNodes('CROWD_FLASH')
   b.flashMesh, b.screenMesh = root:findMeshes('material:CROWD_FLASH'), root:findMeshes('material:CROWD_SCREEN')
@@ -979,8 +984,11 @@ function CW.ready(b, root, model)
     root:findNodes(b.v .. i .. '_M'):setVisible(false)
   end
   if b.row > 1 then pcall(function () root:setShadows(false) end) end
-  -- Read the cheer animation from disk now. Doing it on its first use froze the game for a moment at GO.
-  model:blendAnimation(b.react, 0, 0.0002, true)
+  -- Read the cheers from disk now. Doing it on their first use froze the game for a moment at GO.
+  -- Never use blendAnimation() here: a partial mix pulls the joints together and folds the people up.
+  model:setAnimation(b.react[1], 0, true)
+  model:setAnimation(b.react[2], 0, true)
+  model:setAnimation(b.idle, b.phase, true)
   b.root = root
   CW.count, CW.shown = (CW.count or 0) + 1, CW.shown + b.left
   local text = string.format('%d of %d people', CW.shown, CW.people)
@@ -1041,6 +1049,41 @@ function CW.setNight(b, night)
   end
 end
 
+-- Moves a block along its animation. The idle loop is 16 s; cheer 1 can only start where the loop starts and ends
+-- at its middle, cheer 2 goes from the middle to the end. Both begin and finish in exactly the idle pose of that
+-- moment, so nothing jumps. For a planned cheer the idle runs a little slower or faster to be there on time.
+function CW.play(b, dt)
+  local rate = b.rate
+  if b.cheerAt and not b.cheer then
+    local time = b.cheerAt - CW.t
+    if time < 1 / 200 then time = 1 / 200 end
+    if not b.goal then                               -- which of the coming starting points fits best
+      local natural, best = b.rate * time / 16, nil
+      local first = 0.5 - b.phase % 0.5
+      for k = 0, 3 do
+        local need = first + k * 0.5
+        if not best or math.abs(need - natural) < math.abs(best - natural) then best = need end
+      end
+      b.goal = best
+    end
+    rate = U.clamp(b.goal * 16 / time, 0.45, 1.8)
+  end
+  local step = dt * rate / 16
+  if b.cheer then step = dt / 16 end                 -- a cheer always plays at normal speed
+  local before = b.phase
+  b.phase = b.phase + step
+  if b.goal then b.goal = b.goal - step end
+  local crossed = math.floor(before * 2 + 1e-9) ~= math.floor(b.phase * 2 + 1e-9)
+  if b.phase >= 1 then b.phase = b.phase - 1 end
+  if crossed then
+    if b.cheer then b.cheer, b.lastCheer = nil, CW.t
+    elseif b.goal and b.goal <= step * 0.5 + 1e-6 then
+      b.cheer, b.goal, b.cheerAt = b.phase < 0.5 and 1 or 2, nil, nil
+    end
+  end
+  if not b.cheerAt then b.goal = nil end
+end
+
 function CW.update(dt)
   if #CW.blocks == 0 then return end
   local sim = ac.getSim()
@@ -1074,13 +1117,16 @@ function CW.update(dt)
   local tx, tz = CW.target()
   local cam = sim.cameraPosition
 
-  -- GO: the cheer starts at the line and runs down the crowd
+  -- GO: the cheer starts at the line and runs down the crowd. It is planned as soon as the starter begins.
   local now = U.now()
-  if R.state == 'RACE' and R.go ~= CW.goSeen and now >= R.go then
+  if R.state == 'RACE' and R.go ~= CW.goSeen then
     CW.goSeen = R.go
-    if now < R.go + 3000 then
-      for _, b in ipairs(CW.blocks) do b.reactAt = CW.t + 0.1 + b.late * 0.5 + math.abs(b.along) * 0.012 end
+    if now < R.go + 1500 then
+      for _, b in ipairs(CW.blocks) do b.cheerAt = CW.t + math.max(0, R.go - now) / 1000 + 0.1 + b.late * 0.5 + math.abs(b.along) * 0.012 end
     end
+  elseif R.state ~= 'RACE' and CW.goSeen ~= 0 and now < CW.goSeen then       -- called off
+    CW.goSeen = 0
+    for _, b in ipairs(CW.blocks) do b.cheerAt = nil end
   end
 
   for i, b in ipairs(CW.blocks) do
@@ -1100,12 +1146,13 @@ function CW.update(dt)
       b.lightHere = b.row == 1 and i % 2 == 1
       CW.setNight(b, night)
 
-      -- a fast car right in front of this block also gets a cheer
-      if tx and CW.t - b.reactAt > 14 then
+      -- a fast car coming up to this block also gets a cheer
+      if tx and not b.cheerAt and not b.cheer and CW.t - b.lastCheer > 14 then
         local ax, az = tx - b.pos.x, tz - b.pos.z
         local c = CW.watched and U.carBySid(CW.watched)
-        if ax * ax + az * az < 22 * 22 and c and (c.speedKmh or 0) > 90 then b.reactAt = CW.t + b.late * 0.3 end
+        if ax * ax + az * az < 70 * 70 and c and (c.speedKmh or 0) > 90 then b.cheerAt = CW.t + 1.5 + b.late * 0.5 end
       end
+      CW.play(b, dt)
 
       -- where to look: the target seen from this block, or a slow wandering gaze
       local want = 0.5 + 0.10 * math.sin(CW.t * 0.23 + b.drift) + 0.05 * math.sin(CW.t * 0.61 + b.drift * 2)
@@ -1119,15 +1166,11 @@ function CW.update(dt)
       local step = (want - b.look) * math.min(1, dt * speed)
       b.look = U.clamp(b.look + U.clamp(step, -1.1 * dt, 1.1 * dt), 0, 1)
 
-      local since = CW.t - b.reactAt
-      local mix = 0
-      if since > 0 and since < 8 then mix = math.min(1, since / 0.45, (8 - since) / 1.3) mix = mix * mix * (3 - 2 * mix) end
-
       -- far blocks don't need every frame
       local every = lod == 4 and 0 or d2 < 35 * 35 and b.row == 1 and 1 or d2 < 80 * 80 and 2 or 4
       if every > 0 and (fresh or (CW.frame + i) % every == 0) then
-        b.model:setAnimation(b.idle, (CW.t * b.rate / 16 + b.phase) % 1, true)
-        if mix > 0.001 then b.model:blendAnimation(b.react, U.clamp(since / 8, 0, 1), mix, true) end
+        if b.cheer then b.model:setAnimation(b.react[b.cheer], U.clamp((b.phase - (b.cheer - 1) * 0.5) * 2, 0, 1), true)
+        else b.model:setAnimation(b.idle, b.phase, true) end
         b.model:setAnimation(b.lookFile, b.look, true)
       end
     end
