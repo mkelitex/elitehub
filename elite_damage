@@ -12,7 +12,7 @@
 --   SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_damage'
 --   testKeys = 1        ; Ctrl+Shift+1 test hit, Ctrl+Shift+2 repair, Ctrl+Shift+3 status text (default 1 for now)
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-23.1'
+local BUILD = '2026-12-23.2'
 
 local CFG = { testKeys = 1, intensity = 1.25 }
 pcall(function ()
@@ -38,7 +38,7 @@ local abs, sqrt, sin, min, max, floor = math.abs, math.sqrt, math.sin, math.min,
 local function clamp(v, a, b) return v < a and a or (v > b and b or v) end
 local function note(s)
   D.log[#D.log + 1] = s
-  if #D.log > 6 then table.remove(D.log, 1) end
+  if #D.log > 7 then table.remove(D.log, 1) end
   ac.log('MkElite Damage: ' .. s)
 end
 local clock = os.preciseClock or os.clock
@@ -119,6 +119,17 @@ local function rows(m)         -- a matrix as 12 numbers (row vectors, like the 
   return { m.row1.x, m.row1.y, m.row1.z, m.row2.x, m.row2.y, m.row2.z, m.row3.x, m.row3.y, m.row3.z, m.row4.x, m.row4.y, m.row4.z }
 end
 
+-- Some cars build (part of) their body in the game after loading. If parts were added or removed since the car was
+-- read, and nothing is bent yet, it's read again.
+local function modelChanged(c)
+  if not c.meshes or not c.count then return false end
+  for _, mesh in ipairs(c.meshes) do if mesh.vb then return false end end
+  local root = ac.findNodes('carRoot:' .. c.idx)
+  local body = root:findNodes('BODYTR')
+  if body:size() == 0 then body = root end
+  return body:findMeshes('?'):size() ~= c.count
+end
+
 local function readModel(i)
   local c = state(i)
   local id = ac.getCarID(i)
@@ -129,7 +140,8 @@ local function readModel(i)
   local how = 'BODYTR'
   if body:size() == 0 then body, how = root, 'carRoot' end
   local all = body:findMeshes('?')
-  local list, seen, skipped = {}, {}, 0
+  c.count = all:size()
+  local list, skipped = {}, 0
   for k = 1, all:size() do
     local ref = all:at(k)
     local m, ok = nil, true
@@ -168,20 +180,21 @@ local function readModel(i)
 end
 
 -- bends one mesh by one hit (buffer: the current shape; kept for the next hit)
-local function bendMesh(mesh, h)
-  if mesh.dead then return end
+local function bendMesh(mesh, h, info)
+  if mesh.dead then info.locked = info.locked + 1; return end
   if not mesh.vb then
     -- two copies: one to bend, one untouched for the repair
     mesh.vb = mesh.ref:getVertices()
     breathe()
     mesh.orig = mesh.vb and mesh.ref:getVertices()
     breathe()
-    if not mesh.orig then mesh.dead, mesh.vb = true, nil; D.stats.noVerts = D.stats.noVerts + 1; return end
+    if not mesh.orig then mesh.dead, mesh.vb, info.locked = true, nil, info.locked + 1; D.stats.noVerts = D.stats.noVerts + 1; return end
   end
   local vb, m, v = mesh.vb, mesh.m, mesh.inv
   local a1, a2, a3, b1, b2, b3, c1, c2, c3, t1, t2, t3 = unpack(m)
   local i1, i2, i3, j1, j2, j3, k1, k2, k3, u1, u2, u3 = unpack(v)
   local bend, touched = D.bend, false
+  local tops, count = not mesh.glass and h.nz < -0.5 and info.tops or nil, 0
   local E = 0.012
   for n = 1, #vb do
     local vert = vb:get(n)
@@ -190,7 +203,16 @@ local function bendMesh(mesh, h)
     local x, y, z = px * a1 + py * b1 + pz * c1 + t1, px * a2 + py * b2 + pz * c2 + t2, px * a3 + py * b3 + pz * c3 + t3
     local X, Y, Z = bend(h, x, y, z)
     if X ~= x or Y ~= y or Z ~= z then
-      touched = true
+      touched, count = true, count + 1
+      -- the highest edges of the crushed front, where they are now: left, middle, right (that's where smoke comes out)
+      if tops then
+        local s, side = (x - h.px) * h.nx + (y - h.py) * h.ny + (z - h.pz) * h.nz, X - h.px
+        if s > 0.03 and s < 0.9 and side > -0.75 and side < 0.75 and z - Z > 0.3 * h.D * (1 - s / h.C) then
+          local b = side < -0.25 and 1 or (side > 0.25 and 3 or 2)
+          local o = tops[b]
+          if not o or Y > o.y then tops[b] = { x = X, y = Y, z = Z } end
+        end
+      end
       -- the normal: bend two small steps along the surface and take what is perpendicular to them now.
       -- (Working from the surface itself keeps smooth panels smooth across texture seams.)
       local g = vert.normal
@@ -213,7 +235,7 @@ local function bendMesh(mesh, h)
     end
     if n % 400 == 0 then breathe() end
   end
-  if touched then mesh.bent, mesh.dirty = true, true end
+  if touched then mesh.bent, mesh.dirty = true, true; info.parts, info.points = info.parts + 1, info.points + count end
 end
 
 local function reaches(mesh, h, extra)
@@ -227,12 +249,13 @@ end
 -- works through the hits of a car that aren't on the model yet
 local function applyHits(i)
   local c = state(i)
+  if modelChanged(c) then note('car ' .. i .. ': body changed since it was read, reading it again'); c.meshes = nil end
   if not readModel(i) then c.applied = #c.hits; return end
   while c.applied < #c.hits do
     local h, epoch = c.hits[c.applied + 1], c.epoch
-    local t0, n = clock(), 0
+    local t0, info = clock(), { parts = 0, points = 0, locked = 0, tops = {} }
     for _, mesh in ipairs(c.meshes) do
-      if reaches(mesh, h) then bendMesh(mesh, h); n = n + 1 end
+      if reaches(mesh, h) then bendMesh(mesh, h, info) end
       if c.epoch ~= epoch then return end                -- repaired meanwhile
     end
     for _, mesh in ipairs(c.meshes) do                   -- all parts change shape together
@@ -242,6 +265,22 @@ local function applyHits(i)
         mesh.ref:setVisible(false)
       end
     end
+    -- smoke starts only now that the metal is bent, and sits on the bent metal
+    if c.smoke then for _, p in ipairs(c.smoke.at) do p.x, p.y, p.z = D.bend(h, p.x, p.y, p.z) end end
+    if h.nz < -0.5 then
+      c.front = c.front + h.D
+      if c.front >= SMOKE_DEPTH and c.smoke ~= false then
+        local at = {}
+        for b = 1, 3 do at[#at + 1] = info.tops[b] end
+        if #at == 0 and not c.smoke then                 -- body can't be read: where the hood would be by now
+          local x, y, z = h.px, h.py + 0.3, h.pz - 0.35
+          for k = 1, c.applied + 1 do x, y, z = D.bend(c.hits[k], x, y, z) end
+          at[1] = { x = x, y = y, z = z }
+        end
+        if #at > 0 then c.smoke = { t = c.smoke and c.smoke.t or SMOKE_TIME, at = at, n = 0 } end
+      end
+    end
+    if i == 0 then note(string.format('dent %d: %d parts bent, %d points moved, %d parts locked', c.applied + 1, info.parts, info.points, info.locked)) end
     c.applied = c.applied + 1
     D.stats.bent, D.stats.ms = D.stats.bent + 1, (clock() - t0) * 1000
     c.done = (c.done or 0) + 1
@@ -390,10 +429,6 @@ local function addHit(i, m, quiet)
   local h = D.makeHit(p)
   h.msg = m
   c.hits[#c.hits + 1] = h
-  if h.nz < -0.5 then
-    c.front = c.front + h.D
-    if c.front >= SMOKE_DEPTH and not c.smoke then c.smoke = { t = SMOKE_TIME, x = h.px, y = h.py, z = h.pz - 0.5 } end
-  end
   if not quiet then burst(i, h) end
   queue('hits', i, true)
   return true
@@ -572,7 +607,9 @@ local function smokeUpdate(dt)
           if not car or (i > 0 and not car.isConnected) then return end
           smoke = smoke or ac.Particles.Smoke({ color = rgbm(0.55, 0.55, 0.57, 0.35), colorConsistency = 0.6, thickness = 0.7, life = 3.5, size = 0.18, spreadK = 0.7, growK = 1.2, targetYVelocity = 1.2 })
           local s, v = c.smoke, car.velocity
-          smoke:emit(car.bodyTransform:transformPoint(vec3(s.x, s.y + 0.35, s.z)), vec3(v.x * 0.8, v.y + 0.8, v.z * 0.8), min(1, s.t / 6))
+          s.n = s.n % #s.at + 1                              -- in turns from each of the torn edges
+          local p = s.at[s.n]
+          smoke:emit(car.bodyTransform:transformPoint(vec3(p.x, p.y + 0.02, p.z)), vec3(v.x * 0.8, v.y + 0.8, v.z * 0.8), min(1, s.t / 6))
         end)
       end
     end
