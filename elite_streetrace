@@ -35,6 +35,7 @@
   (flashlights on in the evening and at night), turn to follow the cars and cheer when a race launches or a
   car flies past. Optional settings:
     STREETRACE_CROWD        = 1       ; 0 = no crowd
+    STREETRACE_CROWD_FINISH = 1       ; 0 = no crowd at the finish line
     STREETRACE_CROWD_AMOUNT = 1       ; 0.5 = half as many people (more FPS)
     STREETRACE_CROWD_SHIFT_M = 0      ; moves both sides away from the cars (+) or closer (-)
   Any value in CFG below can be set the same way with STREETRACE_ in front of its name.
@@ -48,7 +49,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-23.3'
+local BUILD = '2026-12-23.4'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -81,6 +82,7 @@ local CFG = {
   RESULTS_SHOW_S = 12,
   CROWD = 1,                 -- 1 = animated crowd on both sides of the road, 0 = none
   CROWD_URL = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/crowd/',
+  CROWD_FINISH = 1,          -- 1 = a second crowd at the finish line
   CROWD_AMOUNT = 1,          -- how many people: 1 = all, 0.5 = half
   CROWD_SHIFT_M = 0,         -- moves both sides away from the cars (+) or closer (-)
   CROWD_NIGHT_FROM = 17.5,   -- phone flashlights are on from this hour...
@@ -841,8 +843,13 @@ CW.AREA = {
           { 9, 4.8, 11 }, { 13, 5.4, 11 }, { 16.5, 5.7, 10.9 }, { 20.3, 7.1, 10.8 }, { 27, 7.8, 10.8 }, { 33, 8.9, 10.6 } },
 }
 
-function CW.area(side, along)
-  local A = CW.AREA[side]
+-- The same at the finish line, 0 = the line.
+CW.FINISH = {
+  [1] = { { -18.5, 5.0, 6.6 }, { -16.5, 4.6, 7.6 }, { -12, 4.6, 8.4 }, { 2, 4.6, 8.4 }, { 8, 4.7, 7.9 }, { 13, 5.2, 6.4 } },
+  [-1] = { { -18.5, 5.0, 6.8 }, { -14, 4.8, 7.6 }, { -8, 4.6, 8.6 }, { 3, 4.6, 8.7 }, { 8, 5.0, 7.7 }, { 12.5, 5.6, 6.8 } },
+}
+
+function CW.area(A, along)
   if along <= A[1][1] then return A[1][2], A[1][3] end
   for i = 2, #A do
     if along <= A[i][1] then
@@ -860,7 +867,7 @@ function CW.pick(names, side, dist, along)
     local d = 1000 - i                               -- not used yet: in order
     for _, b in ipairs(CW.blocks) do
       if b.v == v then
-        local da, dl = b.along - along, b.off - side * dist
+        local da, dl = b.at - along, b.off - side * dist
         d = math.min(d, da * da + dl * dl)
       end
     end
@@ -874,17 +881,18 @@ function CW.start()
   local PITCH, DEPTH, names, seed = 2.7, 1.95, { 'a', 'b', 'c', 'd', 'e', 'f' }, 7
   local function rnd() seed = (seed * 16807) % 2147483647 return seed / 2147483647 end   -- same crowd for everyone
   local people = 0
-  for side = -1, 1, 2 do
-    local A = CW.AREA[side]
-    for row = 1, 3 do
-      local k = row * 2 + (side > 0 and 3 or 0)
+  for part = 1, (CFG.CROWD_FINISH ~= 0) and 2 or 1 do      -- 1 = at the start, 2 = at the finish line
+   local fin = part == 2
+   local at0 = fin and CFG.STAGE_AHEAD_M + CFG.RACE_DISTANCE_M or 0
+   for side = -1, 1, 2 do
+    local A = (fin and CW.FINISH or CW.AREA)[side]
+    for row = 1, fin and 2 or 3 do
       for along = A[1][1] + PITCH * 0.5 + (row - 1) * 0.9, A[#A][1] - 0.5, PITCH do
-        k = k + 1
-        local near, far = CW.area(side, along)
+        local near, far = CW.area(A, along)
         local dist = near + 0.95 + (row - 1) * DEPTH           -- front row of the block to the block's middle: 0.95
-        if row == 1 or (dist + 0.75 <= far + 0.35 and along < (row == 2 and 22 or 11)) then
+        if row == 1 or (dist + 0.75 <= far + 0.35 and along < (fin and 99 or row == 2 and 22 or 11)) then
           -- how full: packed at the cars, thinner towards the back and further ahead
-          local fill = (row == 1 and 0.95 or row == 2 and 0.85 or 0.55) * U.clamp(1 - (along - 11) / 26, 0.3, 1) * CFG.CROWD_AMOUNT
+          local fill = (row == 1 and 0.95 or row == 2 and 0.85 or 0.55) * (fin and U.clamp(1 - (math.abs(along + 3) - 10) / 9, 0.4, 1) or U.clamp(1 - (along - 11) / 26, 0.3, 1)) * CFG.CROWD_AMOUNT
           local gone, left = {}, 0
           for i = 0, 11 do
             local hide = rnd() > fill or (i >= 8 and dist + 0.75 > far + 0.35)
@@ -895,12 +903,12 @@ function CW.start()
             people = people + left
             local off = side * (dist + CFG.CROWD_SHIFT_M + rnd() * 0.12)
             -- the front follows the edge of the area, so ahead they turn towards the start
-            local lean = U.clamp((select(1, CW.area(side, along + 2)) - select(1, CW.area(side, along - 2))) / 4, -0.35, 0.35)
+            local lean = U.clamp((select(1, CW.area(A, along + 2)) - select(1, CW.area(A, along - 2))) / 4, -0.35, 0.35)
             local turn = -lean + (rnd() - 0.5) * 0.14
             local lx, lz = -SC.sx * side + SC.fx * turn, -SC.sz * side + SC.fz * turn
             local l = math.sqrt(lx * lx + lz * lz)
-            local a = along + jitter
-            CW.blocks[#CW.blocks + 1] = { v = CW.pick(names, side, dist, along), along = along, off = off, row = row, gone = gone, left = left,
+            local a = at0 + along + jitter
+            CW.blocks[#CW.blocks + 1] = { v = CW.pick(names, side, dist, at0 + along), along = along, at = at0 + along, fin = fin, off = off, row = row, gone = gone, left = left,
               pos = vec3(SC.cx + SC.fx * a + SC.sx * off, SC.sty, SC.cz + SC.fz * a + SC.sz * off),
               lx = lx / l, lz = lz / l, sx = lz / l, sz = -lx / l,   -- facing, and the block's own +X
               phase = rnd(), rate = 0.92 + rnd() * 0.16, lazy = 2.2 + rnd() * 2.2, late = rnd(),
@@ -909,9 +917,11 @@ function CW.start()
         end
       end
     end
+   end
   end
-  -- the ones around the cars load first
-  table.sort(CW.blocks, function (a, b) return a.row * 12 + math.abs(a.along) < b.row * 12 + math.abs(b.along) end)
+  -- the ones around the cars load first, the finish line last
+  local function order(b) return b.row * 12 + math.abs(b.along) + (b.fin and 1000 or 0) end
+  table.sort(CW.blocks, function (a, b) return order(a) < order(b) end)
   CW.people, CW.shown = people, 0
   CW.say('downloading, ' .. #CW.blocks .. ' blocks, ' .. CW.people .. ' people')
   local got = 0
@@ -997,7 +1007,13 @@ function CW.ready(b, root, model)
 end
 
 -- what the crowd is watching: the race, else the most interesting car around, else nothing in particular
-function CW.target()
+CW.watched = {}
+function CW.target(fin)
+  local cx, cz = SC.cx, SC.cz                        -- the middle of this crowd
+  if fin then
+    local d = CFG.STAGE_AHEAD_M + CFG.RACE_DISTANCE_M
+    cx, cz = cx + SC.fx * d, cz + SC.fz * d
+  end
   if R.state == 'RACE' then
     local x, z, n = 0, 0, 0
     for _, sid in ipairs({ R.a, R.b }) do
@@ -1006,21 +1022,21 @@ function CW.target()
     end
     if n > 0 then
       x, z = x / n, z / n
-      local dx, dz = x - SC.cx, z - SC.cz
-      if dx * dx + dz * dz < 420 * 420 then return x, z end
+      local dx, dz = x - cx, z - cz
+      if dx * dx + dz * dz < 420 * 420 then CW.watched[fin and 2 or 1] = nil return x, z end
     end
   end
-  local best, bx, bz = 0, nil, nil
+  local best, bx, bz, who = 0, nil, nil, nil
   for _, c in ipairs(U.humans()) do
-    local dx, dz = c.position.x - SC.cx, c.position.z - SC.cz
+    local dx, dz = c.position.x - cx, c.position.z - cz
     local d = math.sqrt(dx * dx + dz * dz)
     if d < 160 then
       local score = (1 - d / 160) * (0.25 + math.min(c.speedKmh or 0, 120) / 40)
-      if c.sessionID == CW.watched then score = score * 1.35 end       -- don't flick between two cars
-      if score > best then best, bx, bz, CW.next = score, c.position.x, c.position.z, c.sessionID end
+      if c.sessionID == CW.watched[fin and 2 or 1] then score = score * 1.35 end       -- don't flick between two cars
+      if score > best then best, bx, bz, who = score, c.position.x, c.position.z, c.sessionID end
     end
   end
-  CW.watched = best > 0 and CW.next or nil
+  CW.watched[fin and 2 or 1] = who
   if best > 0.06 then return bx, bz end
 end
 
@@ -1059,10 +1075,10 @@ function CW.play(b, dt)
     if time < 1 / 200 then time = 1 / 200 end
     if not b.goal then                               -- which of the coming starting points fits best
       local natural, best = b.rate * time / 16, nil
-      local first = 0.5 - b.phase % 0.5
+      local first = math.max(0.5 - b.phase % 0.5, 1e-4)
       for k = 0, 3 do
         local need = first + k * 0.5
-        if not best or math.abs(need - natural) < math.abs(best - natural) then best = need end
+        if not best or math.abs(math.log(need / natural)) < math.abs(math.log(best / natural)) then best = need end
       end
       b.goal = best
     end
@@ -1114,7 +1130,8 @@ function CW.update(dt)
   local hour = (sim.timeHours or 12) + (sim.timeMinutes or 0) / 60
   local from, to = CFG.CROWD_NIGHT_FROM, CFG.CROWD_NIGHT_TO
   local night = (from > to and (hour >= from or hour < to)) or (from <= to and hour >= from and hour < to)
-  local tx, tz = CW.target()
+  local sx, sz = CW.target(false)
+  local fx, fz = CW.target(true)
   local cam = sim.cameraPosition
 
   -- GO: the cheer starts at the line and runs down the crowd. It is planned as soon as the starter begins.
@@ -1122,19 +1139,41 @@ function CW.update(dt)
   if R.state == 'RACE' and R.go ~= CW.goSeen then
     CW.goSeen = R.go
     if now < R.go + 1500 then
-      for _, b in ipairs(CW.blocks) do b.cheerAt = CW.t + math.max(0, R.go - now) / 1000 + 0.1 + b.late * 0.5 + math.abs(b.along) * 0.012 end
+      for _, b in ipairs(CW.blocks) do
+        if not b.fin then b.cheerAt = CW.t + math.max(0, R.go - now) / 1000 + 0.1 + b.late * 0.5 + math.abs(b.along) * 0.012 end
+      end
     end
   elseif R.state ~= 'RACE' and CW.goSeen ~= 0 and now < CW.goSeen then       -- called off
     CW.goSeen = 0
     for _, b in ipairs(CW.blocks) do b.cheerAt = nil end
   end
 
+  -- finish line: the cheer peaks as the first car crosses. Its arrival is worked out again every frame.
+  if R.state == 'RACE' and now > R.go and CW.finSeen ~= R.go then
+    local eta
+    for lane, sid in ipairs({ R.a, R.b }) do
+      local c = sid >= 0 and U.carBySid(sid)
+      local v = c and (c.speedKmh or 0) / 3.6 or 0
+      if v > 12 then
+        local left = CFG.RACE_DISTANCE_M - inLane(c, lane)
+        if left < 0 then eta = 0 elseif not eta or left / v < eta then eta = left / v / 1.12 end   -- still speeding up
+      end
+    end
+    if eta and eta < 8 then
+      for _, b in ipairs(CW.blocks) do
+        if b.fin and not b.cheer and CW.t - b.lastCheer > 4 then b.cheerAt = CW.t + math.max(0, eta - 0.7 + b.late * 0.5) end
+      end
+      if eta < 0.1 then CW.finSeen = R.go end
+    end
+  end
+
   for i, b in ipairs(CW.blocks) do
     if b.root then
+      local tx, tz = b.fin and fx or not b.fin and sx or nil, b.fin and fz or not b.fin and sz or nil
       local dx, dz = cam.x - b.pos.x, cam.z - b.pos.z
       local d2 = dx * dx + dz * dz
       local near = b.row == 1 and 14 or b.row == 2 and 9 or 7      -- the rows behind are half hidden: simpler models
-      local lod = d2 < near * near and 1 or d2 < 40 * 40 and 2 or d2 < 450 * 450 and 3 or 4
+      local lod = d2 < near * near and 1 or d2 < 40 * 40 and 2 or d2 < 300 * 300 and 3 or 4
       if b.row > (CW.maxRow or 3) then lod = 4 end
       local fresh = lod ~= b.shown
       if fresh then
@@ -1149,7 +1188,8 @@ function CW.update(dt)
       -- a fast car coming up to this block also gets a cheer
       if tx and not b.cheerAt and not b.cheer and CW.t - b.lastCheer > 14 then
         local ax, az = tx - b.pos.x, tz - b.pos.z
-        local c = CW.watched and U.carBySid(CW.watched)
+        local seen = CW.watched[b.fin and 2 or 1]
+        local c = seen and U.carBySid(seen)
         if ax * ax + az * az < 70 * 70 and c and (c.speedKmh or 0) > 90 then b.cheerAt = CW.t + 1.5 + b.late * 0.5 end
       end
       CW.play(b, dt)
