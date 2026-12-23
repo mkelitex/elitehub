@@ -12,7 +12,7 @@
 --   SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_damage'
 --   testKeys = 1        ; Ctrl+Shift+1 test hit, Ctrl+Shift+2 repair, Ctrl+Shift+3 status text (default 1 for now)
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-23.3'
+local BUILD = '2026-12-23.4'
 
 local CFG = { testKeys = 1, intensity = 1.25 }
 pcall(function ()
@@ -22,6 +22,8 @@ end)
 CFG.intensity = math.max(0.3, math.min(2, CFG.intensity))
 
 local MIN_HIT      = 1.4      -- m/s the car's speed has to jump by in a contact: below this it's a rub, no dent
+local SCRAPE_HIT   = 2.2      -- m/s for the ground or a curb: below this the lip just rubs
+local SCRAPE_MAX   = 0.07     -- m a scraped edge gives in altogether, however often it rubs
 local HIT_WINDOW   = 0.10     -- s a hit is measured over
 local GLASS_HIT    = 7        -- m/s (25 km/h): glass near the hit breaks
 local SMOKE_DEPTH  = 0.45     -- m of crushed front before it smokes
@@ -54,6 +56,7 @@ local clock = os.preciseClock or os.clock
 function D.makeHit(p)          -- p: px py pz (m), nx ny nz (unit), depth, radius (m), seed, dv
   local h = { px = p.px, py = p.py, pz = p.pz, nx = p.nx, ny = p.ny, nz = p.nz, D = p.depth, R = p.radius, seed = p.seed or 0, dv = p.dv or 0 }
   h.fold = p.fold or 1
+  h.top, h.low = p.top, p.low                            -- what was hit only reached up to here; just a scrape
   h.R2 = h.R * h.R
   h.C = 0.7 + 2.1 * h.D
   local s = h.seed * 1.7
@@ -64,6 +67,11 @@ end
 local function tri(v) v = v - floor(v); return v < 0.5 and 4 * v - 1 or 3 - 4 * v end      -- zigzag, -1 .. 1
 
 function D.bend(h, x, y, z)
+  local v = 1
+  if h.top then                                          -- above the thing that was hit nothing gets pushed
+    if y >= h.top + 0.16 then return x, y, z end
+    if y > h.top then v = (h.top + 0.16 - y) / 0.16; v = v * v * (3 - 2 * v) end
+  end
   local dx, dy, dz = x - h.px, y - h.py, z - h.pz
   local nx, ny, nz = h.nx, h.ny, h.nz
   local s = dx * nx + dy * ny + dz * nz
@@ -71,14 +79,14 @@ function D.bend(h, x, y, z)
   local lx, ly, lz = dx - s * nx, dy - s * ny, dz - s * nz
   local q = (lx * lx + ly * ly + lz * lz) / h.R2
   if q >= 1 then return x, y, z end
-  local w = (1 - q) * (1 - q) * (1 + 2 * q)              -- flat in the middle, smooth at the edge
+  local w = (1 - q) * (1 - q) * (1 + 2 * q) * v          -- flat in the middle, smooth at the edge
   local dw = h.D * w
   local t, push = 1, 0
   if s >= 0 then t = 1 - s / h.C; push = dw * t
   else push = dw - s * 0.7 * w end                       -- parts sticking out in front of the face are flattened
   -- folds like sheet metal: flat faces with sharp edges between them. The main ones run across the push (squeezed
   -- like an accordion, but uneven), others cut through at an angle. They lift the skin outwards and inwards
-  local k = min(1, dw * t * 2.2) * t * h.fold
+  local k = min(1, dw * t * 2.2) * t * h.fold * v
   local l = sqrt(lx * lx + ly * ly + lz * lz + 0.03)
   local fA = tri(s * 2.3 + 0.30 * sin(x * 2.9 + h.a) + 0.22 * sin(z * 2.4 + y * 3.1 + h.b) + h.c) * 0.062
   local fB = tri((x * 0.8 + z * 0.45 + y) * 1.7 + 0.25 * sin(z * 2.6 - x * 1.7 + h.d) + h.e) * 0.045
@@ -100,7 +108,7 @@ end
 local MOVING = { 'WHEEL', 'SUSP', 'STEER', 'HUB', 'DISC', 'RIM', 'TYRE', 'TIRE', 'ARROW', 'NEEDLE', 'DRIVER', 'SHIFT', 'PADDLE', 'PEDAL',
                  'CALIPER', 'SEATBELT', 'CINTURE', 'WIPER' }
 local function moving(name)
-  name = name:upper()
+  name = name:upper():gsub('TRIM', '')                   -- (trims are no rims)
   for _, m in ipairs(MOVING) do if name:find(m, 1, true) then return true end end
   return false
 end
@@ -130,6 +138,56 @@ local function modelChanged(c)
   return body:findMeshes('?'):size() ~= c.count
 end
 
+-- Cars prepared with the MkElite Damage Packer carry crumpled versions of their panels, sleeping (shrunk to a dot).
+--   MKDZ_<zone>_<level>_<px>_<py>_<pz>_<nx>_<nz>_<depth>_<radius>_<seed>  >  node  >  MKD_<zone><level>_<cm>_<panel>
+function D.readPacked(c, ref, name, zones)
+  local node = ref:getParent()
+  local zn = node:getParent():name()
+  local z = zones[zn]
+  if not z then
+    local id, lv, a = zn:match('^MKDZ_(%w+)_(%d)_(.+)$')
+    local v = {}
+    for x in a:gmatch('[^_]+') do v[#v + 1] = tonumber(x) end
+    c.pack = c.pack or { n = 0, zones = {}, of = {} }
+    z = c.pack.zones[id] or { id = id }
+    c.pack.zones[id] = z
+    if not z.id2 then z.id2 = true; c.pack[#c.pack + 1] = z; table.sort(c.pack, function (p, q) return p.id < q.id end) end
+    z[tonumber(lv)] = D.makeHit({ px = v[1] / 1000, py = v[2] / 1000, pz = v[3] / 1000, nx = v[4] / 1000, ny = 0, nz = v[5] / 1000, depth = v[6] / 1000, radius = v[7] / 1000, seed = v[8] })
+    zones[zn] = z
+  end
+  local lv, cm, of = name:match('^MKD_%w%d(%d)_(%d+)_(.*)$')
+  local p = { ref = ref, node = node, zone = z, level = tonumber(lv), cm = tonumber(cm), small = node:getTransformationRaw():clone() }
+  local t = c.pack.of[of] or {}
+  c.pack.of[of], t[#t + 1], c.pack.n = t, p, c.pack.n + 1
+  ref:setVisible(false)
+end
+
+-- which prepared dent is closest to a hit, and how far each zone is crushed after all hits so far
+function D.zonesFor(c, hits, upto)
+  local depth, list = {}, {}
+  for k = 1, upto do
+    local h = hits[k]
+    if h.low or (h.top and h.top < h.py + 0.12) then list[#list + 1] = h         -- a scrape: no panel crumples from that
+    else
+      local best, score
+      for _, z in ipairs(c.pack) do
+        local q = z[2] or z[1]
+        local s = (q.nx * h.nx + q.nz * h.nz) * 1.5 - sqrt((q.px - h.px) ^ 2 + (q.pz - h.pz) ^ 2) * 0.6
+        if not score or s > score then best, score = z, s end
+      end
+      if best then depth[best] = (depth[best] or 0) + h.D end
+    end
+  end
+  local level = {}
+  for _, z in ipairs(c.pack) do
+    local d = depth[z]
+    local a, b = z[1], z[2]
+    local l = d and ((b and d >= (a and (a.D + b.D) / 2 or b.D * 0.6)) and 2 or (a and d >= a.D * 0.4 and 1)) or nil
+    if l then level[z] = l; list[#list + 1] = z[l] end
+  end
+  return level, list
+end
+
 local function readModel(i)
   local c = state(i)
   local id = ac.getCarID(i)
@@ -139,13 +197,23 @@ local function readModel(i)
   local body = root:findNodes('BODYTR')
   local how = 'BODYTR'
   if body:size() == 0 then body, how = root, 'carRoot' end
+  if how == 'BODYTR' and body:findNodes('MKDPACK_1'):size() == 0 then      -- crumpled panels must ride on the body
+    local pack = root:findNodes('MKDPACK_1')
+    if pack:size() > 0 then pcall(function () pack:setParent(body) end) end
+  end
   local all = body:findMeshes('?')
   c.count = all:size()
   local list, skipped = {}, 0
+  c.pack = nil
+  local zones = {}
   for k = 1, all:size() do
     local ref = all:at(k)
     local m, ok = nil, true
-    if moving(ref:name() or '') then ok = false end
+    local own = ref:name() or ''
+    if own:sub(1, 4) == 'MKD_' then                      -- a crumpled panel from the Damage Packer: kept aside, hidden
+      ok = false
+      pcall(D.readPacked, c, ref, own, zones)
+    elseif moving(own) then ok = false end
     local p = ref:getParent()
     for _ = 1, 24 do                                     -- up to the body node, collecting each step's placement
       if not ok or not p or p:size() == 0 then break end
@@ -168,14 +236,14 @@ local function readModel(i)
         local okT, tr = pcall(function () return ref:isTransparent() end)
         glass = okT and tr == true
       end
-      list[#list + 1] = { ref = ref, m = rows(m), inv = rows(m:inverse()), x = mc.x, y = mc.y, z = mc.z,
+      list[#list + 1] = { ref = ref, name = own, m = rows(m), inv = rows(m:inverse()), x = mc.x, y = mc.y, z = mc.z,
         r = rad * max(1, sqrt(m.row1.x ^ 2 + m.row1.y ^ 2 + m.row1.z ^ 2)), glass = glass }
-    else skipped = skipped + 1 end
+    elseif own:sub(1, 4) ~= 'MKD_' then skipped = skipped + 1 end
     breathe()
   end
   c.meshes, c.reading = list, nil
   D.stats.read = D.stats.read + 1
-  note(string.format('%s: %d parts can bend, %d left alone (%s)', tostring(id), #list, skipped, how))
+  note(string.format('%s: %d parts can bend, %d left alone (%s)', tostring(id), #list, skipped, how) .. (c.pack and ', ' .. c.pack.n .. ' crumpled panels packed' or ''))
   return #list > 0
 end
 
@@ -330,7 +398,7 @@ local function solve(rest, cur, W)
   return G, u                                            -- moves q by u + q * G
 end
 
-local function fit(mesh)
+local function fit(mesh, plain)
   local rest, cur, N = mesh.rest, mesh.cur, #mesh.rest
   local still, W = {}, {}
   for i = 1, N do
@@ -362,7 +430,7 @@ local function fit(mesh)
   local along = abs(mz) >= abs(mx) and 3 or 1
   local thin = e[2] < e[4 - along] and 2 or 4 - along
   local push = along == 3 and mz or mx
-  if mesh.size > 0.25 and mesh.size < 2.6 and abs(push) > 0.03 and e[thin] < 0.36 and e[thin] < 0.4 * e[along] and (thin ~= 2 or along == 3) then
+  if not plain and mesh.size > 0.25 and mesh.size < 2.6 and abs(push) > 0.03 and e[thin] < 0.36 and e[thin] < 0.4 * e[along] and (thin ~= 2 or along == 3) then
     local far = push < 0 and lo[along] or hi[along]      -- the end away from the hit stays put
     local k = min(0.30, 0.9 * abs(push) / e[along] + 0.12 * min(1, abs(push) / 0.25)) * (push < 0 and 1 or -1)
     local out = thin == 2 and 1 or (mid[1] < 0 and -1 or 1)
@@ -404,46 +472,74 @@ local function carrier(mesh)
   return mesh.node
 end
 
-local function pushLocked(c, h, info)
+local function pushLocked(c, info)
   local any, epoch = false, c.epoch
-  for _, mesh in ipairs(c.meshes) do
-    mesh.L = nil
-    if mesh.dead then
-      if not mesh.rest then boxOf(mesh); c.panels = nil; breathe() end
-      any = true
-    end
-  end
+  for _, mesh in ipairs(c.meshes) do mesh.L, mesh.swap = nil, nil; if mesh.dead then any = true end end
   if not any then return end
-  if not c.panels then findPanels(c); c.panels = true; breathe() end
   for _, mesh in ipairs(c.meshes) do
     if c.epoch ~= epoch then return end                  -- repaired meanwhile
+    if c.pack and not mesh.vb then mesh.dead = true end  -- (one is locked: they all are)
+    if mesh.dead and not mesh.rest then boxOf(mesh); c.panels = nil; breathe() end
+  end
+  if not c.panels then findPanels(c); c.panels = true; breathe() end
+  local upto = c.applied + 1
+  local level, hits
+  if c.pack then level, hits = D.zonesFor(c, c.hits, upto)
+  else
+    hits = {}                                            -- whole pieces: gentler, or a hood ends up in the cabin
+    for k = 1, upto do
+      local o = c.hits[k]
+      if not o.soft then o.soft = D.makeHit({ px = o.px, py = o.py, pz = o.pz, nx = o.nx, ny = o.ny, nz = o.nz, depth = o.D * (o.low and 1 or 0.55), radius = o.R, seed = o.seed, dv = o.dv, fold = 0.5 * o.fold, top = o.top, low = o.low }) end
+      hits[k] = o.soft
+    end
+  end
+  for _, mesh in ipairs(c.meshes) do
+    if c.epoch ~= epoch then return end
     if mesh.dead then
-      mesh.cur = mesh.cur or mesh.rest
       local cur, hit = {}, false
-      for k, q in ipairs(mesh.cur) do
-        local x, y, z = D.bend(h, q[1], q[2], q[3])
+      for k, q in ipairs(mesh.rest) do
+        local x, y, z = q[1], q[2], q[3]
+        for _, h in ipairs(hits) do x, y, z = D.bend(h, x, y, z) end
         if x ~= q[1] or y ~= q[2] or z ~= q[3] then hit = true end
         cur[k] = { x, y, z }
       end
-      if hit then mesh.cur, mesh.A = cur, nil end
+      mesh.cur = cur
+      mesh.A = hit and fit(mesh, c.pack ~= nil) or nil
+      -- the crumpled version that changes this panel most
+      local best
+      if c.pack then for _, p in ipairs(c.pack.of[mesh.name] or {}) do
+        if level[p.zone] == p.level and (not best or p.cm > best.cm) then best = p end
+      end end
+      mesh.want = best
       breathe()
     end
-  end
-  for _, mesh in ipairs(c.meshes) do
-    if c.epoch ~= epoch then return end
-    if mesh.dead and mesh.cur ~= mesh.rest and not mesh.A then mesh.A, mesh.moved = fit(mesh), true; breathe() end
   end
   for _, mesh in ipairs(c.meshes) do
     if c.epoch ~= epoch then return end
     if mesh.dead then
-      local A = (mesh.panel or mesh).A
-      if A and carrier(mesh) then
-        mesh.L = matOf(mesh.m):mul(matOf(A)):mul(matOf(mesh.inv))
-        info.pushed = info.pushed + 1
-      elseif A then info.stuck = info.stuck + 1 end
+      local A = mesh.A
+      if not c.pack and mesh.panel then A = mesh.panel.A end
+      if (A or mesh.want) and carrier(mesh) then
+        if mesh.want then info.crumpled = info.crumpled + 1 else info.pushed = info.pushed + 1 end
+        mesh.L = matOf(mesh.m):mul(matOf(A or { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 })):mul(matOf(mesh.inv))
+      elseif A or mesh.want then info.stuck = info.stuck + 1 end
+      mesh.swap = mesh.want ~= mesh.shown
       breathe()
     end
   end
+end
+
+-- shows a crumpled panel in place of the original one (or the original again)
+local function show(mesh, p)
+  if mesh.shown == p then return end
+  local old = mesh.shown
+  mesh.shown = p
+  if p then
+    p.node:getTransformationRaw():set(mat4x4.identity())
+    p.ref:setVisible(true)
+  end
+  if old then old.ref:setVisible(false); old.node:getTransformationRaw():set(old.small) end
+  mesh.ref:setVisible(p == nil and not mesh.broken)
 end
 
 -- where smoke comes out of a car whose shape isn't known: the front part of the highest crushed panel (the hood)
@@ -470,6 +566,7 @@ local function reaches(mesh, h, extra)
   local dx, dy, dz = mesh.x - h.px, mesh.y - h.py, mesh.z - h.pz
   local s = dx * h.nx + dy * h.ny + dz * h.nz
   local r = mesh.r + (extra or 0)
+  if h.top and mesh.y - mesh.r > h.top + 0.16 then return false end
   if s - r > h.C or s + r < -1.5 then return false end
   return dx * dx + dy * dy + dz * dz - s * s < (h.R + r) ^ 2
 end
@@ -481,17 +578,18 @@ local function applyHits(i)
   if not readModel(i) then c.applied = #c.hits; return end
   while c.applied < #c.hits do
     local h, epoch = c.hits[c.applied + 1], c.epoch
-    local t0, info = clock(), { parts = 0, points = 0, locked = 0, pushed = 0, stuck = 0, tops = {} }
+    local t0, info = clock(), { parts = 0, points = 0, locked = 0, pushed = 0, crumpled = 0, stuck = 0, tops = {} }
     for _, mesh in ipairs(c.meshes) do
       if reaches(mesh, h) then bendMesh(mesh, h, info) end
       if c.epoch ~= epoch then return end                -- repaired meanwhile
     end
-    pushLocked(c, h, info)
+    pushLocked(c, info)
     if c.epoch ~= epoch then return end
     for _, mesh in ipairs(c.meshes) do                   -- all parts change shape together
       if mesh.L then mesh.node:getTransformationRaw():set(mesh.L); mesh.L, mesh.bent = nil, true end
+      if mesh.swap then show(mesh, mesh.want); mesh.swap = nil end
       if mesh.dirty then mesh.dirty = nil; mesh.ref:alterVertices(mesh.vb) end
-      if mesh.glass and not mesh.broken and h.dv >= GLASS_HIT and reaches(mesh, h, -0.5 * mesh.r) then
+      if mesh.glass and not mesh.broken and not h.low and h.dv >= GLASS_HIT and reaches(mesh, h, -0.5 * mesh.r) then
         mesh.broken = true
         mesh.ref:setVisible(false)
       end
@@ -501,7 +599,7 @@ local function applyHits(i)
       if p.rest then if p.mesh.A then p.x, p.y, p.z = place(p.mesh.A, p.rest[1], p.rest[2], p.rest[3]) end
       elseif not p.still then p.x, p.y, p.z = D.bend(h, p.x, p.y, p.z) end
     end end
-    if h.nz < -0.5 then
+    if h.nz < -0.5 and not h.low then
       c.front = c.front + h.D
       if c.front >= SMOKE_DEPTH and c.smoke ~= false then
         local at = {}
@@ -510,7 +608,7 @@ local function applyHits(i)
         if #at > 0 then c.smoke = { t = c.smoke and c.smoke.t or SMOKE_TIME, at = at, n = 0 } end
       end
     end
-    if i == 0 then note(string.format('dent %d: %d parts bent, %d locked parts pushed%s', c.applied + 1, info.parts, info.pushed, info.stuck > 0 and ', ' .. info.stuck .. ' could not be moved' or '')) end
+    if i == 0 then note(string.format('dent %d: %d parts bent, %d locked parts pushed, %d crumpled%s', c.applied + 1, info.parts, info.pushed, info.crumpled, info.stuck > 0 and ', ' .. info.stuck .. ' could not be moved' or '')) end
     c.applied = c.applied + 1
     D.stats.bent, D.stats.ms = D.stats.bent + 1, (clock() - t0) * 1000
     c.done = (c.done or 0) + 1
@@ -531,7 +629,8 @@ local function repairCar(i, epoch)
     for _, mesh in ipairs(c.meshes) do
       if mesh.bent and mesh.orig then pcall(function () mesh.ref:alterVertices(mesh.orig) end) end
       if mesh.node then pcall(function () mesh.node:getTransformationRaw():set(mat4x4.identity()) end) end
-      mesh.cur, mesh.A, mesh.L = nil, nil, nil
+      if mesh.shown then pcall(show, mesh, nil) end
+      mesh.cur, mesh.A, mesh.L, mesh.want, mesh.swap = nil, nil, nil, nil, nil
       if mesh.broken then pcall(function () mesh.ref:setVisible(true) end) end
       mesh.vb, mesh.orig, mesh.bent, mesh.dirty, mesh.broken = nil, nil, nil, nil, nil
     end
@@ -579,7 +678,9 @@ local function dims(car)
 end
 
 -- from what happened to the car (jump in speed, contact point; both in model space) to a dent. nil = no dent
-function D.shape(car, jx, jy, jz, cx, cy, cz, seed, level)
+-- top: how high the thing that was hit reaches (model space), nil = high enough. low: it was the ground or a curb,
+-- so only the edge that touched it gets scraped
+function D.shape(car, jx, jy, jz, cx, cy, cz, seed, level, top, low)
   local dv = sqrt(jx * jx + jy * jy + jz * jz)
   if dv < MIN_HIT then return nil end
   local nx, ny, nz = jx / dv, jy / dv, jz / dv
@@ -598,7 +699,7 @@ function D.shape(car, jx, jy, jz, cx, cy, cz, seed, level)
       and ox * nx + oy * ny + oz * nz < 0.3 then x, y, z = ox, oy, oz end
   end
   if not x then x, y, z = 0, -0.1 * hy, 0 end
-  x, y, z = clamp(x, -hx, hx), clamp(y, -hy * 0.55, hy * 0.9), clamp(z, -hz, hz)
+  x, y, z = clamp(x, -hx, hx), clamp(y, low and -hy or -hy * 0.55, hy * 0.9), clamp(z, -hz, hz)
   -- out to the skin, against the push
   local far = 1e9
   if abs(nx) > 1e-3 then far = min(far, ((nx > 0 and -hx or hx) - x) / -nx) end
@@ -607,7 +708,12 @@ function D.shape(car, jx, jy, jz, cx, cy, cz, seed, level)
   far = max(0, far)
   x, y, z = x - nx * far + C.x, y - ny * far + C.y, z - nz * far + C.z
   local k = CFG.intensity
-  return { px = x, py = y, pz = z, nx = nx, ny = ny, nz = nz, depth = (0.05 + 0.040 * dv) * k, radius = min(1.5, 0.5 + 0.055 * dv), seed = seed, dv = dv }
+  if low then
+    if dv < SCRAPE_HIT then return nil end
+    return { px = x, py = min(y, top), pz = z, nx = nx, ny = ny, nz = nz, depth = min(0.06, 0.012 + 0.006 * dv) * k, radius = 0.45, seed = seed, dv = dv, top = top, low = true }
+  end
+  if top then y = min(y, top) end
+  return { px = x, py = y, pz = z, nx = nx, ny = ny, nz = nz, depth = (0.05 + 0.040 * dv) * k, radius = min(1.5, 0.5 + 0.055 * dv), seed = seed, dv = dv, top = top }
 end
 
 -- how deep a spot can go in all: ends crumple a lot, doors and roof less (people sit there)
@@ -623,13 +729,14 @@ local function pack(p)
   local function s8(v) return clamp(floor(v * 120 + 0.5), -127, 127) end
   return { px = s16(p.px), py = s16(p.py), pz = s16(p.pz), nx = s8(p.nx), ny = s8(p.ny), nz = s8(p.nz),
     depth = clamp(floor(p.depth * 200 + 0.5), 0, 255), radius = clamp(floor(p.radius * 100 + 0.5), 1, 255),
-    seed = p.seed % 256, dv = clamp(floor(p.dv * 4 + 0.5), 0, 255) }
+    seed = p.seed % 256, dv = clamp(floor(p.dv * 4 + 0.5), 0, 255), top = p.top and s16(p.top) or 32700, low = p.low and 1 or 0 }
 end
 local function unpackHit(m)
   local nx, ny, nz = m.nx / 120, m.ny / 120, m.nz / 120
   local l = max(1e-3, sqrt(nx * nx + ny * ny + nz * nz))
   return { px = m.px / 1000, py = m.py / 1000, pz = m.pz / 1000, nx = nx / l, ny = ny / l, nz = nz / l,
-    depth = clamp(m.depth / 200, 0, 1.3), radius = clamp(m.radius / 100, 0.1, 2.6), seed = m.seed, dv = m.dv / 4 }
+    depth = clamp(m.depth / 200, 0, 1.3), radius = clamp(m.radius / 100, 0.1, 2.6), seed = m.seed, dv = m.dv / 4,
+    top = m.top and m.top < 32500 and m.top / 1000 or nil, low = m.low == 1 }
 end
 
 -- glass, sparks and smoke
@@ -655,6 +762,10 @@ local function addHit(i, m, quiet)
     local d = sqrt((o.px - p.px) ^ 2 + (o.py - p.py) ^ 2 + (o.pz - p.pz) ^ 2)
     local same = o.nx * p.nx + o.ny * p.ny + o.nz * p.nz
     if d < o.R and same > 0 then before = before + o.D * (1 - d / o.R) * same end
+  end
+  if p.low then
+    p.depth = min(p.depth, SCRAPE_MAX - before)
+    if p.depth < 0.004 then return false end             -- as scraped as it gets
   end
   p.depth = min(p.depth, max(0.02, cap - before))
   p.fold = 1 - 0.7 * clamp(before / cap, 0, 1)           -- metal that is folded already doesn't fold much more
@@ -682,7 +793,7 @@ local function onMessage(sender, m)
     c.epochGot = m.epoch
     if c.got[m.id] then return end                       -- repeated for a newcomer
     c.got[m.id] = true
-    addHit(i, { px = m.px, py = m.py, pz = m.pz, nx = m.nx, ny = m.ny, nz = m.nz, depth = m.depth, radius = m.radius, seed = m.seed, dv = m.dv }, m.old == 1)
+    addHit(i, { px = m.px, py = m.py, pz = m.pz, nx = m.nx, ny = m.ny, nz = m.nz, depth = m.depth, radius = m.radius, seed = m.seed, dv = m.dv, top = m.top, low = m.low }, m.old == 1)
   elseif m.kind == 2 then
     repairCar(i, m.epoch)
   elseif m.kind == 3 then
@@ -694,11 +805,12 @@ end
 
 local okEv, errEv = pcall(function ()
   send = ac.OnlineEvent({
-    ac.StructItem.key('mkeliteDamageV1'),
+    ac.StructItem.key('mkeliteDamageV2'),
     kind = ac.StructItem.uint8(), epoch = ac.StructItem.uint8(), id = ac.StructItem.uint8(), old = ac.StructItem.uint8(),
     px = ac.StructItem.int16(), py = ac.StructItem.int16(), pz = ac.StructItem.int16(),
     nx = ac.StructItem.int8(), ny = ac.StructItem.int8(), nz = ac.StructItem.int8(),
     depth = ac.StructItem.uint8(), radius = ac.StructItem.uint8(), seed = ac.StructItem.uint8(), dv = ac.StructItem.uint8(),
+    top = ac.StructItem.int16(), low = ac.StructItem.uint8(),
   }, function (sender, m)
     local ok, err = pcall(onMessage, sender, m)
     if not ok then note('message failed: ' .. tostring(err)) end
@@ -712,7 +824,7 @@ local function pump(dt)
   local t = outbox[1]
   local h = t.hit or {}
   local ok, res = pcall(send, { kind = t.kind, epoch = t.epoch or 0, id = t.id or 0, old = t.old or 0, px = h.px or 0, py = h.py or 0, pz = h.pz or 0,
-    nx = h.nx or 0, ny = h.ny or 0, nz = h.nz or 0, depth = h.depth or 0, radius = h.radius or 0, seed = h.seed or 0, dv = h.dv or 0 })
+    nx = h.nx or 0, ny = h.ny or 0, nz = h.nz or 0, depth = h.depth or 0, radius = h.radius or 0, seed = h.seed or 0, dv = h.dv or 0, top = h.top or 32700, low = h.low or 0 })
   sendT = SEND_GAP
   t.tries = (t.tries or 0) + 1
   if (ok and res ~= false) or t.tries >= 12 then table.remove(outbox, 1) end
@@ -743,6 +855,38 @@ function D.repairOwn()
 end
 
 pcall(function () ac.onCarCollision(0, function () ME.touch = 2 end) end)     -- also catches touches between two frames
+
+-- what was hit? Looks from the first contact point against the push: how high does something solid stand there?
+-- returns: top (model space, nil = high enough or another car), scrape (true = ground or a curb), text
+local UP, DOWN = vec3(0, 1, 0), vec3(0, -1, 0)
+local HEIGHTS = { 0.12, 0.24, 0.38, 0.55, 0.75, 1.0 }
+local function sense(car, o)
+  if not o.first or not (physics and physics.raycastTrack) then return nil, false, '' end
+  if o.with and o.with ~= 0 then return nil, false, ' (car)' end
+  local w, p = o.first, car.position
+  for i = 1, ac.getSim().carsCount - 1 do                -- (older CSP doesn't say online that it was a car)
+    local e = ac.getCar(i)
+    if e and e.isConnected and (e.position.x - w.x) ^ 2 + (e.position.z - w.z) ^ 2 < 25 and abs(e.position.y - w.y) < 3 then return nil, false, ' (car)' end
+  end
+  local l = sqrt(o.jx * o.jx + o.jz * o.jz)
+  if l < 0.5 then return nil, false, '' end
+  local ux, uz = o.jx / l, o.jz / l
+  local d = physics.raycastTrack(vec3(w.x + ux * 0.3, w.y + 0.5, w.z + uz * 0.3), DOWN, 2)
+  if not d or d < 0 then return nil, false, '' end
+  local ground, high = w.y + 0.5 - d, 0
+  local at, n = vec3(), vec3()
+  for _, hgt in ipairs(HEIGHTS) do for side = -1, 1 do
+    local q = physics.raycastTrack(vec3(w.x + ux * 0.8 - uz * 0.4 * side, ground + hgt, w.z + uz * 0.8 + ux * 0.4 * side), vec3(-ux, 0, -uz), 1.8, at, n)
+    if q and q >= 0 and abs(n.y) < 0.7 then high = hgt end
+  end end
+  if high >= 1 then return nil, false, ' (wall)' end
+  local function own(y) return o.fy + (y - w.y) end      -- a height in the world -> in the car's own space
+  if high <= 0.24 then
+    if high == 0 and w.y - ground > 0.45 then return nil, false, '' end      -- something these rays don't see
+    return max(o.fy, own(ground + high)) + 0.05, true, high == 0 and ' (ground)' or ' (curb)'
+  end
+  return own(ground + high) + 0.10, false, string.format(' (%.1f m high)', high)
+end
 
 local function watch(car, dt)
   ME.t = ME.t + dt
@@ -783,9 +927,11 @@ local function watch(car, dt)
   local j = jx * jx + jy * jy + jz * jz
   if (touching or o.was) and j > o.best then o.best, o.jx, o.jy, o.jz = j, jx, jy, jz end
   if touching then
+    pcall(function () local with = car.collidedWith; if with and with > 0 then o.with = with end end)
     pcall(function ()
       local c = car.collisionPosition
       if c.x == c.x and abs(c.x) + abs(c.y) + abs(c.z) > 0.05 then
+        if not o.first then o.first, o.fy = car.bodyTransform:transformPoint(vec3(c.x, c.y, c.z)), c.y end
         o.n, o.cx, o.cy, o.cz = (o.n or 0) + 1, (o.cx or 0) + c.x, (o.cy or 0) + c.y, (o.cz or 0) + c.z
       end
     end)
@@ -799,9 +945,14 @@ local function watch(car, dt)
   local seed = floor(ME.t * 1000) % 256
   local up = car.up
   local n = o.n
-  local hit = D.shape(car, l.x, l.y, l.z, n and o.cx / n, n and o.cy / n, n and o.cz / n, seed, not up or up.y > 0.5)
+  local ok, top, low, what = pcall(sense, car, o)
+  if not ok then top, low, what = nil, false, '' end
+  if up and up.y < 0.5 then top, low = nil, false end    -- on its side or roof: heights mean nothing
+  local cx, cy, cz = n and o.cx / n, n and o.cy / n, n and o.cz / n
+  if low then cy = o.fy end
+  local hit = D.shape(car, l.x, l.y, l.z, cx, cy, cz, seed, not up or up.y > 0.5, top, low)
   if hit and D.ownHit(hit) then
-    note(string.format('hit %.0f km/h -> %.0f cm deep%s', hit.dv * 3.6, state(0).hits[#state(0).hits].D * 100, n and '' or ' (no contact point)'))
+    note(string.format('hit %.0f km/h -> %.0f cm deep%s', hit.dv * 3.6, state(0).hits[#state(0).hits].D * 100, n and what or ' (no contact point)'))
     ME.quiet = 0.05
   end
 end
@@ -819,9 +970,10 @@ local function pressed(k)      -- Ctrl + Shift + number
 end
 
 local function testHit()
+  if D.testN == 5 then D.testN = 6; D.ownHit(D.shape(ac.getCar(0), 0, 0, -4, 0.2, 0.05, 2.2, 77, true, 0.15, true)); return end      -- a lip scrape
   local car = ac.getCar(0)
   local kinds = { { 0, 0, -1, 0.35, 2 }, { 0, 0, 1, -0.4, -2 }, { -1, 0, -0.15, 0.9, 0.3 }, { 1, 0, 0.1, -0.9, -0.4 }, { -0.35, 0, -0.95, 0.7, 2 } }
-  D.testN = (D.testN or 0) % #kinds + 1
+  D.testN = (D.testN or 0) % 6 % #kinds + 1
   local k, dv = kinds[D.testN], 6 + math.random() * 10
   D.ownHit(D.shape(car, k[1] * dv, 0, k[3] * dv, k[4], 0.45, k[5], math.random(0, 255), true))
 end
@@ -896,7 +1048,7 @@ function script.drawUI()
   ui.text(string.format('MkElite Damage %s (test)   Ctrl+Shift+1 test hit   2 repair   3 hide this', BUILD))
   ui.setCursor(vec2(40, 140))
   local m = c.meshes and (#c.meshes .. ' parts') or (c.failed and 'could not read this car' or 'reading the car...')
-  if D.stats.noVerts > 0 then m = m .. string.format(', %d locked (encrypted): moved as whole pieces', D.stats.noVerts) end
+  if D.stats.noVerts > 0 then m = m .. string.format(', encrypted: %s', c.pack and c.pack.n .. ' crumpled panels packed' or 'moved as whole pieces (no damage pack in this car)') end
   ui.text(string.format('Your car: %s   hits: %d   last dent took %.0f ms', m, #c.hits, D.stats.ms or 0))
   for n, s in ipairs(D.log) do
     ui.setCursor(vec2(40, 140 + n * 18))
