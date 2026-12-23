@@ -16,7 +16,7 @@
 --   drive = 1           ; how strongly damage changes the driving: 0 off ... 1 normal ... 2 brutal
 --   ffb = 1             ; the steering wheel part of it: 0 off ... 1 normal ... 1.5
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-23.6'
+local BUILD = '2026-12-23.7'
 
 local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1 }
 pcall(function ()
@@ -1237,7 +1237,7 @@ end
 
 local function smokeUpdate(dt)
   smokeT = smokeT + dt
-  local go = smokeT > 0.05
+  local go = smokeT > 0.11
   for i, c in pairs(D.cars) do
     if c.smoke then
       c.smoke.t = c.smoke.t - dt
@@ -1246,11 +1246,11 @@ local function smokeUpdate(dt)
         pcall(function ()
           local car = ac.getCar(i)
           if not car or (i > 0 and not car.isConnected) then return end
-          smoke = smoke or ac.Particles.Smoke({ color = rgbm(0.55, 0.55, 0.57, 0.35), colorConsistency = 0.6, thickness = 0.7, life = 3.5, size = 0.18, spreadK = 0.7, growK = 1.2, targetYVelocity = 1.2 })
+          smoke = smoke or ac.Particles.Smoke({ color = rgbm(0.55, 0.55, 0.57, 0.16), colorConsistency = 0.6, thickness = 0.35, life = 3.0, size = 0.14, spreadK = 0.5, growK = 0.8, targetYVelocity = 0.45 })
           local s, v = c.smoke, car.velocity
           s.n = s.n % #s.at + 1                              -- in turns from each of the torn edges
           local p = s.at[s.n]
-          smoke:emit(car.bodyTransform:transformPoint(vec3(p.x, p.y + 0.02, p.z)), vec3(v.x * 0.8, v.y + 0.8, v.z * 0.8), min(1, s.t / 6))
+          smoke:emit(car.bodyTransform:transformPoint(vec3(p.x, p.y + 0.02, p.z)), vec3(v.x * 0.8, v.y + 0.3, v.z * 0.8), 0.55 * min(1, s.t / 6))
         end)
       end
     end
