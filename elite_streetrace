@@ -49,7 +49,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-22.5'
+local BUILD = '2026-12-23.1'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -824,6 +824,11 @@ end
 ---------------------------------------------------------------------------------------------------
 local CW = { blocks = {}, files = {}, status = 'off', night = nil, t = 0, frame = 0, goSeen = 0, camera = vec3() }
 
+function CW.say(text)          -- shown in the F7 panel and written to the CSP log
+  if text ~= CW.status then ac.log('MkElite crowd: ' .. text) end
+  CW.status = text
+end
+
 function CW.start()
   if CFG.CROWD == 0 or not SC.ok then return end
   local PITCH, names, seed = 2.75, { 'a', 'b', 'c', 'd' }, 7
@@ -834,53 +839,87 @@ function CW.start()
       k = k + 1
       local off = side * (CFG.CROWD_SIDE_M + 0.8 + rnd() * 0.35)
       local x, z = SC.cx + SC.fx * along + SC.sx * off, SC.cz + SC.fz * along + SC.sz * off
-      local gy = U.ground(x, SC.cy + 1, z)
-      if gy and math.abs(gy - SC.cy) < 2.5 then
+      do
         local turn = (rnd() - 0.5) * 0.12
         local lx, lz = -SC.sx * side + SC.fx * turn, -SC.sz * side + SC.fz * turn
         local l = math.sqrt(lx * lx + lz * lz)
-        CW.blocks[#CW.blocks + 1] = { v = names[(k * 3 + math.floor(k / 4)) % 4 + 1], pos = vec3(x, gy, z), along = along,
+        CW.blocks[#CW.blocks + 1] = { v = names[(k * 3 + math.floor(k / 4)) % 4 + 1], pos = vec3(x, SC.sty, z), along = along,
           lx = lx / l, lz = lz / l, sx = lz / l, sz = -lx / l,   -- facing, and the block's own +X
           phase = rnd(), rate = 0.94 + rnd() * 0.12, lazy = 2.2 + rnd() * 2.2, late = rnd(),
           look = 0.5, drift = rnd() * 6.28, reactAt = -1e9, mix = 0 }
       end
     end
   end
-  CW.status = 'loading (0 of 4)'
+  CW.say('downloading, ' .. #CW.blocks .. ' blocks planned')
   local got = 0
   for _, v in ipairs(names) do
     web.loadRemoteAssets(CFG.CROWD_URL .. 'crowd_' .. v .. '_v1.zip', function (err, folder)
-      if not folder or folder == '' then CW.status = 'download failed: ' .. tostring(err) return end
+      if not folder or folder == '' then CW.say('download failed: ' .. v .. ' ' .. tostring(err)) return end
       CW.files[v] = folder .. '/crowd_' .. v
       got = got + 1
-      CW.status = 'loading (' .. got .. ' of 4)'
+      CW.say('downloaded ' .. got .. ' of 4')
     end)
   end
 end
 
 -- put one block into the scene (called for one block at a time, so the game doesn't stutter)
 function CW.place(b)
-  b.asked = true
+  b.asked = CW.t
+  -- The road height is measured now, not at script start: the track doesn't answer that early.
+  -- Still no answer = the same height as the starter.
+  b.pos.y = U.ground(b.pos.x, SC.cy + 1, b.pos.z) or SC.sty
+  local function makeRoot(way)
+    local root = way == 1 and ac.findNodes('carsRoot:yes'):createBoundingSphereNode('mkelite_crowd', 5)
+      or ac.findNodes('dynamicRoot:yes'):createNode('mkelite_crowd', false)
+    root:setPosition(b.pos)
+    root:setOrientation(vec3(b.lx, 0, b.lz), vec3(0, 1, 0))
+    return root
+  end
   local file = CW.files[b.v]
-  local root = ac.findNodes('carsRoot:yes'):createBoundingSphereNode('mkelite_crowd', 5) or ac.findNodes('dynamicRoot:yes'):createNode('mkelite_crowd', false)
-  root:setPosition(b.pos)
-  root:setOrientation(vec3(b.lx, 0, b.lz), vec3(0, 1, 0))
+  if CW.plain then
+    -- the way the race starter is loaded
+    local root = makeRoot(2)
+    local model = root:loadKN5(file .. '.kn5')
+    if not model or (model.empty and model:empty()) then CW.say('model failed to load: ' .. file) return end
+    CW.ready(b, root, model)
+    return
+  end
+  local root = makeRoot(1)
+  CW.busy = CW.t
   root:loadKN5Async(file .. '.kn5', function (err, model)
-    CW.busy = false
-    if not model then CW.status = 'model failed to load: ' .. tostring(err) return end
-    b.root, b.model, b.idle, b.react, b.lookFile = root, model, file .. '_idle.ksanim', file .. '_react.ksanim', file .. '_look.ksanim'
-    b.lod = { root:findNodes('CROWD_LOD_A'), root:findNodes('CROWD_LOD_B'), root:findNodes('CROWD_LOD_C') }
-    b.hair, b.flash = root:findNodes('CROWD_HAIR'), root:findNodes('CROWD_FLASH')
-    b.flashMesh, b.screenMesh = root:findMeshes('material:CROWD_FLASH'), root:findMeshes('material:CROWD_SCREEN')
-    b.shown, b.night = nil, nil
-    pcall(function ()                                -- the block's +X as the game really placed it
-      local x = root:getTransformationRaw().row1
-      if math.abs(x.x) + math.abs(x.z) > 0.5 then b.sx, b.sz = x.x, x.z end
-    end)
-    pcall(function () root:excludeFromCubemap(true) end)
-    CW.count = (CW.count or 0) + 1
-    CW.status = string.format('%d of %d people', CW.count * 10, #CW.blocks * 10)
+    if CW.plain then return end                      -- too late, already loading the other way
+    CW.busy = nil
+    if model then
+      local ok, e = pcall(CW.ready, b, root, model)
+      if not ok then CW.say('block not ready: ' .. tostring(e)) end
+    else CW.usePlain(tostring(err)) end
   end)
+end
+
+-- the background loader failed or never answered: start over with the simple one
+function CW.usePlain(why)
+  CW.say('background loading failed (' .. why .. '), loading the simple way')
+  CW.plain, CW.busy = true, nil
+  for _, b in ipairs(CW.blocks) do if not b.root then b.asked = nil end end
+end
+
+function CW.ready(b, root, model)
+  local file = CW.files[b.v]
+  b.model, b.idle, b.react, b.lookFile = model, file .. '_idle.ksanim', file .. '_react.ksanim', file .. '_look.ksanim'
+  b.lod = { root:findNodes('CROWD_LOD_A'), root:findNodes('CROWD_LOD_B'), root:findNodes('CROWD_LOD_C') }
+  b.hair, b.flash = root:findNodes('CROWD_HAIR'), root:findNodes('CROWD_FLASH')
+  b.flashMesh, b.screenMesh = root:findMeshes('material:CROWD_FLASH'), root:findMeshes('material:CROWD_SCREEN')
+  b.shown, b.night = nil, nil
+  pcall(function ()                                  -- the block's +X as the game really placed it
+    local x = root:getTransformationRaw().row1
+    if math.abs(x.x) + math.abs(x.z) > 0.5 then b.sx, b.sz = x.x, x.z end
+  end)
+  pcall(function () root:excludeFromCubemap(true) end)
+  b.root = root
+  CW.count = (CW.count or 0) + 1
+  local text = string.format('%d of %d people', CW.count * 10, #CW.blocks * 10)
+  if CW.count == 1 or CW.count == #CW.blocks then CW.say(text .. string.format(', height %.2f, starter %.2f', b.pos.y, SC.sty)) end
+  CW.status = text
 end
 
 -- what the crowd is watching: the race, else the most interesting car around, else nothing in particular
@@ -940,12 +979,16 @@ function CW.update(dt)
   if #CW.blocks == 0 then return end
   local sim = ac.getSim()
   CW.t, CW.frame = CW.t + dt, CW.frame + 1
+  if CW.busy and CW.t - CW.busy > 15 then CW.usePlain('no answer') end
   if not CW.busy and CW.t > (CW.nextLoad or 0) then
     for _, b in ipairs(CW.blocks) do
       if not b.asked and CW.files[b.v] then
-        CW.busy, CW.nextLoad = true, CW.t + 0.1
+        CW.nextLoad = CW.t + 0.1
         local ok, err = pcall(CW.place, b)
-        if not ok then CW.busy, CW.status = false, 'could not place: ' .. tostring(err) end
+        if not ok then
+          CW.busy = nil
+          if CW.plain then CW.say('could not place: ' .. tostring(err)) else CW.usePlain(tostring(err)) end
+        end
         break
       end
     end
