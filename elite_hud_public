@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'public'
-local HUD_BUILD = '2026-12-22.6'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-22.7'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -2942,6 +2942,21 @@ function draw.progress(o, k, _, editing)
   if me then marker(me) end
 end
 
+-- a car name that stays inside the board: at most 32 characters ("[MKELITE] BMW M3 G80 COMPETITION"), then "...",
+-- fewer if the letters are wide enough to reach the edge anyway
+DK.LB_CAR_CHARS = 32
+function DK.lbCarName(str, size, maxW)
+  local ch = {}
+  for c in tostring(str or ''):gmatch('[%z\1-\127\194-\244][\128-\191]*') do ch[#ch + 1] = c end
+  local n, full = math.min(#ch, DK.LB_CAR_CHARS), #ch
+  while true do
+    local out = table.concat(ch, '', 1, n)
+    if n < full then out = out:gsub('%s+$', '') .. '...' end
+    if n <= 1 or ui.measureDWriteText(out, size).x <= maxW then return out end
+    n = n - 1
+  end
+end
+
 -- Leaderboard: top 10 for your car (or every car on this server), your own rank underneath
 -- one list: title, car (or ALL CARS), top 10 (your row highlighted; all cars: with each car's name), your rank
 function DK.boardColumn(x, o, k, board, title, editing, all)
@@ -2952,7 +2967,7 @@ function DK.boardColumn(x, o, k, board, title, editing, all)
   ui.dwriteDrawText(title, 20 * k, vec2(x + 14 * k, o.y + 10 * k), A(th.accent))
   local id = lbId()
   local sub = all and 'ALL CARS' or tostring((data and data.carName ~= '' and data.carName) or id.carName):upper()
-  ui.dwriteDrawText(sub, 13 * k, vec2(x + 14 * k, o.y + 34 * k), A(th.unit))
+  ui.dwriteDrawText(DK.lbCarName(sub, 13 * k, W - 28 * k), 13 * k, vec2(x + 14 * k, o.y + 34 * k), A(th.unit))
   local rows = data and data.rows or {}
   if editing and #rows == 0 then
     local v = board == 'drag' and { 10.512, 11.204, 11.876 } or (board == 'tandem' and { 355002, 277533, 120400 }
