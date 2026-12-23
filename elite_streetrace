@@ -10,6 +10,7 @@
     before GO = JUMP START (red light), and the other driver wins.
   - Now and then everyone also gets a "1v1 STREET RACE" offer. The first two to accept (Y key, or click
     ACCEPT) are teleported into the lanes, then stage like everyone else.
+  - Y with no offer on screen sends your own race request to everyone; the first one to accept races you.
   - Race is 1/4 mile (402.336 m) straight along HEADING. Everyone sees the result:
     winner, reaction time (RT) and 1/4-mile time (ET) of both drivers.
 
@@ -37,7 +38,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-22.1'
+local BUILD = '2026-12-22.2'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -319,12 +320,21 @@ local function onMessage(sender, m)
   elseif k == K_OPEN then
     if R.state == 'RACE' or m.offer == R.closedOffer or U.now() > m.t then return end
     if R.state == 'OPEN' then
+      if m.flags == 1 and from == U.mySid() then R.iAccepted, R.acceptAt = true, 0 end   -- two requests at once: both are in
       if m.offer <= R.offer then return end          -- two hosts at once: everyone keeps the newest offer
       R.offer, R.expire, R.accepts = m.offer, m.t, {}
+      R.from = m.flags == 1 and from or nil
+      if R.from then R.accepts[1] = from end
+      R.acceptAt = 0
       return
     end
     R.state, R.offer, R.expire = 'OPEN', m.offer, m.t
     R.accepts, R.iAccepted, R.dismissed = {}, false, false
+    R.from = m.flags == 1 and from or nil            -- flags 1 = a player's own request: that player is already in
+    if R.from then
+      R.accepts[1] = from
+      R.iAccepted, R.acceptAt = from == U.mySid(), 0
+    end
   elseif k == K_ACCEPT then
     if R.state ~= 'OPEN' or m.offer ~= R.offer then return end
     for _, s in ipairs(R.accepts) do if s == from then return end end
@@ -738,8 +748,24 @@ local C_AMBER, C_GREEN, C_RED = rgbm(1, 0.55, 0, 1), rgbm(0.1, 1, 0.2, 1), rgbm(
 
 local function acceptOffer()
   if R.state ~= 'OPEN' or R.iAccepted then return end
-  R.iAccepted = true
+  R.iAccepted, R.dismissed = true, false
   R.acceptAt = 0                                     -- updateHost sends it, and repeats it until the race is called
+end
+
+-- Y with no offer on screen: ask everyone for a race
+local function requestRace()
+  if not SC.ok or R.state ~= 'IDLE' or ME.tp or R.clock < (R.requestAt or 0) then return end
+  if R.clock < CFG.STARTUP_WAIT_S then
+    notice(string.format('Race requests are ready in %d s', math.ceil(CFG.STARTUP_WAIT_S - R.clock)))
+  elseif #scriptPlayers() < 2 then
+    notice('No other player to race right now')
+  elseif spotBusy(U.mySid()) then
+    notice('The race spot is busy, try again in a moment')
+  else
+    R.requestAt = R.clock + 3                        -- time for the request to come back before Y sends another
+    local now = U.now()
+    OUT.post({ kind = K_OPEN, flags = 1, offer = math.floor(now / 100) % 2000000000, t = now + CFG.OFFER_OPEN_S * 1000 }, 1)
+  end
 end
 
 local function drawOffer(W)
@@ -748,9 +774,9 @@ local function drawOffer(W)
   D.text('1v1 STREET RACE', 28, vec2(W * 0.5, y1 + 12), C_AMBER, true)
   local left = math.max(0, math.ceil((R.expire - U.now()) / 1000))
   if R.iAccepted then
-    D.text('Accepted. Waiting for an opponent...  ' .. left .. 's', 17, vec2(W * 0.5, y1 + 58), C_WHITE, true)
+    D.text((R.from == U.mySid() and 'Request sent' or 'Accepted') .. '. Waiting for an opponent...  ' .. left .. 's', 17, vec2(W * 0.5, y1 + 58), C_WHITE, true)
   else
-    D.text('First two to accept race the 1/4 mile.  ' .. left .. 's', 17, vec2(W * 0.5, y1 + 58), C_WHITE, true)
+    D.text((R.from and U.nameOf(R.from) .. ' wants to race the 1/4 mile.  ' or 'First two to accept race the 1/4 mile.  ') .. left .. 's', 17, vec2(W * 0.5, y1 + 58), C_WHITE, true)
     if D.button(x1 + 30, y1 + 98, W * 0.5 - 10, y1 + 134, 'ACCEPT  [Y]', rgbm(0.1, 0.55, 0.15, 0.85)) then acceptOffer() end
     if D.button(W * 0.5 + 10, y1 + 98, x2 - 30, y1 + 134, 'NO THANKS  [N]', rgbm(0.35, 0.35, 0.35, 0.85)) then R.dismissed = true end
   end
@@ -903,6 +929,7 @@ local function drawSetupPanel()
     'Race spot: ' .. (SC.ok and string.format('%.1f, %.1f, %.1f  heading %.1f', SC.cx, SC.cy, SC.cz, CFG.HEADING) or 'NOT SET'),
     'Starter: ' .. ST.status,
     CFG.TEST_MODE ~= 0 and 'TEST MODE: F8 = solo race' or 'Test mode off',
+    'Y = send a race request (or accept one)',
     'State: ' .. R.state .. '   players: ' .. tostring(R.humanCount or 0) .. '   host: ' .. U.nameOf(R.host or -1),
   }
   D.panel(20, 120, 560, 130 + #lines * 22)
@@ -949,10 +976,9 @@ local function updateKeys()
     ME.solo = true
     callToLane(lane)
   end
-  if R.state == 'OPEN' and not R.dismissed and not typing then
-    if yes then acceptOffer() end
-    if no then R.dismissed = true end
-  end
+  if typing then return end
+  if yes then if R.state == 'OPEN' then acceptOffer() else requestRace() end end
+  if no and R.state == 'OPEN' then R.dismissed = true end
 end
 
 function script.update(dt)
