@@ -12,7 +12,7 @@
 --   SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_damage'
 --   testKeys = 1        ; Ctrl+Shift+1 test hit, Ctrl+Shift+2 repair, Ctrl+Shift+3 status text (default 1 for now)
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-23.4'
+local BUILD = '2026-12-23.5'
 
 local CFG = { testKeys = 1, intensity = 1.25 }
 pcall(function ()
@@ -111,6 +111,15 @@ local function moving(name)
   name = name:upper():gsub('TRIM', '')                   -- (trims are no rims)
   for _, m in ipairs(MOVING) do if name:find(m, 1, true) then return true end end
   return false
+end
+
+-- dummies the game itself switches on and off: detailed interior up close, simple one from far away. Their parts must
+-- stay inside them, so no crumpled copies for those (the first Damage Packer made some)
+local function switched(name)
+  name = name:upper()
+  local a, b = name:match('^(%u+)[_ ]?(%u%u+)')
+  if name:find('^COCKPIT[_ ]?[HL]') then return true end
+  return (a == 'INTERIOR' or a == 'INT' or a == 'CABIN') and (b:find('^HR') or b:find('^LR') or b:find('^HQ') or b:find('^LQ') or b:find('^LOW') or b:find('^HIGH')) ~= nil
 end
 
 local job, jobs = nil, {}
@@ -213,13 +222,17 @@ local function readModel(i)
     if own:sub(1, 4) == 'MKD_' then                      -- a crumpled panel from the Damage Packer: kept aside, hidden
       ok = false
       pcall(D.readPacked, c, ref, own, zones)
-    elseif moving(own) then ok = false end
+    elseif moving(own) or own:upper():find('^DAMAGE_') then ok = false end      -- (cracked glass: the game shows it when it breaks)
+    local inside = false
+    if ok then pcall(function () inside = not ref:isVisible() end) end          -- hidden by the car itself: never switch it on
+    local hidden = inside
     local p = ref:getParent()
     for _ = 1, 24 do                                     -- up to the body node, collecting each step's placement
       if not ok or not p or p:size() == 0 then break end
       local nm = p:name() or ''
       if nm == 'BODYTR' or (how == 'carRoot' and p == root) then break end
       if moving(nm) then ok = false; break end
+      if switched(nm) then inside = true end
       local tr = p:getTransformationRaw()
       if tr then m = m and m:mul(tr) or tr:clone() end
       p = p:getParent()
@@ -236,7 +249,7 @@ local function readModel(i)
         local okT, tr = pcall(function () return ref:isTransparent() end)
         glass = okT and tr == true
       end
-      list[#list + 1] = { ref = ref, name = own, m = rows(m), inv = rows(m:inverse()), x = mc.x, y = mc.y, z = mc.z,
+      list[#list + 1] = { ref = ref, name = own, inside = inside, hidden = hidden, m = rows(m), inv = rows(m:inverse()), x = mc.x, y = mc.y, z = mc.z,
         r = rad * max(1, sqrt(m.row1.x ^ 2 + m.row1.y ^ 2 + m.row1.z ^ 2)), glass = glass }
     elseif own:sub(1, 4) ~= 'MKD_' then skipped = skipped + 1 end
     breathe()
@@ -507,7 +520,7 @@ local function pushLocked(c, info)
       mesh.A = hit and fit(mesh, c.pack ~= nil) or nil
       -- the crumpled version that changes this panel most
       local best
-      if c.pack then for _, p in ipairs(c.pack.of[mesh.name] or {}) do
+      if c.pack and not mesh.inside then for _, p in ipairs(c.pack.of[mesh.name] or {}) do
         if level[p.zone] == p.level and (not best or p.cm > best.cm) then best = p end
       end end
       mesh.want = best
@@ -589,7 +602,7 @@ local function applyHits(i)
       if mesh.L then mesh.node:getTransformationRaw():set(mesh.L); mesh.L, mesh.bent = nil, true end
       if mesh.swap then show(mesh, mesh.want); mesh.swap = nil end
       if mesh.dirty then mesh.dirty = nil; mesh.ref:alterVertices(mesh.vb) end
-      if mesh.glass and not mesh.broken and not h.low and h.dv >= GLASS_HIT and reaches(mesh, h, -0.5 * mesh.r) then
+      if mesh.glass and not mesh.broken and not mesh.hidden and not h.low and h.dv >= GLASS_HIT and reaches(mesh, h, -0.5 * mesh.r) then
         mesh.broken = true
         mesh.ref:setVisible(false)
       end
