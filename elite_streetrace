@@ -38,6 +38,12 @@
     STREETRACE_CROWD_FINISH = 1       ; 0 = no crowd at the finish line
     STREETRACE_CROWD_AMOUNT = 1       ; 0.5 = half as many people (more FPS)
     STREETRACE_CROWD_SHIFT_M = 0      ; moves both sides away from the cars (+) or closer (-)
+  WALKING PEOPLE: up to 8 paths with people walking on them: alone, in pairs, on the phone, texting, filming.
+  With STREETRACE_TEST_MODE = 1 press F7 and click EDIT PATHS, then click points on the road. People start walking
+  right away (only you see that). COPY FOR INI puts the finished lines on the clipboard:
+    STREETRACE_PATH_1        = '2650.1 1.2 -12.3 | 2630.0 1.2 -12.3'   ; points: x y z | x y z | ...
+    STREETRACE_PATH_1_PEOPLE = 0      ; how many people, 0 = depends on the length
+  A path that ends where it began is walked in a circle, any other one there and back.
   Any value in CFG below can be set the same way with STREETRACE_ in front of its name.
   TESTING ALONE: STREETRACE_TEST_MODE = 1, then F8 teleports you behind a lane and starts a solo race
   once you are staged (starter animation, tree, 1/4 mile, result). Other players see the starter animation too. Set it back to 0 for the live server.
@@ -49,7 +55,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-23.5'
+local BUILD = '2026-12-23.6'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -98,6 +104,8 @@ local GO_AFTER_SEQ = T_PRESTAGE + T_STAGE + 3 * T_AMBER   -- 4600 ms from tree s
 ---------------------------------------------------------------------------------------------------
 -- per-server settings
 ---------------------------------------------------------------------------------------------------
+for i = 1, 8 do CFG['PATH_' .. i], CFG['PATH_' .. i .. '_PEOPLE'] = '', 0 end
+
 local function unquote(v)
   if type(v) ~= 'string' then return v end
   return (v:gsub('^%s*[\'"]?', ''):gsub('[\'"]?%s*$', ''))
@@ -1426,6 +1434,409 @@ local function drawResults(W, R)   -- R: the kept result (keepResult)
   end
 end
 
+---------------------------------------------------------------------------------------------------
+-- people walking along paths. Where everybody is follows from the server clock alone, so all players see the same.
+---------------------------------------------------------------------------------------------------
+local WK = { paths = {}, pool = {}, list = {}, status = 'no paths', t = 0, frame = 0, edit = false, cur = 1, dirty = false }
+-- walking speed (m/s), length of the walking clip (s), 1/2 = first/second of a pair
+WK.MODELS = { { 1.050, 10.1333 }, { 1.308, 9.8667 }, { 0.695, 12.5333 }, { 0.822, 11.7333 }, { 1.009, 9.6000, 1 }, { 1.009, 9.6000, 2 }, { 0.891, 12.0000, 1 }, { 0.891, 12.0000, 2 }, { 0.695, 12.5333, 1 }, { 0.695, 12.5333, 2 }, { 0.929, 11.2000 }, { 1.373, 8.5333 }, { 1.350, 9.0667 }, { 0.589, 14.6667 }, { 1.222, 9.6000 }, { 0.901, 10.1333 } }
+WK.UNITS = { { 5, 6 }, { 2 }, { 4 }, { 7, 8 }, { 1 }, { 13 }, { 9, 10 }, { 3 }, { 12 }, { 11 }, { 15 }, { 14 }, { 16 } }
+WK.STOP, WK.PACE, WK.MAX = 10, 0.65, 64              -- a stop lasts 10 s; m/s everybody averages, stops included
+
+function WK.parse(text)
+  local pts = {}
+  for part in (tostring(text) .. '|'):gmatch('([^|]*)|') do
+    local x, y, z = part:match('(-?[%d%.]+)[%s,]+(-?[%d%.]+)[%s,]+(-?[%d%.]+)')
+    if x then pts[#pts + 1] = { x = tonumber(x), y = tonumber(y), z = tonumber(z) } end
+  end
+  return pts
+end
+
+function WK.text(path)
+  local out = {}
+  for i, q in ipairs(path.pts) do out[i] = string.format('%.1f %.1f %.1f', q.x, q.y, q.z) end
+  return table.concat(out, ' | ')
+end
+
+-- the same line in even steps of about 0.4 m, smoothed; also returns its length
+function WK.even(G, closed, soft)
+  local total, seg, last = 0, {}, closed and #G or #G - 1
+  for i = 1, last do
+    local p, q = G[i], G[i % #G + 1]
+    seg[i] = math.sqrt((q.x - p.x) ^ 2 + (q.z - p.z) ^ 2)
+    total = total + seg[i]
+  end
+  if total < 1 then return end
+  local n = math.max(8, math.floor(total / 0.4))
+  local out, i, done = {}, 1, 0
+  for k = 0, closed and n - 1 or n do
+    local at = total * k / n
+    while i < last and done + seg[i] < at do done = done + seg[i] i = i + 1 end
+    local p, q, f = G[i], G[i % #G + 1], seg[i] > 1e-6 and math.min(1, (at - done) / seg[i]) or 0
+    out[k + 1] = { x = p.x + (q.x - p.x) * f, y = p.y + (q.y - p.y) * f, z = p.z + (q.z - p.z) * f }
+  end
+  for _ = 1, soft do
+    local N, m = {}, #out
+    for k = 1, m do
+      local p, c, q = out[(k - 2) % m + 1], out[k], out[k % m + 1]
+      if closed or k > 1 and k < m then N[k] = { x = (p.x + 2 * c.x + q.x) / 4, y = c.y, z = (p.z + 2 * c.z + q.z) / 4 } else N[k] = c end
+    end
+    out = N
+  end
+  return out, total
+end
+
+-- the line people really walk: corners rounded, there on the right and back on the other side, one closed loop
+function WK.route(path)
+  local P = path.pts
+  path.line, path.len = nil, 0
+  if #P < 2 then return end
+  local a, b = P[1], P[#P]
+  local ring = #P >= 4 and (a.x - b.x) ^ 2 + (a.z - b.z) ^ 2 < 2.5 * 2.5
+  local L = {}
+  for i = 1, ring and #P - 1 or #P do L[i] = P[i] end
+  for _ = 1, 3 do                                    -- cut the corners
+    local N = {}
+    if not ring then N[1] = L[1] end
+    for i = 1, ring and #L or #L - 1 do
+      local p, q = L[i], L[i % #L + 1]
+      N[#N + 1] = { x = p.x * 0.75 + q.x * 0.25, y = p.y * 0.75 + q.y * 0.25, z = p.z * 0.75 + q.z * 0.25 }
+      N[#N + 1] = { x = p.x * 0.25 + q.x * 0.75, y = p.y * 0.25 + q.y * 0.75, z = p.z * 0.25 + q.z * 0.75 }
+    end
+    if not ring then N[#N + 1] = L[#L] end
+    L = N
+  end
+  -- round the middle line first (corners get a radius of about 2 m), or the inner side would fold at a sharp corner
+  L = WK.even(L, ring, 40)
+  if not L then return end
+  local G = {}
+  if ring then G = L
+  else
+    local W = 1.0                                    -- half the space between the two directions
+    local function dir(i)
+      local p, q = L[math.max(1, i - 1)], L[math.min(#L, i + 1)]
+      local dx, dz = q.x - p.x, q.z - p.z
+      local l = math.max(math.sqrt(dx * dx + dz * dz), 1e-6)
+      return dx / l, dz / l
+    end
+    for i = 1, #L do local dx, dz = dir(i) G[#G + 1] = { x = L[i].x - dz * W, y = L[i].y, z = L[i].z + dx * W } end
+    local ex, ez = dir(#L)
+    for k = 1, 5 do local t = math.pi * k / 6
+      G[#G + 1] = { x = L[#L].x + (-ez * math.cos(t) + ex * math.sin(t)) * W, y = L[#L].y, z = L[#L].z + (ex * math.cos(t) + ez * math.sin(t)) * W } end
+    for i = #L, 1, -1 do local dx, dz = dir(i) G[#G + 1] = { x = L[i].x + dz * W, y = L[i].y, z = L[i].z - dx * W } end
+    ex, ez = dir(1)
+    for k = 1, 5 do local t = math.pi * k / 6
+      G[#G + 1] = { x = L[1].x + (ez * math.cos(t) - ex * math.sin(t)) * W, y = L[1].y, z = L[1].z + (-ex * math.cos(t) - ez * math.sin(t)) * W } end
+  end
+  local R2, total = WK.even(G, true, 8)
+  if not R2 or total < 3 then return end
+  local n = #R2
+  path.line, path.len, path.step = R2, total, total / n
+end
+
+-- a point on the route, s metres along it
+function WK.at(path, s)
+  local L, n = path.line, #path.line
+  local f = (s % path.len) / path.step
+  local i = math.floor(f)
+  f = f - i
+  local p, q = L[i % n + 1], L[(i + 1) % n + 1]
+  for _, g in ipairs({ p, q }) do
+    if not g.ground then
+      local y = U.ground(g.x, g.y + 1, g.z)
+      if y and math.abs(y - g.y) < 3 then g.y = y end
+      g.ground = true
+    end
+  end
+  return p.x + (q.x - p.x) * f, p.y + (q.y - p.y) * f, p.z + (q.z - p.z) * f
+end
+
+-- who walks where. Pairs count as two people.
+function WK.assign()
+  WK.list = {}
+  local used, k = {}, 0                              -- k: everybody gets a turn before anyone appears twice
+  for _, path in ipairs(WK.paths) do
+    WK.route(path)
+    if path.line then
+      -- a stop puts somebody back by up to 6 m, so with 7.5 m between them nobody has to overtake
+      local room = math.max(1, math.floor(path.len / 7.5))
+      local auto = path.people <= 0
+      local want = auto and 24 or path.people
+      local units, have = {}, 0
+      while have < want and have + #WK.list < WK.MAX and #units < (auto and math.min(room, 16) or 40) do
+        local u = WK.UNITS[k % #WK.UNITS + 1]
+        k = k + 1
+        if #u == 1 or want - have >= 2 then units[#units + 1], have = u, have + #u end
+      end
+      for j, u in ipairs(units) do
+        local M = WK.MODELS[u[1]]
+        -- how often the walking clip repeats before a stop, and a small change of speed, so that all average the
+        -- same pace and keep their distance
+        local best, laps, rate = nil, 1, 1
+        for m = 1, 4 do
+          local r = WK.PACE / (M[1] * (m * M[2] + 26 / 30) / (m * M[2] + WK.STOP))
+          if not best or math.abs(math.log(r)) < best then best, laps, rate = math.abs(math.log(r)), m, r end
+        end
+        local shift = (j * 0.618 % 1) * 40
+        for w, m in ipairs(u) do
+          used[m] = (used[m] or 0) + 1
+          WK.list[#WK.list + 1] = { m = m, n = used[m], path = path, v = M[1], clip = M[2], laps = laps, rate = rate,
+            -- everybody is at another moment of their walk, without giving up their place in the line
+            from = (j - 1) / #units * path.len - shift * M[1] * (laps * M[2] + 26 / 30) / (laps * M[2] + WK.STOP), shift = shift, pair = #u == 2 and w or nil,
+            side = #u == 2 and (w == 1 and 0.36 or -0.36) or (#units <= room and (j % 3 - 1) * 0.25 or (j % 3 - 1) * 0.5), look = 0.5, drift = (j * 2.4 + w) % 6.28 }
+        end
+      end
+    end
+  end
+  local walking = #WK.list > 0
+  WK.status = walking and #WK.list .. ' people on ' .. #WK.paths .. ' paths' or 'no paths'
+  if walking and not WK.asked then
+    WK.asked = true
+    web.loadRemoteAssets(CFG.CROWD_URL .. 'walkers_v1.zip', function (err, folder)
+      if not folder or folder == '' then WK.status = 'download failed: ' .. tostring(err) ac.log('MkElite walkers: ' .. WK.status) return end
+      WK.folder = folder
+      ac.log('MkElite walkers: downloaded, ' .. #WK.list .. ' people')
+    end)
+  end
+  for m, L in pairs(WK.pool) do                      -- more loaded than needed now
+    for n, w in ipairs(L) do if n > (used[m] or 0) and w.root then w.root:setVisible(false) w.shown = nil end end
+  end
+end
+
+-- loads one person at a time
+function WK.load(m, n)
+  WK.busy = WK.t
+  local w = { asked = true }
+  WK.pool[m] = WK.pool[m] or {}
+  WK.pool[m][n] = w
+  local root = ac.findNodes('carsRoot:yes'):createBoundingSphereNode('mkelite_walker', 2) or ac.findNodes('dynamicRoot:yes'):createNode('mkelite_walker', false)
+  local file = WK.folder .. '/walker_' .. m
+  root:loadKN5Async(file .. '.kn5', function (err, model)
+    WK.busy = nil
+    if not model then ac.log('MkElite walkers: model failed to load: ' .. tostring(err)) return end
+    w.model, w.walk, w.stop, w.lookFile = model, file .. '_walk.ksanim', file .. '_stop.ksanim', file .. '_look.ksanim'
+    w.lod = { root:findNodes('CROWD_LOD_A'), root:findNodes('CROWD_LOD_B'), root:findNodes('CROWD_LOD_C') }
+    w.hair = root:findNodes('CROWD_HAIR')
+    pcall(function () root:excludeFromCubemap(true) end)
+    model:setAnimation(w.stop, 0, true)              -- read from disk now, not in the middle of a walk
+    model:setAnimation(w.walk, 0, true)
+    root:setVisible(false)
+    w.root = root
+  end)
+end
+
+-- metres walked (at speed 1) t seconds into a stop, and how much the person is standing (0..1)
+function WK.stopping(t)
+  local f, back = t * 30, false
+  if f > 150 then f, back = 300 - f, true end
+  local u = U.clamp((f - 3) / 20, 0, 1)
+  local d = f <= 3 and f or f <= 23 and f - 20 * (u ^ 3 - u ^ 4 / 2) or 13
+  return (back and 26 - d or d) / 30, u * u * (3 - 2 * u)
+end
+
+function WK.update(dt)
+  if #WK.list == 0 then return end
+  WK.t, WK.frame = WK.t + dt, WK.frame + 1
+  if WK.folder and (not WK.busy or WK.t - WK.busy > 20) and WK.t > (WK.next or 0) then
+    for _, q in ipairs(WK.list) do
+      if not (WK.pool[q.m] and WK.pool[q.m][q.n]) then
+        WK.next = WK.t + 0.1
+        WK.load(q.m, q.n)
+        break
+      end
+    end
+  end
+  local now = U.now() / 1000
+  if now <= 0 then now = WK.t end
+  local cam = ac.getSim().cameraPosition
+  local cars = U.humans()
+  for i, q in ipairs(WK.list) do
+    local w = WK.pool[q.m] and WK.pool[q.m][q.n]
+    if w and w.root and q.path.line then
+      -- walk, stop for a while, walk on
+      local T = now * q.rate + q.shift
+      local walkT = q.laps * q.clip
+      local round = walkT + WK.STOP
+      local n, t = math.floor(T / round), T % round
+      local s, clip, pos, stand = q.from + (n * (walkT + 26 / 30)) * q.v, nil, nil, 0
+      if t < walkT then s, clip, pos = s + t * q.v, w.walk, (t % q.clip) / q.clip
+      else
+        local d
+        d, stand = WK.stopping(t - walkT)
+        s, clip, pos = s + (walkT + d) * q.v, w.stop, (t - walkT) / WK.STOP
+      end
+      local x, y, z = WK.at(q.path, s)
+      local ax, _, az = WK.at(q.path, s + 0.45)
+      local bx, _, bz = WK.at(q.path, s - 0.45)
+      local fx, fz = ax - bx, az - bz
+      local l = math.max(math.sqrt(fx * fx + fz * fz), 1e-6)
+      fx, fz = fx / l, fz / l
+      x, z = x - fz * q.side, z + fx * q.side         -- to the right of the line
+      if q.pair and stand > 0 then                    -- a pair that stops turns to each other
+        local a = stand * 0.9 * (q.pair == 1 and 1 or -1)
+        fx, fz = fx * math.cos(a) + fz * math.sin(a), fz * math.cos(a) - fx * math.sin(a)
+      end
+      local dx, dz = cam.x - x, cam.z - z
+      local d2 = dx * dx + dz * dz
+      local lod = d2 < 12 * 12 and 1 or d2 < 35 * 35 and 2 or d2 < 220 * 220 and 3 or 4
+      local fresh = lod ~= w.shown
+      if fresh then
+        w.shown = lod
+        w.root:setVisible(lod < 4)
+        for k = 1, 3 do w.lod[k]:setVisible(k == lod) end
+        w.hair:setVisible(lod < 3)
+      end
+      local every = lod == 4 and 0 or d2 < 45 * 45 and 1 or 2
+      if every > 0 and (fresh or (WK.frame + i) % every == 0) then
+        w.root:setPosition(vec3(x, y, z))
+        w.root:setOrientation(vec3(fx, 0, fz), vec3(0, 1, 0))
+        -- head: at the partner now and then, at a car driving by, else wandering a little
+        local want = 0.5 + 0.09 * math.sin(WK.t * 0.31 + q.drift)
+        if q.pair and math.sin(WK.t * 0.45 + q.drift) > (stand > 0.5 and -0.6 or 0.2) then want = q.pair == 1 and 0.82 or 0.18 end
+        local near = 40 * 40
+        for _, c in ipairs(cars) do
+          local cx, cz = c.position.x - x, c.position.z - z
+          local cd = cx * cx + cz * cz
+          if cd < near and (c.speedKmh or 0) > 15 then
+            near = cd
+            want = 0.5 + U.clamp(math.atan2(cx * fz - cz * fx, cx * fx + cz * fz), -1.2, 1.2) / math.rad(160)
+          end
+        end
+        q.look = U.clamp(q.look + U.clamp((want - q.look) * math.min(1, dt * every * 3), -0.9 * dt * every, 0.9 * dt * every), 0, 1)
+        w.model:setAnimation(clip, pos, true)
+        w.model:setAnimation(w.lookFile, q.look, true)
+      end
+    end
+  end
+end
+
+-- ---- defining paths in the game (test mode, F7 panel)
+function WK.fromIni()
+  local out, key = {}, {}
+  for i = 1, 8 do
+    local pts = WK.parse(CFG['PATH_' .. i])
+    if #pts > 0 then
+      out[#out + 1] = { pts = pts, people = math.floor(tonumber(CFG['PATH_' .. i .. '_PEOPLE']) or 0) }
+      key[#key + 1] = WK.text(out[#out]) .. '#' .. out[#out].people
+    end
+  end
+  return out, table.concat(key, ';')
+end
+
+function WK.start()
+  WK.paths, WK.iniKey = WK.fromIni()
+  if CFG.TEST_MODE ~= 0 then
+    pcall(function ()                                -- unfinished paths from the last session come back
+      WK.store = ac.storage({ draft = '', base = '' }, 'mkelite_srpaths_')
+      if WK.store.draft ~= '' and WK.store.base == WK.iniKey then
+        local list = {}
+        for part in (WK.store.draft .. ';'):gmatch('([^;]*);') do
+          local text, people = part:match('^(.*)#(%d+)$')
+          if text and #list < 8 then list[#list + 1] = { pts = WK.parse(text), people = tonumber(people) } end
+        end
+        if #list > 0 then WK.paths = list end
+      end
+    end)
+  end
+  WK.assign()
+end
+
+function WK.changed()
+  if #WK.paths == 0 then WK.cur = 1 else WK.cur = U.clamp(WK.cur, 1, #WK.paths) end
+  local out = {}
+  for i, path in ipairs(WK.paths) do out[i] = WK.text(path) .. '#' .. path.people end
+  if WK.store then WK.store.base, WK.store.draft = WK.iniKey, table.concat(out, ';') end
+  WK.assign()
+end
+
+function WK.iniText()
+  local out, n = {}, 0
+  for _, path in ipairs(WK.paths) do
+    if #path.pts >= 2 then
+      n = n + 1
+      out[#out + 1] = string.format("STREETRACE_PATH_%d = '%s'", n, WK.text(path))
+      out[#out + 1] = string.format('STREETRACE_PATH_%d_PEOPLE = %d', n, path.people)
+    end
+  end
+  return table.concat(out, '\n'), n
+end
+
+function WK.addPoint(x, y, z)
+  if #WK.paths == 0 then WK.paths[1], WK.cur = { pts = {}, people = 0 }, 1 end
+  local pts = WK.paths[WK.cur].pts
+  if #pts >= 40 then WK.say = '40 points is the most for one path' return end
+  pts[#pts + 1] = { x = x, y = y, z = z }
+  WK.say = #pts == 1 and 'First point set. Click the next one.' or #pts .. ' points. Click near the first point to close a circle.'
+  WK.changed()
+end
+
+-- the road under the mouse
+function WK.pick()
+  local r = render.createMouseRay()
+  local hit = vec3()
+  local ok, d = pcall(function () return r:physics(hit) end)
+  if ok and d and d >= 0 and d < 600 then return hit.x, hit.y, hit.z end
+  if r.dir.y < -0.02 then                             -- no surface there: the height of the race spot
+    local k = (SC.sty - r.pos.y) / r.dir.y
+    if k > 0 and k < 600 then return r.pos.x + r.dir.x * k, SC.sty, r.pos.z + r.dir.z * k end
+  end
+end
+
+function WK.drawPanel()
+  if CFG.TEST_MODE == 0 then return end
+  local x, y, w = 680, 120, 380
+  local grey, green, red = rgbm(0.3, 0.3, 0.3, 0.9), rgbm(0.1, 0.55, 0.15, 0.9), rgbm(0.6, 0.12, 0.1, 0.9)
+  local m = ui.mousePos()
+  if not WK.edit then
+    D.panel(x, y, x + w, y + 86)
+    D.text('Walking people: ' .. WK.status, 15, vec2(x + 12, y + 10), rgbm(1, 1, 1, 1))
+    if D.button(x + 12, y + 38, x + 180, y + 74, 'EDIT PATHS', green) then WK.edit, WK.say = true, 'Click points on the road.' end
+    return
+  end
+  local h = 268
+  D.panel(x, y, x + w, y + h)
+  local path = WK.paths[WK.cur]
+  D.text(string.format('PATH %d of %d', #WK.paths > 0 and WK.cur or 0, #WK.paths), 20, vec2(x + 12, y + 8), rgbm(1, 0.55, 0, 1))
+  D.text(path and string.format('%d points, %.0f m, people: %s', #path.pts, path.len or 0, path.people > 0 and path.people or 'automatic') or 'Click the road to begin', 15, vec2(x + 12, y + 36), rgbm(1, 1, 1, 1))
+  local function b(col, row, label, color) local bx, by = x + 12 + col * 120, y + 64 + row * 42 return D.button(bx, by, bx + 112, by + 36, label, color or grey) end
+  if b(0, 0, 'NEW PATH', green) then
+    if #WK.paths < 8 then WK.paths[#WK.paths + 1] = { pts = {}, people = 0 } WK.cur = #WK.paths WK.say = 'New path: click its first point.' WK.changed()
+    else WK.say = '8 paths is the most' end
+  elseif b(1, 0, '< PATH') and #WK.paths > 0 then WK.cur = (WK.cur - 2) % #WK.paths + 1
+  elseif b(2, 0, 'PATH >') and #WK.paths > 0 then WK.cur = WK.cur % #WK.paths + 1
+  elseif b(0, 1, 'UNDO POINT') and path then path.pts[#path.pts] = nil WK.changed()
+  elseif b(1, 1, 'PEOPLE -') and path then path.people = math.max(0, (path.people > 0 and path.people or 1) - 1) WK.changed()
+  elseif b(2, 1, 'PEOPLE +') and path then path.people = math.min(30, path.people + 1) WK.changed()
+  elseif b(0, 2, 'DELETE PATH', red) and path then table.remove(WK.paths, WK.cur) WK.say = 'Path deleted' WK.changed()
+  elseif b(1, 2, 'AT MY CAR') then
+    local c = ac.getCar(0)
+    if c then WK.addPoint(c.position.x, U.ground(c.position.x, c.position.y, c.position.z) or c.position.y, c.position.z) end
+  elseif b(2, 2, 'DONE') then WK.edit = false
+  elseif D.button(x + 12, y + 192, x + 364, y + 230, 'COPY FOR INI', green) then
+    local text, n = WK.iniText()
+    ac.setClipboardText(text)
+    WK.say = n > 0 and n .. ' path(s) copied. Paste into csp_extra_options.ini.' or 'Nothing to copy: a path needs 2 points'
+  elseif ui.mouseClicked(ui.MouseButton.Left) and not (m.x >= x and m.x <= x + w and m.y >= y and m.y <= y + h) and not (m.x <= 660 and m.y >= 120 and m.y <= 480) then
+    local px, py, pz = WK.pick()
+    if px then WK.addPoint(px, py, pz) else WK.say = 'No road there' end
+  end
+  D.text(WK.say or '', 14, vec2(x + 12, y + 240), rgbm(0.75, 0.75, 0.75, 1))
+end
+
+function WK.drawPaths()
+  if not WK.edit then return end
+  for i, path in ipairs(WK.paths) do
+    local col = i == WK.cur and rgbm(0.1, 1, 0.2, 1) or rgbm(1, 0.55, 0, 1)
+    for k, q in ipairs(path.pts) do
+      LINE.draw(vec3(q.x, q.y, q.z), vec3(q.x, q.y + 1, q.z), col)
+      LINE.draw(vec3(q.x - 0.25, q.y + 0.05, q.z), vec3(q.x + 0.25, q.y + 0.05, q.z), col)
+      LINE.draw(vec3(q.x, q.y + 0.05, q.z - 0.25), vec3(q.x, q.y + 0.05, q.z + 0.25), col)
+      local n = path.pts[k + 1]
+      if n then LINE.draw(vec3(q.x, q.y + 0.08, q.z), vec3(n.x, n.y + 0.08, n.z), col) end
+    end
+  end
+end
+
 -- shown to a driver who rolls up to the race spot
 local function stagingText()
   if not SC.ok then return nil end
@@ -1504,6 +1915,7 @@ local function drawSetupPanel()
     'Race spot: ' .. (SC.ok and string.format('%.1f, %.1f, %.1f  heading %.1f', SC.cx, SC.cy, SC.cz, CFG.HEADING) or 'NOT SET'),
     'Starter: ' .. ST.status,
     'Crowd: ' .. CW.status,
+    'Walking people: ' .. WK.status,
     CFG.TEST_MODE ~= 0 and 'TEST MODE: F8 = solo race' or 'Test mode off',
     'Y = send a race request (or accept one)',
     'State: ' .. R.state .. '   players: ' .. tostring(R.humanCount or 0) .. '   host: ' .. U.nameOf(R.host or -1),
@@ -1569,6 +1981,7 @@ local function updateKeys()
 end
 
 guard('crowd start', CW.start)
+guard('walkers start', WK.start)
 
 function script.update(dt)
   R.clock = R.clock + (dt or 0)
@@ -1583,18 +1996,23 @@ function script.update(dt)
   guard('state', updateState)
   guard('starter', updateStarter)
   guard('crowd', CW.update, dt or 0)
+  guard('walkers', WK.update, dt or 0)
   guard('messages', OUT.update)
 end
 
 function script.draw3D()
   if SC.ok and not ST.node then guard('stick figure', drawStickFigure) end
   if SC.ok then guard('boxes', drawBoxes) end
+  if SETUP.open then guard('paths', WK.drawPaths) end
   if SETUP.open and SC.ok then guard('setup preview', drawSetupPreview) end
 end
 
 function script.drawUI()
   local W = ui.windowSize().x
-  if SETUP.open then guard('setup panel', drawSetupPanel) end
+  if SETUP.open then
+    guard('setup panel', drawSetupPanel)
+    guard('path editor', WK.drawPanel)
+  end
   if R.state == 'OPEN' and not R.dismissed then guard('offer', drawOffer, W)
   elseif R.state == 'RACE' and ME.racing then guard('tree', drawTree, W)
   elseif R.last and R.clock < R.last.untilClock then guard('results', drawResults, W, R.last)
@@ -1603,4 +2021,4 @@ function script.drawUI()
 end
 
 -- for the offline test harness only
-STREETRACE_TEST = { R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ, STG = STG, OUT = OUT, CW = CW }
+STREETRACE_TEST = { R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ, STG = STG, OUT = OUT, CW = CW, WK = WK }
