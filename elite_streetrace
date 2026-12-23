@@ -55,7 +55,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-23.7'
+local BUILD = '2026-12-23.9'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -92,6 +92,8 @@ local CFG = {
   CROWD_AMOUNT = 1,          -- how many people: 1 = all, 0.5 = half
   CROWD_SHIFT_M = 0,         -- moves both sides away from the cars (+) or closer (-)
   CROWD_REACT = 2,           -- 2 = people run from cars and are thrown when hit, 1 = they only run, 0 = neither
+  CROWD_RUSH_S = 3,          -- after the launch people run onto the road, film the cars this long and go back (0 = off)
+  CROWD_SOUNDS = 1,          -- volume of the sounds when people are hit (0 = off); files: folder streetracesfx on GitHub
   CROWD_NIGHT_FROM = 17.5,   -- phone flashlights are on from this hour...
   CROWD_NIGHT_TO = 7,        -- ...to this hour
   CROWD_FLASH = 40,          -- how bright the phone flashlights are
@@ -237,7 +239,7 @@ buildScene()
 ---------------------------------------------------------------------------------------------------
 -- shared race state (every player runs the same logic on the same messages)
 ---------------------------------------------------------------------------------------------------
-local K_OPEN, K_ACCEPT, K_CALL, K_RESULT, K_HELLO, K_START, K_CANCEL, K_STAGED, K_DECLINE, K_HIT = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+local K_OPEN, K_ACCEPT, K_CALL, K_RESULT, K_HELLO, K_START, K_CANCEL, K_STAGED, K_DECLINE = 1, 2, 3, 4, 5, 6, 7, 8, 9
 local HELLO_EVERY_S, HELLO_LOST_S = 10, 25   -- players running this script say hello; AI cars and players without CSP never do
 local F_FOUL, F_DNF, F_LAUNCHED = 1, 2, 4
 
@@ -274,8 +276,9 @@ local send   -- set below
 -- Outgoing messages. A standard AC server drops anything sent within 200 ms of the previous message, so they
 -- leave one at a time with a gap, and the important ones are repeated (receivers ignore repeats).
 local OUT = { list = {}, last = -1e9, GAP_S = 0.3 }
+local SFX = { t = 0 }
 -- people who dodge cars or are hit by them: everything about it is further down
-local PED = { list = {}, by = {}, cars = {}, heat = {}, tell = {}, lastHit = {}, said = {}, awake = 0, hits = 0, t = 0, frameNo = 0, hit = vec3(), normal = vec3() }
+local PED = { list = {}, by = {}, cars = {}, heat = {}, tell = {}, lastHit = {}, said = {}, panic = {}, awake = 0, hits = 0, movers = 0, t = 0, frameNo = 0, hit = vec3(), normal = vec3() }
 
 function OUT.post(m, repeats, gap)
   for i = 0, repeats or 0 do OUT.list[#OUT.list + 1] = { at = R.clock + i * (gap or 1.3), m = m } end
@@ -298,7 +301,8 @@ function OUT.update()
   end
   if not best then return end
   OUT.last = R.clock
-  if send(OUT.list[best].m) ~= false then table.remove(OUT.list, best) end   -- refused: goes again next time
+  local o = OUT.list[best]
+  if (o.via or send)(o.m) ~= false then table.remove(OUT.list, best) end   -- refused: goes again next time
 end
 
 local function notice(text, good)
@@ -411,7 +415,6 @@ local function onMessage(sender, m)
   local k = m.kind
   R.seen[from] = R.clock
   if k == K_HELLO then return
-  elseif k == K_HIT then PED.onHit(from, m)
   elseif k == K_OPEN then
     if m.offer == R.closedOffer or U.now() > m.t then return end
     local asked = m.flags == 1                       -- a player's own request, not the automatic offer
@@ -1225,6 +1228,7 @@ function CW.update(dt)
         if b.cheer then b.model:setAnimation(b.react[b.cheer], U.clamp((b.phase - (b.cheer - 1) * 0.5) * 2, 0, 1), true)
         else b.model:setAnimation(b.idle, b.phase, true) end
         b.model:setAnimation(b.lookFile, b.look, true)
+        b.ran = true
       end
     end
   end
@@ -1854,6 +1858,124 @@ function WK.drawPaths()
 end
 
 ---------------------------------------------------------------------------------------------------
+-- sounds of events, straight from a folder on GitHub: whatever audio file lies in it is used, subfolders are not.
+-- The folder is looked at when the script starts and every ten minutes after that.
+---------------------------------------------------------------------------------------------------
+SFX.REPO, SFX.BRANCH = 'mkelitex/elitehub', 'main'
+SFX.TYPES = { mp3 = true, wav = true, m4a = true, aac = true, wma = true, flac = true, ogg = true }
+SFX.TRACKS, SFX.EVERY_S = 3, 0.3                     -- sounds at the same time; time from one start to the next
+SFX.NEAR_M, SFX.FAR_M = 25, 180                      -- full volume up to here, silent from there
+SFX.sets = { hit = { folder = 'streetracesfx', files = {}, tracks = {}, wanted = -1, last = -1 } }
+
+function SFX.known(set, names)                       -- names: list of { name, url }
+  local seen, added = {}, 0
+  for _, n in ipairs(names) do
+    local ext = n[1]:match('%.(%w+)$')
+    if ext and SFX.TYPES[ext:lower()] then
+      seen[n[1]] = true
+      local have = false
+      for _, f in ipairs(set.files) do if f.name == n[1] then have = true end end
+      if not have then set.files[#set.files + 1], added = { name = n[1], url = n[2], players = {} }, added + 1 end
+    end
+  end
+  for i = #set.files, 1, -1 do if not seen[set.files[i].name] then table.remove(set.files, i) end end   -- taken out of the folder
+  if added > 0 then ac.log('MkElite sounds: ' .. #set.files .. ' files in ' .. set.folder) end
+end
+function SFX.raw(set, name)
+  return 'https://raw.githubusercontent.com/' .. SFX.REPO .. '/' .. SFX.BRANCH .. '/' .. set.folder .. '/'
+    .. name:gsub('[^%w%-%._~]', function (c) return string.format('%%%02X', c:byte()) end)
+end
+function SFX.look(set)
+  web.get('https://api.github.com/repos/' .. SFX.REPO .. '/contents/' .. set.folder .. '?ref=' .. SFX.BRANCH, { ['User-Agent'] = 'MkElite' }, function (err, r)
+    local names = {}
+    if not err and r and r.status == 200 then
+      local ok, data = pcall(JSON.parse, r.body)
+      if ok and type(data) == 'table' then
+        for _, e in ipairs(data) do if e.type == 'file' then names[#names + 1] = { e.name, SFX.raw(set, e.name) } end end
+        SFX.known(set, names)
+        return
+      end
+    end
+    -- GitHub answers only so many of these questions per hour: the normal web page has the list too
+    web.get('https://github.com/' .. SFX.REPO .. '/tree/' .. SFX.BRANCH .. '/' .. set.folder, function (err2, r2)
+      if not err2 and r2 and r2.status == 200 then
+        for name in r2.body:gmatch('"path":"' .. set.folder .. '/([^"/]+)","contentType":"file"') do names[#names + 1] = { name, SFX.raw(set, name) } end
+      end
+      if #names > 0 then SFX.known(set, names)
+      elseif not SFX.failed then
+        SFX.failed = true
+        ac.log('MkElite sounds: list of ' .. set.folder .. ' not available: ' .. tostring(err or r and r.status) .. ' / ' .. tostring(err2 or r2 and r2.status))
+      end
+    end)
+  end)
+end
+
+function SFX.player(f)                               -- one that isn't playing; a second copy only if there are few files
+  for _, p in ipairs(f.players) do if (p.till or -1) <= SFX.t then return p end end
+  local pl = ui.MediaPlayer(f.url)
+  pl:setAutoPlay(false)
+  pl:setLooping(false)
+  local p = { pl = pl }
+  f.players[#f.players + 1] = p
+  return p
+end
+
+-- something happened at x, y, z; louder if it is close
+function SFX.hit(x, y, z)
+  local set, cam = SFX.sets.hit, ac.getSim().cameraPosition
+  local d = cam and math.sqrt((cam.x - x) ^ 2 + (cam.y - y) ^ 2 + (cam.z - z) ^ 2) or 0
+  local v = U.clamp((SFX.FAR_M - d) / (SFX.FAR_M - SFX.NEAR_M), 0, 1)
+  if v <= 0 then return end
+  set.volume = SFX.t <= set.wanted and math.max(set.volume or 0, v * v) or v * v
+  set.wanted = SFX.t + 0.1
+end
+
+function SFX.update(dt)
+  SFX.t = SFX.t + dt
+  if CFG.CROWD_SOUNDS <= 0 or CFG.CROWD_REACT < 2 then return end
+  for _, set in pairs(SFX.sets) do
+    if SFX.t >= (set.lookAt or 0) then
+      set.lookAt = SFX.t + 600
+      SFX.look(set)
+    end
+    -- files are fetched one by one beforehand, so the first hit already has its sound
+    if SFX.t >= (set.loadAt or 0) then
+      set.loadAt = SFX.t + 0.4
+      local copies = math.ceil(SFX.TRACKS / math.max(#set.files, 1))
+      for _, f in ipairs(set.files) do
+        if #f.players < copies then
+          local pl = ui.MediaPlayer(f.url)
+          pl:setAutoPlay(false)
+          pl:setLooping(false)
+          f.players[#f.players + 1] = { pl = pl }
+          break
+        end
+      end
+    end
+    for i = #set.tracks, 1, -1 do if set.tracks[i].till <= SFX.t then table.remove(set.tracks, i) end end
+    if SFX.t <= set.wanted and SFX.t - set.last >= SFX.EVERY_S - 1e-4 and #set.tracks < SFX.TRACKS and #set.files > 0 then
+      -- any file, but not the one before and none that is still playing, as far as there are others
+      local best, score = nil, -1
+      for _, f in ipairs(set.files) do
+        local s = math.random()
+        if f ~= set.before then s = s + 1 end
+        local busy = false
+        for _, p in ipairs(f.players) do if (p.till or -1) > SFX.t then busy = true end end
+        if not busy then s = s + 2 end
+        if s > score then best, score = f, s end
+      end
+      local p = SFX.player(best)
+      p.pl:setVolume(U.clamp(CFG.CROWD_SOUNDS * set.volume, 0, 1))
+      p.pl:setCurrentTime(0)
+      p.pl:play()
+      local long = p.pl:duration()
+      p.till = SFX.t + (type(long) == 'number' and long > 0.05 and long < 600 and long or 1.5)
+      set.tracks[#set.tracks + 1], set.last, set.before = p, SFX.t, best
+    end
+  end
+end
+
+---------------------------------------------------------------------------------------------------
 -- people react to cars. Somebody in the way of a car runs clear of it and walks back afterwards. Somebody who
 -- is hit becomes a jointed body that the car throws; it lies there for a while, gets up and walks back.
 -- Dodging is worked out on every PC by itself. A hit is decided by the driver's own game and sent to the others.
@@ -1885,7 +2007,9 @@ PED.APART = { 1,3,-0.85, 1,4,-0.85, 1,9,-0.88, 1,10,-0.88, 3,7,0.22, 4,8,0.22, 9
   3,11,0.34, 4,12,0.34, 5,9,0.17, 6,10,0.17, 7,9,0.14, 8,10,0.14, 7,2,0.18, 8,2,0.18, 7,10,0.14, 8,9,0.14, 5,2,0.2, 6,2,0.2 }
 PED.LIMBS = { { 'H', 'C', 2, 1 }, { 'LU', 'C', 3, 5 }, { 'LF', 'LU', 5, 7 }, { 'RU', 'C', 4, 6 }, { 'RF', 'RU', 6, 8 },
   { 'LT', 'P', 9, 11 }, { 'LC', 'LT', 11, 13 }, { 'RT', 'P', 10, 12 }, { 'RC', 'RT', 12, 14 } }
-PED.STEP, PED.MAX_AWAKE, PED.MAX_ACTORS = 1 / 180, 16, 60
+PED.STEP, PED.LIGHT_STEP = 1 / 180, 1 / 60
+PED.FULL = 16                                        -- this many of the latest hits get the finest physics, all others a cheaper one
+PED.MAX_MOVERS = 300                                 -- people dodging at once; being hit has no limit
 PED.HIT_KMH = 12
 
 for v, text in pairs(PED.RUNS) do                    -- 'run step, run speed, walk step, seconds to stand up' of 12 people
@@ -2008,7 +2132,7 @@ function PED.setFrame(a)
 end
 -- after a change of animation the old pose fades into the new one
 function PED.fadeFrom(a, time)
-  if PED.bones(a) then a.from, a.fade, a.fadeT = PED.read(a), 0, time end
+  if not a.distant and PED.bones(a) then a.from, a.fade, a.fadeT = PED.read(a), 0, time end
 end
 function PED.fadeStep(a, dt)
   if not a.from then return end
@@ -2046,7 +2170,6 @@ end
 -- ---- the thrown body
 function PED.knock(a, vx, vz, thrown)                -- thrown: the car isn't there to do it (hit seen by another player's game)
   if a.state == 'down' or not PED.bones(a) then return false end
-  if PED.awake >= PED.MAX_AWAKE then return false end
   local L, W, X = PED.read(a), {}, {}
   local F = PED.frame(a)
   for i, n in ipairs(PED.NODES) do                   -- where every joint is in the world
@@ -2056,7 +2179,7 @@ function PED.knock(a, vx, vz, thrown)                -- thrown: the car isn't th
     local x, y, z = M3.v(l[10], l[11], l[12], PR)
     W[i], X[i] = M3.mul(l, PR), { px + x, py + y, pz + z }
   end
-  local B = { L = L, W = W, p = {}, rest = {}, apart = {}, D = {}, dir = {}, t = 0, still = 0, left = 0, ground = a.y }
+  local B = { S = PED.STEP, no = PED.hits, L = L, W = W, p = {}, rest = {}, apart = {}, D = {}, dir = {}, t = 0, still = 0, left = 0, ground = a.y }
   local seed = (a.id * 0.618) % 1
   for i, d in ipairs(PED.PTS) do
     local x, y, z = X[d[1]][1], X[d[1]][2], X[d[1]][3]
@@ -2090,6 +2213,7 @@ function PED.knock(a, vx, vz, thrown)                -- thrown: the car isn't th
     local p, q = B.p[l[3]], B.p[l[4]]
     B.dir[l[1]] = { M3.unit(q[1] - p[1], q[2] - p[2], q[3] - p[3]) }
   end
+  if a.rush then RUSH.back(a) a.rush = nil end
   a.body, a.state, a.from, a.clip, a.lie = B, 'down', nil, nil, 4 + 4 * seed
   PED.awake = PED.awake + 1
   PED.hits = PED.hits + 1
@@ -2104,7 +2228,7 @@ function PED.trunk(B)                                -- axes of the hips and of 
 end
 
 -- a point inside a car is pushed out through the side it came in by, and takes over the car's speed there
-function PED.touchCar(p, c, back)
+function PED.touchCar(p, c, back, S)
   local r = p[8]
   local cx, cy, cz = c.x - c.vx * back, c.y - c.vy * back, c.z - c.vz * back
   local x, y, z = p[1] - cx, p[2] - cy, p[3] - cz
@@ -2116,7 +2240,7 @@ function PED.touchCar(p, c, back)
   local top = c.h * (k > 0.92 and 0.50 or k > 0.35 and 0.50 + (0.92 - k) * 0.28 or k > 0.02 and 0.66 + (0.35 - k) * 1.03 or k > -0.55 and 1 or 1 + (k + 0.55) * 0.6)
   if h > top + r or h < 0.10 - r then return end
   -- where it was a moment ago, seen from the car
-  local ox, oy, oz = p[4] - cx + c.vx * PED.STEP, p[5] - cy + c.vy * PED.STEP, p[6] - cz + c.vz * PED.STEP
+  local ox, oy, oz = p[4] - cx + c.vx * S, p[5] - cy + c.vy * S, p[6] - cz + c.vz * S
   local os, of = ox * c.sx + oy * c.sy + oz * c.sz, ox * c.lx + oy * c.ly + oz * c.lz
   local oh = ox * c.ux + oy * c.uy + oz * c.uz
   local nx, ny, nz, depth
@@ -2138,7 +2262,6 @@ function PED.touchCar(p, c, back)
     end
   end
   if depth <= 0 then return end
-  local S = PED.STEP
   local vx, vy, vz = (p[1] - p[4]) / S - c.vx, (p[2] - p[5]) / S - c.vy, (p[3] - p[6]) / S - c.vz
   local vn = vx * nx + vy * ny + vz * nz
   p[1], p[2], p[3] = p[1] + nx * depth, p[2] + ny * depth, p[3] + nz * depth
@@ -2154,7 +2277,16 @@ end
 
 function PED.simulate(a, dt)
   local B = a.body
-  local p, S = B.p, PED.STEP
+  local p = B.p
+  -- older hits and bodies far from the camera are worked out in bigger steps
+  local light = B.no <= PED.hits - PED.FULL or B.t > 1 and B.far
+  local want = light and PED.LIGHT_STEP or PED.STEP
+  if B.S ~= want then                                -- same speed, other step
+    local k = want / B.S
+    for i = 1, 14 do local q = p[i] q[4], q[5], q[6] = q[1] - (q[1] - q[4]) * k, q[2] - (q[2] - q[5]) * k, q[3] - (q[3] - q[6]) * k end
+    B.S = want
+  end
+  local S, rounds = B.S, light and 4 or 5
   local mx, my, mz = (p[9][1] + p[10][1]) / 2, (p[9][2] + p[10][2]) / 2, (p[9][3] + p[10][3]) / 2
   -- the road under the body, and walls in its way
   if not B.asked or (mx - B.asked[1]) ^ 2 + (mz - B.asked[2]) ^ 2 > 0.3 then
@@ -2184,14 +2316,14 @@ function PED.simulate(a, dt)
       local q = p[i]
       local x, y, z = q[1] - q[4], q[2] - q[5], q[3] - q[6]
       local l = math.sqrt(x * x + y * y + z * z)
-      local k = l > 45 * S and 45 * S / l or 0.9992
+      local k = l > 45 * S and 45 * S / l or 1 - 0.144 * S
       q[4], q[5], q[6] = q[1], q[2], q[3]
       q[1], q[2], q[3] = q[1] + x * k, q[2] + y * k - 9.81 * S * S, q[3] + z * k
     end
     for _, c in ipairs(cars) do
-      for i = 1, 14 do if PED.touchCar(p[i], c, B.left) then touched = true end end
+      for i = 1, 14 do if PED.touchCar(p[i], c, B.left, S) then touched = true end end
     end
-    for _ = 1, 5 do
+    for _ = 1, rounds do
       for k = 1, #PED.STICKS, 2 do
         local q, r = p[PED.STICKS[k]], p[PED.STICKS[k + 1]]
         local x, y, z = r[1] - q[1], r[2] - q[2], r[3] - q[3]
@@ -2253,7 +2385,7 @@ function PED.simulate(a, dt)
     local ax, ay, az, m = 0, 0, 0, 0
     for i = 1, 14 do local q = p[i] local w = 1 / q[7] ax, ay, az, m = ax + (q[1] - q[4]) * w, ay + (q[2] - q[5]) * w, az + (q[3] - q[6]) * w, m + w end
     ax, ay, az = ax / m, ay / m, az / m
-    local k = my - G < 0.35 and 0.022 or 0.004
+    local k = (my - G < 0.35 and 0.022 or 0.004) * S / PED.STEP
     for i = 1, 14 do
       local q = p[i]
       q[4], q[5], q[6] = q[4] + (q[1] - q[4] - ax) * k, q[5] + (q[2] - q[5] - ay) * k, q[6] + (q[3] - q[6] - az) * k
@@ -2272,6 +2404,12 @@ end
 -- turns the mass points back into joint angles
 function PED.shape(a)
   local B = a.body
+  if B.awake == false and B.out then                 -- lies still: only put back what the block's animation has changed
+    if a.b and a.b.ran then
+      for i, o in ipairs(B.out) do PED.put(a.raw[i], o[1], o[2], o[3], o[4]) end
+    end
+    return
+  end
   local p, D, Dn = B.p, B.D, {}
   local P, C = PED.trunk(B)
   Dn.P, Dn.C = M3.mul(B.P0, P), M3.mul(B.C0, C)
@@ -2292,20 +2430,24 @@ function PED.shape(a)
   a.x, a.y, a.z = mx + ox, B.ground, mz + oz
   local py = my + oy
   PED.setFrame(a)
-  local L, W, F = B.L, {}, PED.frame(a)
+  local L, W, F, out = B.L, {}, PED.frame(a), {}
   for i, n in ipairs(PED.NODES) do
     if i == 1 then
       W[1] = M3.mul(L[1], F)                         -- stays as it was at the hit
       PED.put(a.raw[1], L[1], L[1][10], L[1][11], L[1][12])
+      out[1] = { L[1], L[1][10], L[1][11], L[1][12] }
       B.base = { M3.v(L[1][10], L[1][11], L[1][12], F) }
     else
       W[i] = M3.mul(B.W[i], Dn[n[3]])
       local I = M3.inv(W[n[2]])
       local r = M3.mul(W[i], I)
-      if i == 2 then PED.put(a.raw[2], r, M3.v(-B.base[1], py - a.y - B.base[2], -B.base[3], I))
-      else PED.put(a.raw[i], r, L[i][10], L[i][11], L[i][12]) end
+      local x, y, z = L[i][10], L[i][11], L[i][12]
+      if i == 2 then x, y, z = M3.v(-B.base[1], py - a.y - B.base[2], -B.base[3], I) end
+      PED.put(a.raw[i], r, x, y, z)
+      out[i] = { r, x, y, z }
     end
   end
+  B.out = out
 end
 
 function PED.floor(x, y, z)
@@ -2366,6 +2508,7 @@ function PED.scan()
       e.wide, e.long = e.hw * (1 - turn) + e.hl * turn, e.hl * (1 - turn) + e.hw * turn
       -- hits by a player who runs this script are reported by his own game, which knows best where he is
       e.mine = i == 0
+      e.panic = (PED.panic[c.sessionID] or -1) > PED.t      -- just hit somebody: people further off run too
       e.told = i > 0 and R.seen[c.sessionID] ~= nil and R.clock - R.seen[c.sessionID] < HELLO_LOST_S
       n = n + 1
       L[n] = e
@@ -2394,10 +2537,13 @@ function PED.person(b, i)                            -- a person of a standing b
   return s
 end
 
-function PED.wake(id)                                -- somebody stops following the standard programme
+function PED.wake(id, hit)                              -- somebody stops following the standard programme
   local a = PED.by[id]
   if a then return a end
-  if #PED.list >= PED.MAX_ACTORS then return nil end
+  if not hit then
+    if PED.movers >= PED.MAX_MOVERS then return nil end
+    PED.movers = PED.movers + 1
+  end
   if id >= 20000 then
     local q = WK.list[id - 20000]
     local w = q and WK.pool[q.m] and WK.pool[q.m][q.n]
@@ -2417,8 +2563,12 @@ function PED.wake(id)                                -- somebody stops following
   end
   a.id, a.state, a.born = id, 'move', PED.t
   local r = (id * 0.7548 + PED.t * 0.37) % 1         -- some are quick, some freeze for a moment
-  a.late = 0.15 + 0.45 * r + (r > 0.88 and 0.7 or 0)
+  a.late = 0.08 + 0.32 * r + (r > 0.94 and 0.5 or 0)
   a.top = U.clamp(a.data.speed, 3.3, 5.2)
+  if a.b then                                        -- packed in a crowd: sees it later, can't sprint, one in five freezes
+    a.late = 0.25 + 0.55 * r + (r > 0.8 and 0.7 or 0)
+    a.top = 1.9 + 1.5 * ((id * 0.382) % 1)
+  end
   PED.list[#PED.list + 1], PED.by[id] = a, a
   return a
 end
@@ -2432,7 +2582,7 @@ function PED.sleep(a)
     a.q.offX, a.q.offZ = a.x - a.home.x, a.z - a.home.z
     a.w.shown = nil
   else
-    local h = a.home
+    local h = a.base or a.home
     a.x, a.y, a.z, a.fx, a.fz = h.x, h.y, h.z, h.fx, h.fz
     PED.setFrame(a)
     a.b.acts = a.b.acts - 1
@@ -2465,13 +2615,13 @@ function PED.wish(a)
   local x, z, scared = h.x, h.z, false
   for _, c in ipairs(PED.cars) do
     local ahead, side = PED.seen(c, h.x, h.z)
-    local crowd = a.b ~= nil
+    local crowd = a.b ~= nil and a.rush ~= 'go'
     local reach = c.long + (c.v > 1.5 and math.max(1.2, c.v * (crowd and 1.4 or 2.2)) or 1.3)
     local hot = not crowd or (c.hot and c.hot > PED.t and ahead > c.hotFrom - 2 and ahead < c.hotTo + 2)
     if hot and ahead > -c.long - 0.8 and ahead < reach then
       local need = c.wide + (crowd and 0.6 or 0.75) + math.min(c.v, 20) * 0.02
       local o = math.abs(side)
-      local L = crowd and need + 2.6 or need
+      local L = crowd and need + 2.6 + (c.panic and 2.5 or 0) or need
       if o < L then
         a.go = a.go or {}
         local g = a.go[c.sid]                        -- keeps to the side it chose
@@ -2534,7 +2684,7 @@ function PED.watch()
     if to > -1e8 then old = { t = PED.t + 0.35, from = from, to = to } PED.heat[c.sid] = old end
     if old and old.t > PED.t then
       c.hot, c.hotFrom, c.hotTo = old.t, old.from, old.to
-      local L = c.wide + 3.2 + math.min(c.v, 20) * 0.02
+      local L = c.wide + 3.2 + math.min(c.v, 20) * 0.02 + (c.panic and 2.5 or 0)
       local who = {}
       for _, k in ipairs(near) do
         for i = 0, 11 do
@@ -2547,7 +2697,7 @@ function PED.watch()
         end
       end
       table.sort(who, function (p, q) return p[2] < q[2] end)
-      for n = 1, math.min(#who, 12) do PED.wake(who[n][1]) end    -- a dozen per frame, the closest first
+      for n = 1, math.min(#who, 24) do PED.wake(who[n][1]) end    -- the closest first
     end
   end
 end
@@ -2563,9 +2713,11 @@ function PED.collide(dt)
         local vf, vs = c.vx * c.lx + c.vz * c.lz, c.vx * c.sx + c.vz * c.sz
         if f < c.hl + 0.16 + math.max(vf, 0) * dt * 1.2 and f > -c.hl - 0.16 + math.min(vf, 0) * dt * 1.2
           and s < c.hw + 0.16 + math.max(vs, 0) * dt * 1.2 and s > -c.hw - 0.16 + math.min(vs, 0) * dt * 1.2 and math.abs(c.y - y) < 1.6 then
-          local a = PED.wake(id)
-          if a and a.state ~= 'down' and PED.knock(a, c.vx, c.vz, false) and c.mine then
-            PED.tell[#PED.tell + 1] = { id, c.vx, c.vz }
+          local a = PED.wake(id, true)
+          if a and a.state ~= 'down' and PED.knock(a, c.vx, c.vz, false) then
+            PED.panic[c.sid] = PED.t + 1.2
+            SFX.hit(x, y, z)
+            if c.mine then PED.tell[#PED.tell + 1] = { id, c.vx, c.vz } end
           end
         end
         return m
@@ -2591,31 +2743,68 @@ function PED.collide(dt)
   end
 end
 
--- hits go out in groups of six, and only while no race message is waiting
+-- Hits go out in groups of up to 40, two people per number. Race messages always go first.
+PED.PER_MESSAGE = 40
+do
+  local layout = { ac.StructItem.key('mkeliteStreetHitV1'), n = ac.StructItem.byte(), t = ac.StructItem.double(), vx = ac.StructItem.float(), vz = ac.StructItem.float() }
+  for i = 1, PED.PER_MESSAGE / 2 do layout['i' .. i] = ac.StructItem.int32() end
+  PED.sendHits = ac.OnlineEvent(layout, function (sender, m)
+    if not sender or PED.broken then return end
+    local ok, err = pcall(PED.onHit, sender.sessionID, m)
+    if not ok then PED.say('hit message failed: ' .. tostring(err)) end
+  end)
+end
 function PED.report()
-  if #PED.tell == 0 or #OUT.list > 0 or PED.t - (PED.told or -1) < 0.3 then return end
+  if #PED.tell == 0 or PED.t - (PED.told or -1) < 0.65 then return end
+  for _, o in ipairs(OUT.list) do if not o.via and o.at < R.clock + 0.5 then return end end
   PED.told = PED.t
-  local ids, vx, vz = {}, 0, 0
-  while #PED.tell > 0 and #ids < 6 do
+  local m, n = { t = U.now(), vx = 0, vz = 0 }, 0
+  while #PED.tell > 0 and n < PED.PER_MESSAGE do
     local e = table.remove(PED.tell, 1)
-    ids[#ids + 1], vx, vz = e[1], vx + e[2], vz + e[3]
+    local key = 'i' .. (math.floor(n / 2) + 1)
+    m[key] = (m[key] or 0) + (n % 2 == 0 and e[1] or e[1] * 32768)
+    n, m.vx, m.vz = n + 1, m.vx + e[2], m.vz + e[3]
   end
-  local n = #ids
-  local function two(i) return (ids[i] or 0) + (ids[i + 1] or 0) * 32768 end
-  OUT.post({ kind = K_HIT, flags = n, offer = two(1), a = two(3), b = two(5), t = U.now(), rt = vx / n, et = vz / n }, 1, 0.7)
+  m.n, m.vx, m.vz = n, m.vx / n, m.vz / n
+  for i = 0, 1 do OUT.list[#OUT.list + 1] = { at = R.clock + i * 0.7, m = m, via = PED.sendHits } end
 end
 function PED.onHit(from, m)
   if from == U.mySid() or not PED.on() or CFG.CROWD_REACT < 2 or math.abs(U.now() - m.t) > 4000 then return end
   if m.t == PED.lastHit[from] then return end        -- the same message again
   PED.lastHit[from] = m.t
-  local ids = {}
-  for _, w in ipairs({ m.offer, m.a, m.b }) do ids[#ids + 1] = w % 32768 ids[#ids + 1] = math.floor(w / 32768) end
-  local v = math.sqrt(m.rt * m.rt + m.et * m.et)
+  local v = math.sqrt(m.vx * m.vx + m.vz * m.vz)
   local k = v > 70 and 70 / v or 1
-  for i = 1, math.min(m.flags, 6) do
-    local a = PED.wake(ids[i])
-    if a then PED.knock(a, m.rt * k, m.et * k, true) end
+  for i = 0, math.min(m.n, PED.PER_MESSAGE) - 1 do
+    local w = m['i' .. (math.floor(i / 2) + 1)]
+    local a = PED.wake(i % 2 == 0 and w % 32768 or math.floor(w / 32768), true)
+    if a and PED.knock(a, m.vx * k, m.vz * k, true) then SFX.hit(a.x, a.y, a.z) end
   end
+  PED.panic[from] = PED.t + 1.2
+end
+
+-- The game stops for a moment when it opens an animation file for the first time. So they are all opened once,
+-- one per frame, before anybody needs them. The person is put back in the same frame.
+function PED.warm()
+  if not PED.on() or PED.warmed then return end
+  PED.warmAt = (PED.warmAt or -1) + 1
+  local n = PED.warmAt
+  if n < 216 then
+    local v, i, clip = ('abcdef'):sub(math.floor(n / 36) + 1, math.floor(n / 36) + 1), math.floor(n / 3) % 12, ({ 'run', 'walk', 'up' })[n % 3 + 1]
+    for _, b in ipairs(CW.blocks) do
+      if b.v == v and b.model and (b.acts or 0) == 0 then
+        b.model:setAnimation(PED.folder .. '/crowd_' .. v .. i .. '_' .. clip .. '.ksanim', 0, true)
+        b.shown = nil                                -- has its own animation set again right away
+        break
+      end
+    end
+  elseif n < 248 then
+    local m = math.floor((n - 216) / 2) + 1
+    local w = WK.pool[m] and WK.pool[m][1]
+    if w and w.model then
+      w.model:setAnimation(PED.folder .. '/walker_' .. m .. '_' .. ((n - 216) % 2 == 0 and 'run' or 'up') .. '.ksanim', 0, true)
+      w.shown = nil
+    end
+  else PED.warmed = true end
 end
 
 function PED.on() return CFG.CROWD_REACT > 0 and PED.folder ~= nil and not PED.broken end
@@ -2632,10 +2821,188 @@ function PED.play(a, clip, pos)                      -- run, up: from the extra 
   if a.q then a.model:setAnimation(a.w.lookFile, 0.5, true) end
 end
 
+---------------------------------------------------------------------------------------------------
+-- right after the launch: people from the front rows run into the middle of the road behind the cars, film them for a
+-- few seconds and go back. The staging boxes and everything behind them stay free for the next cars.
+---------------------------------------------------------------------------------------------------
+local RUSH = { FILM = { a = 'F-----F-FFF-', b = '-F-----F-FFF', c = 'F-F-----F-FF', d = 'FF-F-----F-F', e = 'FFF-F-----F-', f = '-FFF-F-----F' },
+  FROM_M = 4.7, TO_M = 13.5, WIDE_M = 2.9,           -- where they stand: ahead of the race spot, to each side of the middle
+  PEOPLE = 36, OTHERS = 7,                           -- how many, and how many of them without a phone
+  GIRL_M = 0.95, PASSED_M = 3.05 }                   -- room around the starter; both cars have to be 10 ft past her
+RUSH.SIDE_M = 3.9                                    -- further out than this they may be beside the boxes
+
+function RUSH.place(x, z)                            -- ahead of the race spot, to the side (lane 1 / lane 2)
+  local dx, dz = x - SC.cx, z - SC.cz
+  return dx * SC.fx + dz * SC.fz, dx * SC.sx + dz * SC.sz
+end
+function RUSH.world(ahead, side) return SC.cx + SC.fx * ahead + SC.sx * side, SC.cz + SC.fz * ahead + SC.sz * side end
+
+function RUSH.cars()                                 -- the cars of this race, and whether all of them are past the starter
+  local n, past, mx, mz = 0, 0, 0, 0
+  for _, sid in ipairs({ R.a, R.b }) do
+    local c = sid >= 0 and U.carBySid(sid)
+    if c then
+      local ahead, side = RUSH.place(c.position.x, c.position.z)
+      n, mx, mz = n + 1, mx + c.position.x, mz + c.position.z
+      if ahead >= CFG.STARTER_AHEAD_M + RUSH.PASSED_M and math.abs(side) < 12 then past = past + 1 end
+    end
+  end
+  return n, past, n > 0 and mx / n, n > 0 and mz / n
+end
+
+function RUSH.update()
+  if R.state ~= 'RACE' or RUSH.done == R.go or CFG.CROWD_RUSH_S <= 0 or not SC.ok then return end
+  local now = U.now()
+  if now < R.go then return end
+  local n, past = RUSH.cars()
+  local test = CFG.TEST_MODE ~= 0
+  if n > 0 and past == n and (test or n == 2) or test and now > R.go + 2500 then
+    RUSH.done = R.go
+    if now < R.go + 15000 then RUSH.go(math.floor(R.go / 100) % 100000) end
+  elseif now > R.go + 15000 then RUSH.done = R.go end  -- somebody never got going
+end
+
+function RUSH.go(seed)
+  -- the same people on every PC: chosen by numbers, not by chance
+  local function dice(id, k) return ((id * 0.61803 + seed * 0.7548 + k * 0.5698) * 7.13) % 1 end
+  local sides, spots = { {}, {} }, { { CFG.STARTER_AHEAD_M, 0 } }
+  for k, b in ipairs(CW.blocks) do
+    if b.root and not b.fin and b.row <= 2 then
+      for i = 0, 11 do
+        local h = PED.person(b, i)
+        local ahead, side = RUSH.place(h.x, h.z)
+        if not h.off and ahead > 1.5 and ahead < RUSH.TO_M + 1.5 and math.abs(side) > RUSH.SIDE_M then
+          local id = (k - 1) * 12 + i
+          local film = RUSH.FILM[b.v]:sub(i + 1, i + 1) == 'F'
+          local L = sides[side > 0 and 1 or 2]
+          L[#L + 1] = { id = id, film = film, ahead = ahead, side = side, rank = math.abs(side) * 0.35 + dice(id, 1) * 1.2 }
+        end
+      end
+    end
+  end
+  for s, L in ipairs(sides) do
+    local sign = s == 1 and 1 or -1
+    table.sort(L, function (p, q) return p.rank < q.rank or p.rank == q.rank and p.id < q.id end)
+    local pick, films, others = {}, 0, 0
+    for _, p in ipairs(L) do
+      if p.film and films < (RUSH.PEOPLE - RUSH.OTHERS) / 2 then films = films + 1 pick[#pick + 1] = p
+      elseif not p.film and others < RUSH.OTHERS / 2 then others = others + 1 pick[#pick + 1] = p end
+    end
+    -- in columns along the road: who stands furthest forward runs furthest in, so nobody has to cross anybody
+    table.sort(pick, function (p, q) return p.ahead < q.ahead or p.ahead == q.ahead and p.id < q.id end)
+    local deep = 3
+    local columns = math.max(math.ceil(#pick / deep), 1)
+    for c = 1, columns do
+      local C = {}
+      for j = (c - 1) * deep + 1, math.min(c * deep, #pick) do C[#C + 1] = pick[j] end
+      table.sort(C, function (p, q) return math.abs(p.side) < math.abs(q.side) end)
+      for j, p in ipairs(C) do
+        local ahead = RUSH.FROM_M + (RUSH.TO_M - RUSH.FROM_M) * (c - 0.5 + (j % 2 == 0 and 0.3 or -0.2) + (s == 1 and 0.12 or -0.12)) / columns + (dice(p.id, 2) - 0.5) * 0.9
+        local side = 0.5 + (RUSH.WIDE_M - 0.5) * (j - 1) / (deep - 1) + (dice(p.id, 3) - 0.5) * 0.75
+        local gx, gz = ahead - CFG.STARTER_AHEAD_M, side
+        local d = math.sqrt(gx * gx + gz * gz)
+        if d < RUSH.GIRL_M then ahead, side = ahead, math.max(side, math.sqrt(math.max(RUSH.GIRL_M ^ 2 - gx * gx, 0)) + 0.05) end
+        ahead = math.max(ahead, RUSH.FROM_M)
+        for _ = 1, 6 do                              -- scattered, but nobody on somebody else's feet
+          for _, o in ipairs(spots) do
+            local x, z = ahead - o[1], side * sign - o[2]
+            local l = math.sqrt(x * x + z * z)
+            if l < 0.85 then
+              if l < 0.05 then x, z, l = 1, 0, 1 end
+              ahead, side = math.max(ahead + x / l * (0.87 - l), RUSH.FROM_M), side + z / l * (0.87 - l) * sign
+            end
+          end
+        end
+        spots[#spots + 1] = { ahead, side * sign }
+        if not PED.by[p.id] then
+          local a = PED.wake(p.id, true)
+          if a then
+            local x, z = RUSH.world(ahead, side * sign)
+            a.base, a.rush, a.tw = a.home, 'go', 1
+            a.home = { x = x, z = z, y = PED.floor(x, a.y, z) or a.y, fx = SC.fx, fz = SC.fz }
+            a.wait, a.top, a.late = PED.t + 0.35 * dice(p.id, 4), 3.7 + 1.2 * dice(p.id, 5), 0.15
+          end
+        end
+      end
+    end
+  end
+  RUSH.count = 0
+  for _, a in ipairs(PED.list) do if a.rush then RUSH.count = RUSH.count + 1 end end
+end
+
+-- the way there and back never leads through the staging boxes: beside them people first go forward, then in
+function RUSH.via(a, x, z)
+  local ahead, side = RUSH.place(a.x, a.z)
+  local to, tside = RUSH.place(x, z)
+  local sign, gate = a.base and select(2, RUSH.place(a.base.x, a.base.z)) > 0 and 1 or -1, RUSH.FROM_M
+  if ahead < gate - 0.15 and to > gate - 0.15 and math.abs(tside) < RUSH.SIDE_M then return RUSH.world(gate + 0.1, sign * math.max(math.abs(side), RUSH.SIDE_M)) end
+  if to < gate - 0.15 and math.abs(side) < RUSH.SIDE_M - 0.1 then return RUSH.world(math.max(ahead, gate), sign * (RUSH.SIDE_M + 0.1)) end
+  return x, z
+end
+
+function RUSH.step(a)                                -- where to look, and when it is time to go back
+  local n, _, mx, mz = RUSH.cars()
+  if n > 0 and R.state == 'RACE' then
+    local dx, dz = mx - a.home.x, mz - a.home.z
+    local l = math.sqrt(dx * dx + dz * dz)
+    if l > 4 and dx * SC.fx + dz * SC.fz > 0 then a.home.fx, a.home.fz = dx / l, dz / l end
+  end
+  local d = math.sqrt((a.home.x - a.x) ^ 2 + (a.home.z - a.z) ^ 2)
+  if d < 0.25 and not a.there then a.there = PED.t end
+  if a.there and PED.t > a.there + CFG.CROWD_RUSH_S + ((a.id * 0.382) % 1 - 0.5) * 0.6 or PED.t > a.wait + 12 then RUSH.back(a) end
+end
+function RUSH.back(a)
+  if a.rush == 'go' then a.home, a.rush = a.base, 'back' end
+end
+
+-- the block's own animation turns heads and trunks towards the cars as seen from the kerb. Somebody who has turned
+-- his whole body towards them looks straight ahead, and so does his phone.
+function RUSH.straight(a, dt)
+  local want = (a.rush == 'back' and a.v < 0.15 and (a.home.x - a.x) ^ 2 + (a.home.z - a.z) ^ 2 < 0.01) and 1 or 0
+  a.tw = U.clamp((a.tw or 1) + U.clamp(want - (a.tw or 1), -4 * dt, 2.5 * dt), 0, 1)
+  if not PED.bones(a) then a.tw = 1 return end
+  a.turned = a.turned or {}
+  for _, i in ipairs({ 1, 4, 7, 9 }) do
+    local m = a.raw[i]
+    if a.b.ran or not a.turned[i] then
+      local p, q, r = m.row1, m.row2, m.row3
+      a.turned[i] = { p.x, p.y, p.z, q.x, q.y, q.z, r.x, r.y, r.z }
+    end
+    PED.put(m, M3.mix({ 1, 0, 0, 0, 1, 0, 0, 0, 1 }, a.turned[i], a.tw))
+  end
+end
+
+-- chest, neck and head follow the cars while the legs run somewhere else
+RUSH.HEAD = { [4] = 0.28, [7] = 0.27, [9] = 0.45 }
+function RUSH.head(a, dt)
+  local h, angle = a.home, 0
+  if a.rush == 'go' then angle = math.atan2(h.fx * a.fz - h.fz * a.fx, h.fx * a.fx + h.fz * a.fz) end
+  if math.abs(angle) > 2.4 then angle = 0 end
+  angle = U.clamp(angle, -1.45, 1.45)
+  a.gaze = (a.gaze or 0) + U.clamp(angle - (a.gaze or 0), -5 * dt, 5 * dt)
+  if a.distant or math.abs(a.gaze) < 0.01 or not PED.bones(a) then return end
+  local W, F = {}, PED.frame(a)
+  for i = 1, 9 do
+    local m = a.raw[i]
+    local p, q, r = m.row1, m.row2, m.row3
+    local P = W[PED.NODES[i][2]] or F
+    local l = { p.x, p.y, p.z, q.x, q.y, q.z, r.x, r.y, r.z }
+    local part = RUSH.HEAD[i]
+    if part then
+      local c, n = math.cos(a.gaze * part), math.sin(a.gaze * part)
+      l = M3.mul(M3.mul(P, { c, 0, -n, 0, 1, 0, n, 0, c }), M3.inv(P))
+      PED.put(m, l)
+    end
+    W[i] = M3.mul(l, P)
+  end
+end
+
 function PED.move(a, dt)
+  if a.rush == 'go' then RUSH.step(a) end
   local h = a.home
   local tx, tz, scared = PED.wish(a)
-  if scared then a.calm = PED.t + 1.0 + (a.id * 0.33 % 1) * 1.6
+  if a.rush and not scared then tx, tz = RUSH.via(a, tx, tz) end
+  if scared then a.calm = PED.t + (a.rush and 0.1 or 1.0 + (a.id * 0.33 % 1) * 1.6)
   elseif PED.t < (a.calm or 0) then tx, tz = a.tx or a.x, a.tz or a.z end      -- waits a moment before walking back
   local waiting = PED.t - a.born < a.late and scared
   a.tx, a.tz = tx, tz
@@ -2645,13 +3012,15 @@ function PED.move(a, dt)
   local want
   if PED.t < (a.run or 0) then want = math.min(a.top, d * 5)
   elseif back and a.q then want = d > 1.2 and 1.35 + math.min(d * 0.4, 2.2) or (h.v or 1.3) + d * 0.6    -- catches up with his place in the line
+  elseif a.rush == 'go' and not scared then want = PED.t < a.wait and 0 or math.min(a.top, d * 4)
+  elseif a.rush and not scared then want = math.min(2.1, d * 3)
   else want = math.min(scared and 2.6 or 1.4, d * 3) end
   if waiting then
     want = a.q and a.v or 0                          -- hasn't noticed yet: goes on as before
     if a.q then dx, dz, d = h.fx, h.fz, 1 end
   end
   if d < 0.06 and not (back and a.q) then want = 0 end
-  a.v = a.v + U.clamp(want - a.v, -12 * dt, 8 * dt)
+  a.v = a.v + U.clamp(want - a.v, -12 * dt, (a.b and 5 or 8) * dt)
   if d > 1e-4 and a.v > 0 then
     local s = waiting and a.v * dt or math.min(a.v * dt, d)
     a.x, a.z = a.x + dx / d * s, a.z + dz / d * s
@@ -2659,7 +3028,7 @@ function PED.move(a, dt)
   end
   -- turns towards where it goes, standing: back to the road, or to the car that scared it
   local fx, fz = h.fx, h.fz
-  if a.v > 0.3 and d > 0.03 then fx, fz = dx / d, dz / d end
+  if a.v > 0.3 and d > (a.rush == 'go' and 0.7 or 0.03) then fx, fz = dx / d, dz / d end
   local turn = math.atan2(fx * a.fz - fz * a.fx, fx * a.fx + fz * a.fz)
   local s = U.clamp(turn, -(a.v > 2 and 11 or 5) * dt, (a.v > 2 and 11 or 5) * dt)
   local c, n = math.cos(s), math.sin(s)
@@ -2669,6 +3038,7 @@ function PED.move(a, dt)
   local ty = d < 0.5 and back and h.y or a.gy
   if ty then a.y = a.y + (ty - a.y) * math.min(1, dt * 8) end
 
+  if a.rush and (a.rush == 'go' or a.v > 0.15 or a.tw < 1) then back = false end
   if back and (a.q and d < 0.3 and math.abs(turn) < 0.5 or a.b and d < 0.06 and math.abs(turn) < 0.05) and not a.from then
     if a.clip and a.clip ~= 'stand' and a.b then PED.play(a, 'stand') PED.setFrame(a) PED.fadeStep(a, dt) return end
     PED.sleep(a)
@@ -2681,6 +3051,9 @@ function PED.move(a, dt)
   a.phase = (a.phase + a.v * dt / step) % 1
   PED.play(a, clip, a.phase)
   PED.setFrame(a)
+  if a.rush then if clip == 'stand' then RUSH.straight(a, dt) else a.tw, a.turned = 0, nil end
+    if a.tw < 0.01 then RUSH.head(a, dt) end
+  end
   PED.fadeStep(a, dt)
 end
 
@@ -2689,7 +3062,16 @@ function PED.update(dt)
   if not PED.on() then return end
   PED.t, PED.frameNo = PED.t + dt, PED.frameNo + 1
   PED.scan()
+  PED.movers = 0
+  local cam = ac.getSim().cameraPosition
+  for _, a in ipairs(PED.list) do
+    local d2 = cam and (a.x - cam.x) ^ 2 + (a.z - cam.z) ^ 2 or 0
+    a.distant = d2 > 30 * 30                         -- too far to see one pose fade into the next
+    if a.state == 'down' then a.body.far = d2 > 45 * 45
+    else PED.movers = PED.movers + 1 end
+  end
   PED.watch()
+  RUSH.update()
   if CFG.CROWD_REACT >= 2 then PED.collide(dt) end
   PED.report()
   for k = #PED.list, 1, -1 do
@@ -2705,7 +3087,7 @@ function PED.update(dt)
           local dx, dz = a.x - c.x, a.z - c.z
           if math.abs(dx * c.lx + dz * c.lz) < c.hl + 1.2 and math.abs(dx * c.sx + dz * c.sz) < c.hw + 1.1 then
             a.lie = math.max(a.lie, 1.5)
-            if c.v > 0.6 and PED.awake < PED.MAX_AWAKE then B.awake, B.still, B.t = nil, 0, 0 PED.awake = PED.awake + 1 break end
+            if c.v > 0.6 then B.awake, B.still, B.t = nil, 0, 0 PED.awake = PED.awake + 1 break end
           end
         end
       end
@@ -2720,6 +3102,7 @@ function PED.update(dt)
       if a.clipT >= a.data.up then a.state, a.v, a.born, a.calm, a.gy = 'move', 0, PED.t, PED.t + 0.4, a.y a.tx, a.tz = nil, nil end
     else PED.move(a, dt) end
   end
+  for _, b in ipairs(CW.blocks) do b.ran = nil end
 end
 
 -- an error here must not stop the race: everybody goes back to the standard programme
@@ -2895,8 +3278,10 @@ function script.update(dt)
   guard('run', updateMyRun)
   guard('state', updateState)
   guard('starter', updateStarter)
+  guard('crowd animations', PED.warm)
   guard('crowd', CW.update, dt or 0)
   guard('walkers', WK.update, dt or 0)
+  guard('sounds', SFX.update, dt or 0)
   if not PED.broken then
     local ok, err = pcall(PED.update, dt or 0)
     if not ok then PED.stop(tostring(err)) end
@@ -2925,4 +3310,4 @@ function script.drawUI()
 end
 
 -- for the offline test harness only
-STREETRACE_TEST = { R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ, STG = STG, OUT = OUT, CW = CW, WK = WK, PED = PED }
+STREETRACE_TEST = { R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ, STG = STG, OUT = OUT, CW = CW, WK = WK, PED = PED, SFX = SFX, RUSH = RUSH }
