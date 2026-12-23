@@ -13,18 +13,21 @@
 --   [SCRIPT_...]
 --   SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_damage'
 --   testKeys = 1        ; Ctrl+Shift+1 test hit, Ctrl+Shift+2 repair, Ctrl+Shift+3 status text (default 1 for now)
+--   debris = 1          ; parts and bits thrown in a crash: 0 off ... 1 normal ... 2 twice as many
 --   drive = 1           ; how strongly damage changes the driving: 0 off ... 1 normal ... 2 brutal
 --   ffb = 1             ; the steering wheel part of it: 0 off ... 1 normal ... 1.5
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-23.7'
+local BUILD = '2026-12-23.8'
 
-local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1 }
+local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1 }
 pcall(function ()
-  local c = ac.configValues({ testKeys = 1, intensity = 1.25, drive = 1, ffb = 1 })
+  local c = ac.configValues({ testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1 })
   CFG.testKeys, CFG.intensity = tonumber(c.testKeys) or 1, tonumber(c.intensity) or 1.25
   CFG.drive, CFG.ffb = tonumber(c.drive) or 1, tonumber(c.ffb) or 1
+  CFG.debris = tonumber(c.debris) or 1
 end)
 CFG.intensity = math.max(0.3, math.min(2, CFG.intensity))
+CFG.debris = math.max(0, math.min(2, CFG.debris))
 CFG.drive, CFG.ffb = math.max(0, math.min(2, CFG.drive)), math.max(0, math.min(1.5, CFG.ffb))
 
 local MIN_HIT      = 1.4      -- m/s the car's speed has to jump by in a contact: below this it's a rub, no dent
@@ -62,6 +65,7 @@ local clock = os.preciseClock or os.clock
 function D.makeHit(p)          -- p: px py pz (m), nx ny nz (unit), depth, radius (m), seed, dv
   local h = { px = p.px, py = p.py, pz = p.pz, nx = p.nx, ny = p.ny, nz = p.nz, D = p.depth, R = p.radius, seed = p.seed or 0, dv = p.dv or 0 }
   h.fold = p.fold or 1
+  h.spd = p.spd or 0                                     -- m/s the car did when it hit
   h.top, h.low = p.top, p.low                            -- what was hit only reached up to here; just a scrape
   h.R2 = h.R * h.R
   h.C = 0.7 + 2.1 * h.D
@@ -777,14 +781,14 @@ local function pack(p)
   local function s8(v) return clamp(floor(v * 120 + 0.5), -127, 127) end
   return { px = s16(p.px), py = s16(p.py), pz = s16(p.pz), nx = s8(p.nx), ny = s8(p.ny), nz = s8(p.nz),
     depth = clamp(floor(p.depth * 200 + 0.5), 0, 255), radius = clamp(floor(p.radius * 100 + 0.5), 1, 255),
-    seed = p.seed % 256, dv = clamp(floor(p.dv * 4 + 0.5), 0, 255), top = p.top and s16(p.top) or 32700, low = p.low and 1 or 0 }
+    seed = p.seed % 256, dv = clamp(floor(p.dv * 4 + 0.5), 0, 255), top = p.top and s16(p.top) or 32700, low = p.low and 1 or 0, spd = clamp(floor((p.spd or 0) + 0.5), 0, 255) }
 end
 local function unpackHit(m)
   local nx, ny, nz = m.nx / 120, m.ny / 120, m.nz / 120
   local l = max(1e-3, sqrt(nx * nx + ny * ny + nz * nz))
   return { px = m.px / 1000, py = m.py / 1000, pz = m.pz / 1000, nx = nx / l, ny = ny / l, nz = nz / l,
     depth = clamp(m.depth / 200, 0, 1.3), radius = clamp(m.radius / 100, 0.1, 2.6), seed = m.seed, dv = m.dv / 4,
-    top = m.top and m.top < 32500 and m.top / 1000 or nil, low = m.low == 1 }
+    top = m.top and m.top < 32500 and m.top / 1000 or nil, low = m.low == 1, spd = m.spd or 0 }
 end
 
 -- glass, sparks and smoke
@@ -821,7 +825,10 @@ local function addHit(i, m, quiet)
   h.msg = m
   if h.nz < -0.5 and not h.low then c.crush = (c.crush or 0) + h.D end
   c.hits[#c.hits + 1] = h
-  if not quiet then burst(i, h) end
+  if not quiet then
+    burst(i, h)
+    if D.throw then pcall(D.throw, i, h) end
+  end
   queue('hits', i, true)
   return true
 end
@@ -842,7 +849,7 @@ local function onMessage(sender, m)
     c.epochGot = m.epoch
     if c.got[m.id] then return end                       -- repeated for a newcomer
     c.got[m.id] = true
-    addHit(i, { px = m.px, py = m.py, pz = m.pz, nx = m.nx, ny = m.ny, nz = m.nz, depth = m.depth, radius = m.radius, seed = m.seed, dv = m.dv, top = m.top, low = m.low }, m.old == 1)
+    addHit(i, { px = m.px, py = m.py, pz = m.pz, nx = m.nx, ny = m.ny, nz = m.nz, depth = m.depth, radius = m.radius, seed = m.seed, dv = m.dv, top = m.top, low = m.low, spd = m.spd }, m.old == 1)
   elseif m.kind == 2 then
     repairCar(i, m.epoch)
   elseif m.kind == 3 then
@@ -854,12 +861,12 @@ end
 
 local okEv, errEv = pcall(function ()
   send = ac.OnlineEvent({
-    ac.StructItem.key('mkeliteDamageV2'),
+    ac.StructItem.key('mkeliteDamageV3'),
     kind = ac.StructItem.uint8(), epoch = ac.StructItem.uint8(), id = ac.StructItem.uint8(), old = ac.StructItem.uint8(),
     px = ac.StructItem.int16(), py = ac.StructItem.int16(), pz = ac.StructItem.int16(),
     nx = ac.StructItem.int8(), ny = ac.StructItem.int8(), nz = ac.StructItem.int8(),
     depth = ac.StructItem.uint8(), radius = ac.StructItem.uint8(), seed = ac.StructItem.uint8(), dv = ac.StructItem.uint8(),
-    top = ac.StructItem.int16(), low = ac.StructItem.uint8(),
+    top = ac.StructItem.int16(), low = ac.StructItem.uint8(), spd = ac.StructItem.uint8(),
   }, function (sender, m)
     local ok, err = pcall(onMessage, sender, m)
     if not ok then note('message failed: ' .. tostring(err)) end
@@ -873,7 +880,7 @@ local function pump(dt)
   local t = outbox[1]
   local h = t.hit or {}
   local ok, res = pcall(send, { kind = t.kind, epoch = t.epoch or 0, id = t.id or 0, old = t.old or 0, px = h.px or 0, py = h.py or 0, pz = h.pz or 0,
-    nx = h.nx or 0, ny = h.ny or 0, nz = h.nz or 0, depth = h.depth or 0, radius = h.radius or 0, seed = h.seed or 0, dv = h.dv or 0, top = h.top or 32700, low = h.low or 0 })
+    nx = h.nx or 0, ny = h.ny or 0, nz = h.nz or 0, depth = h.depth or 0, radius = h.radius or 0, seed = h.seed or 0, dv = h.dv or 0, top = h.top or 32700, low = h.low or 0, spd = h.spd or 0 })
   sendT = SEND_GAP
   t.tries = (t.tries or 0) + 1
   if (ok and res ~= false) or t.tries >= 12 then table.remove(outbox, 1) end
@@ -1000,6 +1007,15 @@ local function watch(car, dt)
   local cx, cy, cz = n and o.cx / n, n and o.cy / n, n and o.cz / n
   if low then cy = o.fy end
   local hit = D.shape(car, l.x, l.y, l.z, cx, cy, cz, seed, not up or up.y > 0.5, top, low)
+  if hit then                                            -- how fast it went, or how fast the other car came in
+    local a = o.a
+    hit.spd = sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+    local other = o.with and ac.getCar(o.with - 1)
+    if other and o.with > 1 then
+      local v = other.velocity
+      hit.spd = max(hit.spd, sqrt((v.x - a.x) ^ 2 + (v.y - a.y) ^ 2 + (v.z - a.z) ^ 2))
+    end
+  end
   if hit and D.ownHit(hit) then
     note(string.format('hit %.0f km/h -> %.0f cm deep%s', hit.dv * 3.6, state(0).hits[#state(0).hits].D * 100, n and what or ' (no contact point)'))
     ME.quiet = 0.05
@@ -1011,7 +1027,9 @@ end
 ---------------------------------------------------------------------------------------------------
 local CORNERS = { 'LF', 'RF', 'LR', 'RR' }               -- the game's order: 0 .. 3
 local HUBS = { { 0.78, 0.32, 1.3 }, { -0.78, 0.32, 1.3 }, { 0.78, 0.32, -1.3 }, { -0.78, 0.32, -1.3 } }
-local WHEEL_MOVES = 0.17                                 -- m a wheel gives in at most
+local WHEEL_MOVES = 0.09                                 -- m a wheel gives in at most
+local WHEEL_SPEED = 60 * 0.44704                         -- m/s (60 mph): slower hits leave the wheels alone
+local WHEEL_HIT   = 4                                    -- m/s the car has to lose in the hit: brushing a wall at speed does nothing
 
 -- c.wheels[1..4] = { x, z, sev } from the hits so far. sev: 0 fine ... 1 as bent as it gets
 local function bentWheels(i)
@@ -1036,17 +1054,20 @@ local function bentWheels(i)
       local h0 = c.hubs[k]
       local px, py, pz = h0[1], h0[2], h0[3]
       for _, h in ipairs(c.hits) do
-        if not h.low then
+        local hard = not h.low and h.spd >= WHEEL_SPEED and clamp((h.dv - WHEEL_HIT) / 14, 0, 1) or 0
+        if hard > 0 then
           local fold = h.fold
           h.fold = 0                                     -- the push only, no folds
-          px, py, pz = D.bend(h, px, py, pz)
+          local nx, ny, nz = D.bend(h, px, py, pz)
           h.fold = fold
+          px, py, pz = px + (nx - px) * hard, py + (ny - py) * hard, pz + (nz - pz) * hard
         end
       end
       x, z = px - h0[1], pz - h0[3]
       local d = sqrt(x * x + z * z)
       sev = clamp((d - 0.015) / 0.24, 0, 1)
-      if d > WHEEL_MOVES then x, z = x / d * WHEEL_MOVES, z / d * WHEEL_MOVES end
+      local go = d > 0 and min(WHEEL_MOVES, d * 0.4) / d or 0      -- the axle holds much better than the metal around it
+      x, z = x * go, z * go
       if sev > 0 then w.any = true end
     end
     w[k] = { x = x, z = z, sev = sev }
@@ -1215,6 +1236,470 @@ local function drive(car, sim, dt)
 end
 
 ---------------------------------------------------------------------------------------------------
+-- Debris: 30 modelled car parts and small bits fly off where the car was hit. They keep the speed the car had, are
+-- slung out by the blow, bounce off walls and the road, slide, roll out and stay lying there for a while. Cars that
+-- drive over them kick them away. (Only looks: they don't touch the cars' driving.)
+---------------------------------------------------------------------------------------------------
+do
+  local FILE = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/crash_parts_v1.zip'
+  local COPIES = 4                                       -- of every part: 120 parts in all
+  local LIE_MIN, LIE_MAX = 75, 110                       -- s they stay on the road
+  local RANGE = 220                                      -- m from the camera
+  local GRAV = 9.81
+  -- name, from where (F front, S side, R rear), how hard a hit it takes (1 any .. 3 heavy), half size x y z (m), air drag, bounce
+  local PARTS = {
+    { 'valve_spring', 'F', 3, 0.0178, 0.0252, 0.0178, .012, 0.50 },
+    { 'coil_spring', 'FS', 3, 0.0601, 0.1213, 0.0601, .012, 0.50 },
+    { 'intake_pipe', 'F', 2, 0.0798, 0.0768, 0.0337, .012, 0.33 },
+    { 'silicone_hose', 'F', 2, 0.0690, 0.0632, 0.0324, .05, 0.45 },
+    { 'hose_clamp', 'F', 2, 0.0320, 0.0063, 0.0365, .012, 0.33 },
+    { 'air_filter', 'F', 2, 0.0670, 0.0775, 0.0670, .05, 0.22 },
+    { 'oil_filter', 'F', 3, 0.0375, 0.0512, 0.0374, .012, 0.33 },
+    { 'spark_plug', 'F', 3, 0.0105, 0.0413, 0.0102, .012, 0.33 },
+    { 'coil_pack', 'F', 3, 0.0370, 0.0645, 0.0150, .012, 0.33 },
+    { 'piston', 'F', 3, 0.0430, 0.0328, 0.0428, .012, 0.33 },
+    { 'connecting_rod', 'F', 3, 0.0947, 0.0130, 0.0343, .012, 0.33 },
+    { 'valve', 'F', 3, 0.0180, 0.0555, 0.0177, .012, 0.33 },
+    { 'cam_gear', 'F', 3, 0.0605, 0.0150, 0.0606, .012, 0.33 },
+    { 'pulley', 'F', 3, 0.0450, 0.0150, 0.0447, .012, 0.33 },
+    { 'drive_belt', 'F', 2, 0.1306, 0.0241, 0.0686, .05, 0.30 },
+    { 'turbo_housing', 'F', 3, 0.0930, 0.0389, 0.0843, .012, 0.33 },
+    { 'radiator_cap', 'F', 2, 0.0395, 0.0200, 0.0308, .012, 0.33 },
+    { 'radiator_piece', 'F', 2, 0.0838, 0.0208, 0.0497, .012, 0.33 },
+    { 'fusebox_lid', 'F', 2, 0.0750, 0.0178, 0.0520, .05, 0.22 },
+    { 'engine_cover_piece', 'F', 2, 0.0901, 0.0146, 0.0675, .05, 0.22 },
+    { 'bumper_piece_a', 'FRS', 1, 0.1300, 0.0151, 0.0800, .05, 0.22 },
+    { 'bumper_piece_b', 'FRS', 1, 0.0850, 0.0140, 0.0550, .05, 0.22 },
+    { 'grille_piece', 'F', 1, 0.0796, 0.0078, 0.0615, .05, 0.22 },
+    { 'headlight_bulb', 'F', 1, 0.0175, 0.0367, 0.0172, .012, 0.33 },
+    { 'reflector', 'F', 1, 0.0576, 0.0273, 0.0590, .05, 0.22 },
+    { 'tail_light_piece', 'R', 1, 0.0750, 0.0100, 0.0425, .05, 0.22 },
+    { 'mirror_cap', 'S', 1, 0.0915, 0.0566, 0.0231, .05, 0.22 },
+    { 'bolt', 'FRS', 1, 0.0140, 0.0272, 0.0136, .012, 0.33 },
+    { 'brake_pad', 'S', 2, 0.0796, 0.0084, 0.0331, .012, 0.33 },
+    { 'bracket', 'FRS', 1, 0.0544, 0.0281, 0.0229, .012, 0.33 }
+  }
+  local FROM = { 0, 6, 10 }                              -- m/s of the hit for each of the three
+  local B = { parts = PARTS, inst = {}, live = {}, state = 'waiting', bits = nil, thrown = 0 }
+  D.debris = B
+
+  -- the same bits fly on every PC
+  local seed = 1
+  local function rnd(a, b)
+    seed = (seed * 16807) % 2147483647
+    local v = seed / 2147483647
+    return a and a + (b - a) * v or v
+  end
+
+  local function load()
+    B.state = 'loading'
+    local function got(path)
+      B.file, B.state = path, 'copies'
+    end
+    local ok, err = pcall(function () web.loadRemoteModel(FILE, function (e, path)
+      if (not path or path == '') and type(e) == 'string' and e:match('%.%w+$') and not e:find(' ') then path, e = e, nil end
+      if path and path ~= '' then got(path) else B.state = 'failed'; note('crash parts: download failed') end
+    end) end)
+    if not ok then B.state = 'failed'; note('crash parts not available: ' .. tostring(err)) end
+  end
+  local function copy()                                  -- one more set of parts, hidden
+    local root = ac.findNodes('dynamicRoot:yes')
+    local model = root:loadKN5(B.file)
+    if not model or model:size() == 0 then B.state = 'failed'; note('crash parts: model failed to load') return end
+    for k, p in ipairs(PARTS) do
+      local node = model:findNodes('MKCP_' .. p[1])
+      if node:size() > 0 then
+        local meshes = node:findMeshes('?')
+        meshes:setVisible(false)
+        B.inst[#B.inst + 1] = { k = k, p = p, node = node, meshes = meshes, h = { p[4], p[5], p[6] } }
+      end
+    end
+    B.sets = (B.sets or 0) + 1
+    if B.sets >= COPIES then B.state = 'ready' end
+  end
+
+  -- turning, as a quaternion
+  local function spin(q, wx, wy, wz, dt)
+    local x, y, z, w = q[1], q[2], q[3], q[4]
+    local hx, hy, hz = wx * dt * 0.5, wy * dt * 0.5, wz * dt * 0.5
+    x, y, z, w = x + hx * w + hy * z - hz * y, y + hy * w + hz * x - hx * z, z + hz * w + hx * y - hy * x, w - hx * x - hy * y - hz * z
+    local l = sqrt(x * x + y * y + z * z + w * w)
+    q[1], q[2], q[3], q[4] = x / l, y / l, z / l, w / l
+  end
+  local function axes(q)                                 -- where the part's own x, y, z point
+    local x, y, z, w = q[1], q[2], q[3], q[4]
+    return 1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w),
+           2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+           2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)
+  end
+  -- how far the part reaches from its middle towards a direction
+  local function reach(o, nx, ny, nz)
+    local a, b, c, d, e, f, g, h, i = axes(o.q)
+    return abs(a * nx + b * ny + c * nz) * o.h[1] + abs(d * nx + e * ny + f * nz) * o.h[2] + abs(g * nx + h * ny + i * nz) * o.h[3]
+  end
+  local function place(o, scale)
+    local a, b, c, d, e, f, g, h, i = axes(o.q)
+    local m, s = mat4x4.identity(), scale or 1
+    m.row1.x, m.row1.y, m.row1.z = a * s, b * s, c * s
+    m.row2.x, m.row2.y, m.row2.z = d * s, e * s, f * s
+    m.row3.x, m.row3.y, m.row3.z = g * s, h * s, i * s
+    m.row4.x, m.row4.y, m.row4.z = o.x, o.y, o.z
+    o.node:getTransformationRaw():set(m)
+  end
+  local function free(o)
+    o.on = false
+    o.meshes:setVisible(false)
+  end
+
+  local from, dir, hp, hn = vec3(), vec3(), vec3(), vec3()
+  local function ray(x, y, z, dx, dy, dz, len)
+    from.x, from.y, from.z, dir.x, dir.y, dir.z = x, y, z, dx, dy, dz
+    local d = physics.raycastTrack(from, dir, len, hp, hn)
+    return d and d >= 0 and d or nil
+  end
+
+  function D.throw(i, h)
+    if CFG.debris == 0 or not (physics and physics.raycastTrack) then return end
+    local car, cam = ac.getCar(i), ac.getSim().cameraPosition
+    if not car then return end
+    if cam and (car.position.x - cam.x) ^ 2 + (car.position.z - cam.z) ^ 2 > RANGE * RANGE then return end
+    seed = (h.seed * 7919 + floor(h.dv * 40) * 131 + 17) % 2147483646 + 1
+    local T, v = car.bodyTransform, car.velocity
+    local n = T:transformVector(vec3(h.nx, h.ny, h.nz))  -- the way the car was pushed
+    local cx, cy, cz = v.x, v.y, v.z
+    local side = vec3(-n.z, 0, n.x)
+    -- start: around the spot that was hit. Speed: between what the car had before and has now, slung out by the blow;
+    -- a part of it comes straight back from what was hit
+    local function start(spread)
+      local a, b = rnd(-1, 1) * spread, rnd(-0.12, 0.42)
+      local l = vec3(h.px - h.nx * 0.05 + (abs(h.nz) > 0.5 and a or 0), max(0.12, h.py + (h.low and rnd(0, 0.05) or b)), h.pz - h.nz * 0.05 + (abs(h.nz) > 0.5 and 0 or a))
+      local w = T:transformPoint(l)
+      local m = T:transformPoint(vec3(l.x * 0.4, max(0.3, l.y), l.z * 0.4))
+      local dx, dy, dz = w.x - m.x, w.y - m.y, w.z - m.z
+      local len = sqrt(dx * dx + dy * dy + dz * dz) + 1e-6
+      local free = ray(m.x, m.y, m.z, dx / len, dy / len, dz / len, len + 0.25)
+      if free then                                       -- the nose is in the wall: start on this side of it
+        free = max(0, free - 0.25) / len
+        w.x, w.y, w.z = m.x + dx * free, m.y + dy * free, m.z + dz * free
+      end
+      local keep = rnd(0.10, 0.95)
+      local back = rnd() < 0.35 and rnd(0.10, 0.45) * h.dv or 0
+      local out = rnd(-1, 1) * (1.0 + 0.22 * h.dv)
+      local vx = cx - n.x * h.dv * keep + n.x * back + side.x * out + rnd(-0.6, 0.6)
+      local vy = max(0, cy) * 0.3 + rnd(0.8, 2.0 + 0.24 * h.dv)
+      local vz = cz - n.z * h.dv * keep + n.z * back + side.z * out + rnd(-0.6, 0.6)
+      local s = sqrt(vx * vx + vy * vy + vz * vz)
+      if s > 48 then vx, vy, vz = vx * 48 / s, vy * 48 / s, vz * 48 / s end
+      return w.x, w.y, w.z, vx, vy, vz
+    end
+    -- the parts
+    if B.state == 'ready' and not h.low and h.dv > 3 then
+      local where = h.nz < -0.5 and 'F' or (h.nz > 0.5 and 'R' or 'S')
+      local pick = {}
+      for k, p in ipairs(PARTS) do if p[2]:find(where, 1, true) and h.dv >= FROM[p[3]] then pick[#pick + 1] = k end end
+      local count = floor(clamp((h.dv - 2) * 0.95, 1, 17) * CFG.debris + 0.5)
+      local bag = {}
+      for _ = 1, count do
+        if #bag == 0 then for q = 1, #pick do bag[q] = pick[q] end end
+        local k = table.remove(bag, floor(rnd() * #bag) + 1)
+        local best
+        for _, o in ipairs(B.inst) do                    -- a free one, or the one that has been lying there longest
+          if o.k == k and (not o.on or (o.rest and (not best or best.on and o.rest > best.rest))) and (not best or best.on) then best = o end
+        end
+        if best then
+          local o = best
+          o.x, o.y, o.z, o.vx, o.vy, o.vz = start(h.R * 0.45)
+          local a, b, c, d = rnd(-1, 1), rnd(-1, 1), rnd(-1, 1), rnd(-1, 1)
+          local l = sqrt(a * a + b * b + c * c + d * d) + 1e-6
+          o.q = { a / l, b / l, c / l, d / l }
+          local w = 5 + min(22, h.dv * 1.4)
+          o.wx, o.wy, o.wz = rnd(-w, w), rnd(-w, w), rnd(-w, w)
+          o.on, o.rest, o.slide, o.age, o.air, o.car, o.shown = true, nil, nil, 0, 0, i, nil
+          o.lie = rnd(LIE_MIN, LIE_MAX)
+          o.floor = car.position.y - 40
+          B.thrown = B.thrown + 1
+        end
+      end
+    end
+    -- the small bits: dark plastic and rubber, and glass from ends
+    local many = floor((h.low and 6 + h.dv * 2 or clamp(12 + h.dv * 9, 16, 170)) * min(1.5, CFG.debris))
+    for _ = 1, many do
+      local x, y, z, vx, vy, vz = start(h.R * 0.5)
+      B.bit(x, y, z, vx, vy, vz, not h.low and h.dv >= GLASS_HIT * 0.6 and rnd() < (abs(h.nz) > 0.5 and 0.45 or 0.25), car.position.y)
+    end
+  end
+
+  -- one part, one frame
+  local function fly(o, dt)
+    o.age = o.age + dt
+    local v = sqrt(o.vx * o.vx + o.vy * o.vy + o.vz * o.vz)
+    if o.slide then                                      -- on the ground: slides, turns onto its flat side, stops
+      local nx, ny, nz = o.gx, o.gy, o.gz
+      local vn = o.vx * nx + o.vy * ny + o.vz * nz
+      o.vx, o.vy, o.vz = o.vx - nx * vn, o.vy - ny * vn, o.vz - nz * vn
+      v = sqrt(o.vx * o.vx + o.vy * o.vy + o.vz * o.vz)
+      local slow = max(0, v - o.grip * GRAV * dt)
+      local k = v > 1e-4 and slow / v or 0
+      o.vx, o.vy, o.vz = o.vx * k, o.vy * k, o.vz * k
+      v = slow
+      local step = v * dt
+      if step > 1e-5 then                                -- a wall in the way?
+        local dx, dz = o.vx / v, o.vz / v
+        local r = min(0.25, reach(o, dx, 0, dz))
+        if ray(o.x, o.y + 0.02, o.z, dx, 0, dz, step + r) and abs(hn.y) < 0.6 then
+          local into = o.vx * hn.x + o.vz * hn.z
+          if into < 0 then o.vx, o.vz = o.vx - hn.x * into * 1.3, o.vz - hn.z * into * 1.3 end
+        else o.x, o.y, o.z = o.x + o.vx * dt, o.y + o.vy * dt, o.z + o.vz * dt end
+      end
+      -- onto the nearest of its flat sides
+      local a, b, c, d, e, f, g, h, i = axes(o.q)
+      local ax = { { a, b, c }, { d, e, f }, { g, h, i } }
+      local flat = min(o.h[1], o.h[2], o.h[3]) * 1.25
+      local best, dot = nil, -1
+      for q = 1, 3 do if o.h[q] <= flat then local t = ax[q][1] * nx + ax[q][2] * ny + ax[q][3] * nz; if abs(t) > dot then dot, best = abs(t), { ax[q], t < 0 and -1 or 1 } end end end
+      local s, m = best[2], best[1]
+      local tx, ty, tz = (m[2] * nz - m[3] * ny) * s, (m[3] * nx - m[1] * nz) * s, (m[1] * ny - m[2] * nx) * s
+      local sn = sqrt(tx * tx + ty * ty + tz * tz)
+      local ang = math.atan2(sn, dot)
+      if sn < 1e-3 and dot < 0.5 then tx, ty, tz, sn = 1, 0, 0, 1 end
+      local turn = min(ang, (3 + ang * 7) * dt) / dt
+      if sn > 1e-5 then spin(o.q, tx / sn * turn, ty / sn * turn, tz / sn * turn, dt) end
+      o.yaw = (o.yaw or 0) * max(0, 1 - dt * 3)
+      spin(o.q, nx * o.yaw, ny * o.yaw, nz * o.yaw, dt)
+      local up = reach(o, nx, ny, nz)
+      if ray(o.x, o.y + 0.3, o.z, 0, -1, 0, 1.2) and hn.y > 0.5 then
+        if o.y - up * 1.5 > hp.y + 0.12 then o.slide = nil return end      -- over an edge: falls again
+        o.gx, o.gy, o.gz = hn.x, hn.y, hn.z
+        o.y = hp.y + up / max(0.5, hn.y)
+      end
+      if v < 0.06 and ang < 0.02 then o.rest, o.vx, o.vy, o.vz = 0, 0, 0, 0 end
+      return
+    end
+    o.air = o.air + dt
+    o.vy = o.vy - GRAV * dt
+    local drag = 1 - min(0.5, o.p[7] * v * dt)
+    o.vx, o.vy, o.vz = o.vx * drag, o.vy * drag, o.vz * drag
+    spin(o.q, o.wx, o.wy, o.wz, dt)
+    local left = dt
+    for _ = 1, 3 do                                      -- up to three bounces in one frame (corners)
+      v = sqrt(o.vx * o.vx + o.vy * o.vy + o.vz * o.vz)
+      if v < 1e-4 then break end
+      local dx, dy, dz = o.vx / v, o.vy / v, o.vz / v
+      local r = reach(o, dx, dy, dz)
+      local d = ray(o.x, o.y, o.z, dx, dy, dz, v * left + r)
+      if not d then o.x, o.y, o.z = o.x + o.vx * left, o.y + o.vy * left, o.z + o.vz * left break end
+      local nx, ny, nz = hn.x, hn.y, hn.z
+      if nx * dx + ny * dy + nz * dz > 0 then nx, ny, nz = -nx, -ny, -nz end
+      local px, py, pz = hp.x, hp.y, hp.z
+      local go = max(0, d - r)
+      left = max(0, left - go / v)
+      local up = reach(o, nx, ny, nz)
+      -- the middle stays as far off the surface as the part is thick there
+      local off = (o.x + dx * go - px) * nx + (o.y + dy * go - py) * ny + (o.z + dz * go - pz) * nz
+      o.x, o.y, o.z = o.x + dx * go, o.y + dy * go, o.z + dz * go
+      if off < up then o.x, o.y, o.z = o.x + nx * (up - off + 0.002), o.y + ny * (up - off + 0.002), o.z + nz * (up - off + 0.002) end
+      local vn = o.vx * nx + o.vy * ny + o.vz * nz
+      local tx, ty, tz = o.vx - nx * vn, o.vy - ny * vn, o.vz - nz * vn
+      if ny > 0.6 and -vn < 1.1 then                     -- too slow to jump again: it slides from here
+        o.slide, o.gx, o.gy, o.gz, o.vx, o.vy, o.vz = true, nx, ny, nz, tx, ty, tz
+        o.grip = 0.45 + 0.3 * ((o.k * 7) % 5) / 5
+        o.yaw = clamp(o.wx * nx + o.wy * ny + o.wz * nz, -8, 8)
+        break
+      end
+      local e, rub = o.p[8] * (0.75 + 0.5 * ((o.k * 3) % 4) / 4), 0.78
+      o.vx, o.vy, o.vz = tx * rub - nx * vn * e, ty * rub - ny * vn * e, tz * rub - nz * vn * e
+      -- the ground grabs it: it starts to roll the way it moves
+      local big = max(0.03, up)
+      local rx, ry, rz = (ny * tz - nz * ty) / big, (nz * tx - nx * tz) / big, (nx * ty - ny * tx) / big
+      local lim = 24
+      o.wx, o.wy, o.wz = clamp(o.wx * 0.45 + rx * 0.35, -lim, lim), clamp(o.wy * 0.45 + ry * 0.35, -lim, lim), clamp(o.wz * 0.45 + rz * 0.35, -lim, lim)
+      if left <= 1e-4 then break end
+    end
+    if o.air > 14 or o.y < o.floor then free(o) end
+  end
+
+  -- cars hit parts that lie or fly in their way
+  local function kick(o, near)
+    for _, q in ipairs(near) do
+      if not (q.i == o.car and o.age < 0.6) then
+        local dx, dy, dz = o.x - q.x, o.y - q.y, o.z - q.z
+        if dx * dx + dz * dz < 9 then
+          local l = q.inv:transformVector(vec3(dx, dy, dz))
+          if abs(l.x) < q.hx + 0.05 and abs(l.z) < q.hz + 0.05 and l.y > -0.3 and l.y < 1.3 then
+            local rel = sqrt((q.vx - o.vx) ^ 2 + (q.vz - o.vz) ^ 2)
+            if rel > 1.5 then
+              local a, b = rnd(0.45, 0.95), rnd(-1, 1) * min(3, rel * 0.2)
+              o.vx, o.vz = q.vx * a + rnd(-0.5, 0.5) - q.lz * b, q.vz * a + rnd(-0.5, 0.5) + q.lx * b
+              o.vy = rnd(0.4, 1.0) + min(3.2, rel * 0.10)
+              o.wx, o.wy, o.wz = rnd(-14, 14), rnd(-14, 14), rnd(-14, 14)
+              o.slide, o.rest, o.air, o.age, o.car = nil, nil, 0, 0, q.i
+              return
+            end
+          end
+        end
+      end
+    end
+  end
+
+  ------------------------------------------------- the small bits: two meshes, dark and glass
+  local MAX_BITS, IDX = 260, { 0, 1, 2, 0, 2, 3, 0, 3, 1, 1, 3, 2 }
+  local tv
+  local function writeBit(vb, k, b)
+    local base = (k - 1) * 4
+    for q = 1, 4 do
+      if b then
+        local c, s, r = math.cos(b.a), math.sin(b.a), b.r
+        local x, y, z = b.s[q * 3 - 2] * r, b.s[q * 3 - 1] * r * (b.lie and 0.45 or 1), b.s[q * 3] * r
+        if not b.lie then local ct, st = math.cos(b.t), math.sin(b.t); y, z = y * ct - z * st, y * st + z * ct end
+        x, z = x * c - z * s, x * s + z * c
+        tv.pos.x, tv.pos.y, tv.pos.z = b.x + x, b.y + y, b.z + z
+        local l = sqrt(x * x + y * y + z * z) + 1e-6
+        tv.normal.x, tv.normal.y, tv.normal.z = x / l * 0.6, 0.35 + y / l * 0.6, z / l * 0.6
+      else
+        tv.pos.x, tv.pos.y, tv.pos.z = 0, -400, 0
+        tv.normal.x, tv.normal.y, tv.normal.z = 0, 1, 0
+      end
+      vb:set(base + q, tv)
+    end
+  end
+  local function makeBits()
+    tv = ac.MeshVertex(vec3(), vec3(0, 1, 0), vec2(0, 0))
+    local root = ac.findNodes('staticRoot:yes')
+    B.bits = {}
+    for g, mat in ipairs({ { 0.05, 0.03 }, { 0.62, 0.5 } }) do
+      local total = MAX_BITS + 2                         -- two far away points: never skipped by the camera
+      local vb, live = ac.VertexBuffer(total * 4), ac.VertexBuffer(total * 4)
+      local ib = ac.IndicesBuffer(total * 24)
+      for k = 1, total do
+        for _, b in ipairs({ vb, live }) do
+          writeBit(b, k, nil)
+          if k > MAX_BITS then
+            local w = k == total and 1 or -1
+            tv.pos.x, tv.pos.y, tv.pos.z = 6000 * w, 650 * w, 6000 * w
+            for q = 1, 4 do b:set((k - 1) * 4 + q, tv) end
+          end
+        end
+        for q = 1, 12, 3 do
+          local o, v = (k - 1) * 24 + (q - 1) * 2, (k - 1) * 4
+          ib:set(o + 1, v + IDX[q]); ib:set(o + 2, v + IDX[q + 1]); ib:set(o + 3, v + IDX[q + 2])
+          ib:set(o + 4, v + IDX[q]); ib:set(o + 5, v + IDX[q + 2]); ib:set(o + 6, v + IDX[q + 1])
+        end
+      end
+      local name = 'mkelite_bits_' .. g
+      local m = root:createMesh(name, name .. '_mat', vb, ib, false)
+      for _, p in ipairs({ { 'ksDiffuse', mat[1] }, { 'ksAmbient', mat[1] }, { 'ksSpecular', mat[2] }, { 'ksSpecularEXP', 60 }, { 'ksEmissive', 0 } }) do
+        pcall(function () m:setMaterialProperty(p[1], p[2]) end)
+      end
+      B.bits[g] = { mesh = m, vb = live, list = {}, head = 1, moving = 0 }
+    end
+  end
+  function B.bit(x, y, z, vx, vy, vz, glass, ground)
+    if not B.bits then return end
+    local g = B.bits[glass and 2 or 1]
+    local s = {}
+    for q = 1, 12 do s[q] = rnd(-1, 1) end
+    s[1], s[4], s[7], s[11] = s[1] - 0.6, s[4] + 0.6, s[7] * 0.4, s[11] + 0.7      -- a splinter, never flat to nothing
+    local b = { x = x, y = y, z = z, vx = vx, vy = vy + rnd(0, 1.5), vz = vz, r = rnd(0.005, glass and 0.013 or 0.018), s = s, a = rnd(0, 6.28), t = rnd(0, 6.28),
+      wa = rnd(-20, 20), wt = rnd(-25, 25), g = ground, age = 0, die = rnd(55, 85), hop = 0 }
+    -- a wall ahead? looked up once
+    local v = sqrt(vx * vx + vz * vz)
+    if v > 0.1 and ray(x, y, z, vx / v, 0, vz / v, clamp(v * 1.2, 1, 25)) and abs(hn.y) < 0.6 then b.wx, b.wy, b.wz, b.nx, b.nz = hp.x, hp.y, hp.z, hn.x, hn.z end
+    g.list[g.head] = b
+    g.head = g.head % MAX_BITS + 1
+    g.moving = 1
+  end
+  local function updateBits(dt)
+    for _, g in ipairs(B.bits) do
+      if g.moving > 0 or (g.look or 0) <= 0 then
+        g.look = 1                                       -- lying bits are only checked once a second
+        local moving, dirty = 0, false
+        for k = 1, MAX_BITS do
+          local b = g.list[k]
+          if b then
+            if not b.lie then
+              moving = moving + 1
+              dirty = true
+              b.age = b.age + dt
+              b.vy = b.vy - GRAV * dt
+              local d = 1 - min(0.5, 1.3 * dt)
+              b.vx, b.vz = b.vx * d, b.vz * d
+              b.x, b.y, b.z = b.x + b.vx * dt, b.y + b.vy * dt, b.z + b.vz * dt
+              b.a, b.t = b.a + b.wa * dt, b.t + b.wt * dt
+              if b.nx and (b.x - b.wx) * b.nx + (b.z - b.wz) * b.nz < b.r then       -- at the wall: back off it
+                local into = b.vx * b.nx + b.vz * b.nz
+                if into < 0 then b.vx, b.vz = (b.vx - b.nx * into * 1.25) * 0.7, (b.vz - b.nz * into * 1.25) * 0.7 end
+                local deep = b.r - ((b.x - b.wx) * b.nx + (b.z - b.wz) * b.nz)
+                b.x, b.z, b.nx = b.x + b.nx * deep, b.z + b.nz * deep, nil
+              end
+              if b.vy < 0 and b.y < b.g + 0.35 or b.age > 5 then
+                if ray(b.x, b.y + 0.5, b.z, 0, -1, 0, 3) then
+                  b.g = hp.y
+                  if b.y <= hp.y + b.r * 0.4 then
+                    b.y = hp.y + b.r * 0.4
+                    if b.hop < 2 and b.vy < -1.2 then b.hop = b.hop + 1; b.vy = -b.vy * 0.28; b.vx, b.vz = b.vx * 0.55, b.vz * 0.55
+                    else b.lie, b.age = true, 0 end
+                  end
+                elseif b.age > 5 then g.list[k] = nil; b = nil end
+              end
+              writeBit(g.vb, k, b)
+            else
+              b.age = b.age + (g.moving > 0 and dt or 1)
+              if b.age > b.die then g.list[k] = nil; writeBit(g.vb, k, nil); dirty = true end
+            end
+          end
+        end
+        g.moving = moving
+        if dirty then g.mesh:alterVertices(g.vb) end
+      else g.look = g.look - dt end
+    end
+  end
+
+  local wait, tick = 0, 0
+  function B.update(dt, time)
+    if CFG.debris == 0 then return end
+    if not B.bitsTried and time > 3 then B.bitsTried = true; local ok, e = pcall(makeBits); if not ok then B.bits = nil; note('small bits: ' .. tostring(e)) end end
+    if B.state == 'waiting' and time > 5 then load() end
+    if B.state == 'copies' then wait = wait - dt; if wait <= 0 then wait = 0.4; local ok, e = pcall(copy); if not ok then B.state = 'failed'; note('crash parts: ' .. tostring(e)) end end end
+    dt = min(dt, 0.05)
+    tick = tick + 1
+    local any = false
+    for _, o in ipairs(B.inst) do if o.on then any = true break end end
+    if any then
+      local near = {}
+      for i = 0, (ac.getSim().carsCount or 1) - 1 do
+        local c = ac.getCar(i)
+        if c and (i == 0 or c.isConnected) and c.speedKmh > 4 then
+          local _, S = dims(c)
+          near[#near + 1] = { i = i, x = c.position.x, y = c.position.y, z = c.position.z, vx = c.velocity.x, vz = c.velocity.z, lx = c.look.x, lz = c.look.z,
+            hx = S.x / 2, hz = S.z / 2, inv = c.bodyTransform:inverse() }
+        end
+      end
+      for k, o in ipairs(B.inst) do
+        if o.on then
+          if o.rest then
+            o.rest = o.rest + dt
+            if (tick + k) % 3 == 0 then kick(o, near) end
+            if o.rest and o.rest > o.lie then            -- sinks away
+              local s = 1 - (o.rest - o.lie) / 0.8
+              if s <= 0.02 then free(o) else place(o, s) end
+            end
+          else
+            kick(o, near)
+            fly(o, dt)
+            if o.on then
+              place(o)
+              if not o.shown then o.shown = true; o.meshes:setVisible(true) end
+            end
+          end
+        end
+      end
+    end
+    if B.bits then updateBits(dt) end
+  end
+  function B.clear() for _, o in ipairs(B.inst) do if o.on then free(o) end end end
+end
+
+---------------------------------------------------------------------------------------------------
 -- Every frame
 ---------------------------------------------------------------------------------------------------
 local started, connected, smokeT, keyWas, showStatus = 0, {}, 0, {}, CFG.testKeys ~= 0
@@ -1232,7 +1717,9 @@ local function testHit()
   local kinds = { { 0, 0, -1, 0.35, 2 }, { 0, 0, 1, -0.4, -2 }, { -1, 0, -0.15, 0.9, 0.3 }, { 1, 0, 0.1, -0.9, -0.4 }, { -0.35, 0, -0.95, 0.7, 2 } }
   D.testN = (D.testN or 0) % 6 % #kinds + 1
   local k, dv = kinds[D.testN], 6 + math.random() * 10
-  D.ownHit(D.shape(car, k[1] * dv, 0, k[3] * dv, k[4], 0.45, k[5], math.random(0, 255), true))
+  local p = D.shape(car, k[1] * dv, 0, k[3] * dv, k[4], 0.45, k[5], math.random(0, 255), true)
+  if p then p.spd = max(30, car.speedKmh / 3.6) end      -- counts as a fast one
+  D.ownHit(p)
 end
 
 local function smokeUpdate(dt)
@@ -1295,6 +1782,10 @@ function script.update(dt)
   if not okD and not D.driveErr then D.driveErr = true; pcall(driveOff); note('driving damage failed: ' .. tostring(errD)) end
   pump(dt)
   smokeUpdate(dt)
+  if not (sim.isPaused or sim.isReplayActive) then
+    local okB, errB = pcall(D.debris.update, dt, started)
+    if not okB and not D.debrisErr then D.debrisErr = true; note('crash parts failed: ' .. tostring(errB)) end
+  end
 
   if CFG.testKeys ~= 0 then
     if pressed(0x31) then testHit() end
@@ -1327,6 +1818,7 @@ function script.drawUI()
 end
 
 pcall(function () ac.onRelease(function ()
+  pcall(D.debris.clear)
   for i in pairs(D.cars) do repairCar(i); pcall(moveWheels, i) end
   pcall(function () drive(ac.getCar(0), ac.getSim(), 0.01); driveOff() end)
 end) end)
