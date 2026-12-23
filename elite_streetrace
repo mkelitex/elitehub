@@ -55,7 +55,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-23.9'
+local BUILD = '2026-12-23.10'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -277,6 +277,7 @@ local send   -- set below
 -- leave one at a time with a gap, and the important ones are repeated (receivers ignore repeats).
 local OUT = { list = {}, last = -1e9, GAP_S = 0.3 }
 local SFX = { t = 0 }
+local RUSH                                           -- people running onto the road after the launch, further down
 -- people who dodge cars or are hit by them: everything about it is further down
 local PED = { list = {}, by = {}, cars = {}, heat = {}, tell = {}, lastHit = {}, said = {}, panic = {}, awake = 0, hits = 0, movers = 0, t = 0, frameNo = 0, hit = vec3(), normal = vec3() }
 
@@ -2213,7 +2214,7 @@ function PED.knock(a, vx, vz, thrown)                -- thrown: the car isn't th
     local p, q = B.p[l[3]], B.p[l[4]]
     B.dir[l[1]] = { M3.unit(q[1] - p[1], q[2] - p[2], q[3] - p[3]) }
   end
-  if a.rush then RUSH.back(a) a.rush = nil end
+  if a.rush then RUSH.back(a) a.rush, a.held = nil, nil end
   a.body, a.state, a.from, a.clip, a.lie = B, 'down', nil, nil, 4 + 4 * seed
   PED.awake = PED.awake + 1
   PED.hits = PED.hits + 1
@@ -2619,12 +2620,13 @@ function PED.wish(a)
     local reach = c.long + (c.v > 1.5 and math.max(1.2, c.v * (crowd and 1.4 or 2.2)) or 1.3)
     local hot = not crowd or (c.hot and c.hot > PED.t and ahead > c.hotFrom - 2 and ahead < c.hotTo + 2)
     if hot and ahead > -c.long - 0.8 and ahead < reach then
-      local need = c.wide + (crowd and 0.6 or 0.75) + math.min(c.v, 20) * 0.02
+      local need = c.wide + (crowd and 0.6 or a.rush and 0.45 or 0.75) + math.min(c.v, 20) * 0.02
       local o = math.abs(side)
       local L = crowd and need + 2.6 + (c.panic and 2.5 or 0) or need
       if o < L then
         a.go = a.go or {}
         local g = a.go[c.sid]                        -- keeps to the side it chose
+        if a.rush == 'go' then g = { t = PED.t, s = select(2, PED.seen(c, a.x, a.z)) < 0 and -1 or 1 } a.go[c.sid] = g end
         if not g or PED.t - g.t > 2 then
           local s = side < 0 and -1 or 1
           if o < 0.35 then                           -- right in front of it: away from the road or simply on
@@ -2825,10 +2827,10 @@ end
 -- right after the launch: people from the front rows run into the middle of the road behind the cars, film them for a
 -- few seconds and go back. The staging boxes and everything behind them stay free for the next cars.
 ---------------------------------------------------------------------------------------------------
-local RUSH = { FILM = { a = 'F-----F-FFF-', b = '-F-----F-FFF', c = 'F-F-----F-FF', d = 'FF-F-----F-F', e = 'FFF-F-----F-', f = '-FFF-F-----F' },
-  FROM_M = 4.7, TO_M = 13.5, WIDE_M = 2.9,           -- where they stand: ahead of the race spot, to each side of the middle
-  PEOPLE = 36, OTHERS = 7,                           -- how many, and how many of them without a phone
-  GIRL_M = 0.95, PASSED_M = 3.05 }                   -- room around the starter; both cars have to be 10 ft past her
+RUSH = { FILM = { a = 'F-----F-FFF-', b = '-F-----F-FFF', c = 'F-F-----F-FF', d = 'FF-F-----F-F', e = 'FFF-F-----F-', f = '-FFF-F-----F' },
+  FROM_M = 4.7, TO_M = 15.0, WIDE_M = 3.1,           -- where they stand: ahead of the race spot, to each side of the middle
+  PEOPLE = 76, OTHERS = 14,                          -- how many, and how many of them without a phone
+  GIRL_M = 0.95, MOVED_M = 0.7 }                     -- room around the starter; both cars have rolled this far = launched
 RUSH.SIDE_M = 3.9                                    -- further out than this they may be beside the boxes
 
 function RUSH.place(x, z)                            -- ahead of the race spot, to the side (lane 1 / lane 2)
@@ -2837,14 +2839,14 @@ function RUSH.place(x, z)                            -- ahead of the race spot, 
 end
 function RUSH.world(ahead, side) return SC.cx + SC.fx * ahead + SC.sx * side, SC.cz + SC.fz * ahead + SC.sz * side end
 
-function RUSH.cars()                                 -- the cars of this race, and whether all of them are past the starter
+function RUSH.cars()                                 -- the cars of this race, and whether all of them have launched
   local n, past, mx, mz = 0, 0, 0, 0
   for _, sid in ipairs({ R.a, R.b }) do
     local c = sid >= 0 and U.carBySid(sid)
     if c then
       local ahead, side = RUSH.place(c.position.x, c.position.z)
       n, mx, mz = n + 1, mx + c.position.x, mz + c.position.z
-      if ahead >= CFG.STARTER_AHEAD_M + RUSH.PASSED_M and math.abs(side) < 12 then past = past + 1 end
+      if ahead >= CFG.STAGE_AHEAD_M + RUSH.MOVED_M and math.abs(side) < 12 then past = past + 1 end
     end
   end
   return n, past, n > 0 and mx / n, n > 0 and mz / n
@@ -2856,18 +2858,18 @@ function RUSH.update()
   if now < R.go then return end
   local n, past = RUSH.cars()
   local test = CFG.TEST_MODE ~= 0
-  if n > 0 and past == n and (test or n == 2) or test and now > R.go + 2500 then
+  if n > 0 and past == n and (test or n == 2) or test and now > R.go + 1900 then
     RUSH.done = R.go
-    if now < R.go + 15000 then RUSH.go(math.floor(R.go / 100) % 100000) end
+    if now < R.go + 15000 then RUSH.go(math.floor(R.go / 100) % 100000, past < n) end
   elseif now > R.go + 15000 then RUSH.done = R.go end  -- somebody never got going
 end
 
-function RUSH.go(seed)
+function RUSH.go(seed, anyway)
   -- the same people on every PC: chosen by numbers, not by chance
   local function dice(id, k) return ((id * 0.61803 + seed * 0.7548 + k * 0.5698) * 7.13) % 1 end
   local sides, spots = { {}, {} }, { { CFG.STARTER_AHEAD_M, 0 } }
   for k, b in ipairs(CW.blocks) do
-    if b.root and not b.fin and b.row <= 2 then
+    if b.root and not b.fin and b.row <= 3 then
       for i = 0, 11 do
         local h = PED.person(b, i)
         local ahead, side = RUSH.place(h.x, h.z)
@@ -2890,7 +2892,7 @@ function RUSH.go(seed)
     end
     -- in columns along the road: who stands furthest forward runs furthest in, so nobody has to cross anybody
     table.sort(pick, function (p, q) return p.ahead < q.ahead or p.ahead == q.ahead and p.id < q.id end)
-    local deep = 3
+    local deep = 4
     local columns = math.max(math.ceil(#pick / deep), 1)
     for c = 1, columns do
       local C = {}
@@ -2920,7 +2922,8 @@ function RUSH.go(seed)
             local x, z = RUSH.world(ahead, side * sign)
             a.base, a.rush, a.tw = a.home, 'go', 1
             a.home = { x = x, z = z, y = PED.floor(x, a.y, z) or a.y, fx = SC.fx, fz = SC.fz }
-            a.wait, a.top, a.late = PED.t + 0.35 * dice(p.id, 4), 3.7 + 1.2 * dice(p.id, 5), 0.15
+            a.wait, a.top, a.late = PED.t + 0.12 * dice(p.id, 4), 5.0 + 1.1 * dice(p.id, 5), 0.1
+            a.held, a.spot = not anyway, ahead
           end
         end
       end
@@ -2940,7 +2943,28 @@ function RUSH.via(a, x, z)
   return x, z
 end
 
+-- They follow the cars like a wave: everybody sets off as soon as the cars will be past his spot by the time he is
+-- on the road. So the first ones run while the cars are still beside the starter.
+function RUSH.clear(a)
+  local _, side = RUSH.place(a.x, a.z)
+  local time = math.max(math.abs(side) - 2.7, 0) / a.top + 0.3
+  for _, sid in ipairs({ R.a, R.b }) do
+    for _, c in ipairs(PED.cars) do
+      if c.sid == sid then
+        local ahead = RUSH.place(c.x, c.z)
+        local v = c.vx * SC.fx + c.vz * SC.fz
+        if ahead - c.hl + v * time + (v > 1 and 1.5 * time * time or 0) < a.spot + 0.1 then return false end
+      end
+    end
+  end
+  return true
+end
+
 function RUSH.step(a)                                -- where to look, and when it is time to go back
+  if a.held then
+    if PED.t > a.wait + 6 then RUSH.back(a) return end -- a car has stopped halfway
+    if PED.t >= a.wait and RUSH.clear(a) then a.held = false end
+  end
   local n, _, mx, mz = RUSH.cars()
   if n > 0 and R.state == 'RACE' then
     local dx, dz = mx - a.home.x, mz - a.home.z
@@ -2952,7 +2976,7 @@ function RUSH.step(a)                                -- where to look, and when 
   if a.there and PED.t > a.there + CFG.CROWD_RUSH_S + ((a.id * 0.382) % 1 - 0.5) * 0.6 or PED.t > a.wait + 12 then RUSH.back(a) end
 end
 function RUSH.back(a)
-  if a.rush == 'go' then a.home, a.rush = a.base, 'back' end
+  if a.rush == 'go' then a.home, a.rush, a.held = a.base, 'back', nil end
 end
 
 -- the block's own animation turns heads and trunks towards the cars as seen from the kerb. Somebody who has turned
@@ -3001,10 +3025,15 @@ function PED.move(a, dt)
   if a.rush == 'go' then RUSH.step(a) end
   local h = a.home
   local tx, tz, scared = PED.wish(a)
-  if a.rush and not scared then tx, tz = RUSH.via(a, tx, tz) end
+  if a.held then tx, tz, scared = a.x, a.z, false
+  elseif a.rush and not scared then tx, tz = RUSH.via(a, tx, tz) end
   if scared then a.calm = PED.t + (a.rush and 0.1 or 1.0 + (a.id * 0.33 % 1) * 1.6)
   elseif PED.t < (a.calm or 0) then tx, tz = a.tx or a.x, a.tz or a.z end      -- waits a moment before walking back
   local waiting = PED.t - a.born < a.late and scared
+  if a.rush == 'go' and a.there and scared then      -- stands there filming: needs a moment to notice the car
+    a.alarm = a.alarm or PED.t
+    if PED.t < a.alarm + 0.2 + 0.6 * ((a.id * 0.618) % 1) then waiting = true end
+  else a.alarm = nil end
   a.tx, a.tz = tx, tz
   local dx, dz = tx - a.x, tz - a.z
   local d = math.sqrt(dx * dx + dz * dz)
@@ -3012,7 +3041,7 @@ function PED.move(a, dt)
   local want
   if PED.t < (a.run or 0) then want = math.min(a.top, d * 5)
   elseif back and a.q then want = d > 1.2 and 1.35 + math.min(d * 0.4, 2.2) or (h.v or 1.3) + d * 0.6    -- catches up with his place in the line
-  elseif a.rush == 'go' and not scared then want = PED.t < a.wait and 0 or math.min(a.top, d * 4)
+  elseif a.rush == 'go' and not scared then want = (a.held or PED.t < a.wait) and 0 or math.min(a.top, d * 4.5)
   elseif a.rush and not scared then want = math.min(2.1, d * 3)
   else want = math.min(scared and 2.6 or 1.4, d * 3) end
   if waiting then
@@ -3020,7 +3049,7 @@ function PED.move(a, dt)
     if a.q then dx, dz, d = h.fx, h.fz, 1 end
   end
   if d < 0.06 and not (back and a.q) then want = 0 end
-  a.v = a.v + U.clamp(want - a.v, -12 * dt, (a.b and 5 or 8) * dt)
+  a.v = a.v + U.clamp(want - a.v, -12 * dt, (a.rush and 11 or a.b and 5 or 8) * dt)
   if d > 1e-4 and a.v > 0 then
     local s = waiting and a.v * dt or math.min(a.v * dt, d)
     a.x, a.z = a.x + dx / d * s, a.z + dz / d * s
