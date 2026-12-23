@@ -17,7 +17,7 @@
 --   drive = 1           ; how strongly damage changes the driving: 0 off ... 1 normal ... 2 brutal
 --   ffb = 1             ; the steering wheel part of it: 0 off ... 1 normal ... 1.5
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-23.11'
+local BUILD = '2026-12-23.12'
 
 local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1 }
 pcall(function ()
@@ -170,7 +170,13 @@ end
 -- Cars prepared with the MkElite Damage Packer carry crumpled versions of their panels, sleeping (shrunk to a dot).
 --   MKDZ_<zone>_<level>_<px>_<py>_<pz>_<nx>_<nz>_<depth>_<radius>_<seed>  >  node  >  MKD_<zone><level>_<cm>_<panel>
 function D.readPacked(c, ref, name, zones)
-  local node = ref:getParent()
+  local node, inner = ref:getParent(), nil
+  for _ = 1, 40 do                                       -- undamaged pieces sit under the same nodes as in the original
+    if (node:name() or ''):sub(1, 5) == 'NMKD_' then break end
+    local tr = node:getTransformationRaw()
+    inner = inner and inner:mul(tr) or tr:clone()
+    node = node:getParent()
+  end
   local zn = node:getParent():name()
   local z = zones[zn]
   if not z then
@@ -193,7 +199,10 @@ function D.readPacked(c, ref, name, zones)
   if p.level == 0 then                                   -- the undamaged piece, and where it sits
     t.clean[piece] = p
     local ctr, rad = ref:boundingSphere()
-    if ctr then t.spot[piece] = { x = ctr.x, y = ctr.y, z = ctr.z, r = rad } end
+    if ctr then
+      if inner then rad = rad * max(1, sqrt(inner.row1.x ^ 2 + inner.row1.y ^ 2 + inner.row1.z ^ 2)); ctr = inner:transformPoint(ctr) end
+      t.spot[piece] = { x = ctr.x, y = ctr.y, z = ctr.z, r = rad }
+    end
   else t[#t + 1] = p end
   ref:setVisible(false)
 end
@@ -566,10 +575,12 @@ local function pushLocked(c, info)
       local of = c.pack and not mesh.inside and c.pack.of[mesh.name]
       if of then
         for _, p in ipairs(of) do
-          if level[p.zone] == p.level and (not best or not best[p.piece] or p.cm > best[p.piece].cm) then best = best or {}; best[p.piece] = p end
+          -- (hardly moved: the original stays. Panes only if they moved visibly; a swapped one can flicker against its twin)
+          if level[p.zone] == p.level and p.cm >= (mesh.glass and 5 or 3) and (not best or not best[p.piece] or p.cm > best[p.piece].cm) then best = best or {}; best[p.piece] = p end
         end
         if best then for id, p in pairs(of.clean) do best[id] = best[id] or p end end
       end
+      if c.pack and not best and (of or mesh.glass and mesh.size > 0.6) then mesh.A = nil end      -- prepared, but this dent doesn't reach it
       mesh.want = best
       breathe()
     end
