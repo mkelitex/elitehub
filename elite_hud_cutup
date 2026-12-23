@@ -8,7 +8,7 @@
   - Every module can be switched on/off, dragged and resized (settings window)
   - H hides/unhides the HUD (changeable in settings), J opens/closes the settings window
   - Settings: press J, the gear icon on the drag timer, or the chat "extras" menu
-  - 10 themes + the ProStreet layout, picked in settings
+  - 10 themes + the ProStreet and ELITE layouts, picked in settings; any of them can float in 3D at the car
 
   IMAGE SKINS
   Images are read from the player's PC:  <AC folder>/apps/lua/mkelite_hud/<theme id>/
@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'cutup'
-local HUD_BUILD = '2026-12-22.7'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-23.1'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -184,6 +184,9 @@ local THEMES = {
 -- ProStreet: its own layout, not just colours (NFS ProStreet: curved segment tach on the right with the boost as a
 -- green line along it, no numbers, red gear box, digital readouts). Drawn entirely in code, no images.
 THEMES[#THEMES + 1] = { id = 'prostreet', name = 'ProStreet', style = 'prostreet', band = rgbm(0.05, 0.05, 0.06, 0.75), edgeIn = rgbm(0.62, 0.63, 0.66, 0.60), edgeOut = rgbm(0.00, 0.00, 0.00, 0.60), red = rgbm(0.92, 0.12, 0.10, 0.95), tick = rgbm(1.00, 1.00, 1.00, 1.00), label = rgbm(1.00, 1.00, 1.00, 1.00), plate = rgbm(0.07, 0.07, 0.08, 0.78), text = rgbm(1.00, 1.00, 1.00, 1.00), unit = rgbm(0.85, 0.86, 0.88, 1.00), draft = rgbm(1.00, 1.00, 1.00, 1.00), needle = rgbm(1.00, 1.00, 1.00, 1.00), accent = rgbm(0.47, 0.95, 0.22, 1.00), panel = rgbm(0.05, 0.05, 0.06, 0.90), panelHead = rgbm(0.10, 0.10, 0.11, 0.96), glow = nil }
+-- ELITE: two glass rings with light bands (left: speed, gear, RPM; right: live track map, compass, boost).
+-- Artwork from the repo's elitehud folder; until it's there (or if it can't load) plain rings are drawn.
+THEMES[#THEMES + 1] = { id = 'elite', name = 'ELITE', style = 'elite', band = rgbm(0.10, 0.02, 0.03, 0.60), edgeIn = rgbm(1.00, 0.80, 0.80, 0.60), edgeOut = rgbm(0.00, 0.00, 0.00, 0.50), red = rgbm(1.00, 0.10, 0.12, 0.95), tick = rgbm(1.00, 0.85, 0.85, 0.95), label = rgbm(1.00, 0.92, 0.92, 1.00), plate = rgbm(0.05, 0.02, 0.03, 0.62), text = rgbm(1.00, 1.00, 1.00, 1.00), unit = rgbm(1.00, 0.62, 0.62, 1.00), draft = rgbm(1.00, 1.00, 1.00, 1.00), needle = rgbm(1.00, 1.00, 1.00, 1.00), accent = rgbm(1.00, 0.24, 0.26, 1.00), panel = rgbm(0.05, 0.02, 0.03, 0.88), panelHead = rgbm(0.16, 0.03, 0.05, 0.95), glow = rgbm(1.00, 0.12, 0.16, 0.55) }
 local THEME_BY_ID = {}
 for _, t in ipairs(THEMES) do THEME_BY_ID[t.id] = t end
 
@@ -206,8 +209,8 @@ local ROWS = {
 ---------------------------------------------------------------------------
 
 local MODULES = {
-  { id = 'rpm',    name = 'RPM gauge',          w = 270, h = 520, x = 0.007,  y = 0.035, s = 1.92, ps = { x = 0.875, y = 0.324, s = 1.0 } },
-  { id = 'boost',  name = 'Boost gauge',        w = 200, h = 440, x = 0.885,  y = 0.540, s = 1.0 },
+  { id = 'rpm',    name = 'RPM gauge',          w = 270, h = 520, x = 0.007,  y = 0.035, s = 1.92, ps = { x = 0.875, y = 0.324, s = 1.0 }, el = { x = 0.0420, y = 0.5650, s = 1.0 } },
+  { id = 'boost',  name = 'Boost gauge',        w = 200, h = 440, x = 0.885,  y = 0.540, s = 1.0, el = { x = 0.7393, y = 0.5650, s = 1.0 } },
   { id = 'shift',  name = 'Shift light',        w = 90,  h = 90,  x = 0.477,  y = 0.140, s = 1.0, ps = { x = 0.4766, y = 0.870, s = 1.0 } },
   { id = 'speed',  name = 'Speed',              w = 280, h = 80,  x = 0.800,  y = 0.300, s = 1.0, ps = { x = 0.8335, y = 0.594, s = 1.38 } },
   { id = 'draft',  name = 'Drafting',           w = 280, h = 50,  x = 0.800,  y = 0.374, s = 1.0, ps = { x = 0.8406, y = 0.440, s = 1.0 } },
@@ -218,18 +221,18 @@ local MODULES = {
   { id = 'drift',  name = 'Drift score',        w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'drift' and 0.200 or 0.010, s = 1.0 },
   { id = 'cutup',  name = 'Cut up score',       w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'cutup' and 0.035 or 0.010, s = 1.0 },
   { id = 'progress', name = 'Race progress (drag strip)', w = 150, h = 380, x = 0.195, y = 0.400, s = 1.0 },
-  { id = 'board',  name = 'Leaderboard (L)',    w = 340, h = 354, x = 0.010, y = 0.420, s = 1.0 },
+  { id = 'board',  name = 'Leaderboard (L)',    w = 340, h = 354, x = 0.010, y = 0.420, s = 1.0, el = { x = 0.0100, y = 0.1500, s = 1.0 } },
   -- Drag Plus (DK.DP)
   { id = 'dp_tires',  name = 'Tire temps',       w = 210, h = 105, x = 0.0050, y = 0.905, s = 0.9, ps = { x = 0.0070, y = 0.894, s = 1.0 } },
   { id = 'dp_trac',   name = 'Traction meter',   w = 210, h = 105, x = 0.3960, y = 0.894, off = true, s = 1.0, ps = { x = 0.1195, y = 0.894, s = 1.0 } },
   { id = 'dp_g',      name = 'G-force + wheelie', w = 210, h = 105, x = 0.5100, y = 0.894, off = true, s = 1.0, ps = { x = 0.2320, y = 0.894, s = 1.0 } },
-  { id = 'dp_cond',   name = 'Track conditions', w = 250, h = 105, x = 0.6240, y = 0.894, off = true, s = 1.0, ps = { x = 0.3445, y = 0.894, s = 1.0 } },
+  { id = 'dp_cond',   name = 'Track conditions', w = 250, h = 105, x = 0.6240, y = 0.894, off = true, s = 1.0, ps = { x = 0.3445, y = 0.894, s = 1.0 }, el = { x = 0.6050, y = 0.8940, s = 1.0 } },
   { id = 'dp_burn',   name = 'Burnout coach',    w = 540, h = 84,  x = 0.3594, y = 0.655, off = true, s = 1.0 },
   { id = 'dp_delta',  name = 'Live delta',       w = 230, h = 70,  x = 0.2850, y = 0.270, off = true, s = 1.0 },
   { id = 'dp_gap',    name = 'Rival gap',        w = 230, h = 70,  x = 0.2850, y = 0.345, off = true, s = 1.0 },
   { id = 'dp_launch', name = 'Launch report',    w = 230, h = 150, x = 0.2850, y = 0.420, off = true, s = 1.0 },
   { id = 'dp_slip',   name = 'Time slip',        w = 300, h = 342, x = 0.6100, y = 0.325, off = true, s = 1.0 },
-  { id = 'dp_log',    name = 'Run log + dial-in', w = 180, h = 190, x = 0.7770, y = 0.710, off = true, s = 1.0 },
+  { id = 'dp_log',    name = 'Run log + dial-in', w = 180, h = 190, x = 0.7770, y = 0.710, off = true, s = 1.0, el = { x = 0.6650, y = 0.7100, s = 1.0 } },
 }
 
 local LAYOUT_VERSION = 8
@@ -284,6 +287,8 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   cu_tick = true,         -- cut up: tick sound while driving oncoming
   cu_best = 0,            -- best cut up run
   dp_on = true, dp_tempF = true, dp_tireWin = 12, dp_slipSec = 15, dp_dial = 0,    -- Drag Plus (temperature window in °C)
+  hud3d = false, hud3dCurve = 1.0,                 -- HUD floats in 3D at the car; how much it wraps around you
+  el_page = 0,                                     -- ELITE right ring: 0 = by itself, 1 = map, 2 = drag timer
   sc_enabled = true,      -- showcase cameras after 10 s parked with no input
   fl_enabled = true,      -- KERS exhaust pops
   fl_size = 0.6,          -- their flame size (CSP's default flame particle is 0.2)
@@ -297,8 +302,8 @@ for _, m in ipairs(MODULES) do
   defaults['x_' .. m.id]  = m.x
   defaults['y_' .. m.id]  = m.y
   defaults['s_' .. m.id]  = m.s
-  if m.ps then   -- each layout style keeps its own positions for these (-9 = never saved: use that style's defaults)
-    for _, pre in ipairs({ 'lc_', 'lp_' }) do
+  if m.ps or m.el then   -- each layout style keeps its own positions for these (-9 = never saved: use that style's defaults)
+    for _, pre in ipairs({ 'lc_', 'lp_', 'le_' }) do
       defaults[pre .. 'x_' .. m.id], defaults[pre .. 'y_' .. m.id], defaults[pre .. 's_' .. m.id] = -9, -9, -9
     end
   end
@@ -2497,6 +2502,7 @@ local RPM = { cx = 300, cy = 260, R = 280, a0 = math.rad(125), a1 = math.rad(235
 
 function draw.rpm(o, k, car)
   if DK.isPS() then return DK.psRpm(o, k, car) end
+  if DK.isEL() then return DK.EL.rpm(o, k, car, editMode) end
   local th = theme()
   local lim = shift.limiter
   local maxScale = math.ceil((lim + 250) / 1000) * 1000
@@ -2586,6 +2592,7 @@ local function updateBoostFx(car, dt)
 end
 
 function draw.boost(o, k, car)
+  if DK.isEL() then return DK.EL.nav(o, k, car, editMode) end
   -- shake: smooth jitter that grows with the square of the intensity
   local fx = boostFx
   if fx.intensity > 0 then
@@ -3228,6 +3235,7 @@ DK.PS_TACH = { cx = -1210, cy = 400, R = 1360, top = -math.asin(390 / 1360), bot
 DK.PS_BOOST_MIN = 30      -- boost line full scale: 30 psi, or the car's peak seen so far if higher
 
 function DK.isPS() return theme().style == 'prostreet' end
+function DK.isEL() return theme().style == 'elite' end
 
 -- picking a theme of another layout style swaps the cluster module positions: each style keeps its own
 function DK.setTheme(id)
@@ -3235,19 +3243,24 @@ function DK.setTheme(id)
   S.theme = id
   local new = theme().style or 'classic'
   if old == new then return end
-  local pre = { classic = 'lc_', prostreet = 'lp_' }
+  local pre = { classic = 'lc_', prostreet = 'lp_', elite = 'le_' }
   for _, m in ipairs(MODULES) do
-    if m.ps then
+    if DK.spot(m, old) ~= DK.spot(m, new) then
       local po, pn = pre[old], pre[new]
       S[po .. 'x_' .. m.id], S[po .. 'y_' .. m.id], S[po .. 's_' .. m.id] = S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id]
       if (S[pn .. 'x_' .. m.id] or -9) > -5 then
         S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = S[pn .. 'x_' .. m.id], S[pn .. 'y_' .. m.id], S[pn .. 's_' .. m.id]
       else
-        local d = new == 'prostreet' and m.ps or m
+        local d = DK.spot(m, new)
         S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = d.x, d.y, d.s
       end
     end
   end
+end
+-- where a module sits by default in a layout style
+function DK.spot(m, style)
+  style = style or theme().style
+  return style == 'prostreet' and m.ps or style == 'elite' and m.el or m
 end
 
 -- white text with a dark outline, like the game's pop-up text
@@ -3443,6 +3456,746 @@ function DK.psDrag(o, k)
 end
 
 ---------------------------------------------------------------------------
+-- ELITE layout (theme 'elite'). Module units: 420 x 420 per ring, centre 210 / 210.
+---------------------------------------------------------------------------
+DK.EL = (function ()
+  local E = { size = { rpm = 420, boost = 420 },
+    -- what sits in which ring (left: rpm module, right: boost module); each still has its own switch in J
+    home = { speed = 'rpm', shift = 'rpm', rating = 'rpm', draft = 'rpm', dp_tires = 'rpm',
+             drag = 'boost', race = 'boost', progress = 'boost', drift = 'boost', cutup = 'boost' },
+    hold = 0, page = 'map', swap = 1,
+    spin = 0, rpmV = 0, boostV = 0, range = 200, boot = 0, bootT = nil, psiPeak = 0 }
+  local SRC = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elitehud/'
+  local NAMES = { 'glass', 'sheen', 'rim', 'rimglow', 'inner', 'ticks', 'orbit', 'band', 'bandglow', 'bandcore', 'track', 'flare', 'arrow', 'shift',
+                  'digits', 'digitsglow', 'font', 'fontsmall' }
+  local RED, HOT, DEEP, GREEN, WHITE = rgbm(1, 0.13, 0.15, 1), rgbm(1, 0.50, 0.34, 1), rgbm(0.72, 0.02, 0.06, 1), rgbm(0.20, 1, 0.42, 1), rgbm(1, 1, 1, 1)
+  local A0, SWEEP = math.rad(125), math.rad(290)         -- the band starts lower left and runs clockwise to lower right
+  local CHARS, WIDTH, INDEX = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:/+%!\194\176,', { 1.414, 1.372, 1.394, 1.434, 1.165, 1.123, 1.415, 1.419, 0.374, 1.114, 1.310, 1.081, 1.825, 1.508, 1.394, 1.294, 1.394, 1.356, 1.392, 1.245, 1.378, 1.331, 2.163, 1.414, 1.414, 1.330, 1.266, 1.266, 1.266, 1.266, 1.331, 1.266, 1.266, 1.289, 1.266, 1.289, 0.291, 0.665, 0.291, 0.665, 0.910, 2.514, 0.369, 0.832, 0.291 }, {}
+  do
+    local i = 0
+    for c in CHARS:gmatch('[%z\1-\127\194-\244][\128-\191]*') do INDEX[c] = i; i = i + 1 end
+  end
+  E.A0, E.SWEEP, E.names = A0, SWEEP, NAMES
+
+  function E.path(name) return SRC .. name .. '.png' end
+  function E.ready()
+    if E.ok then return true end
+    local all = true
+    for _, n in ipairs(NAMES) do if not ui.isImageReady(E.path(n)) then all = false end end   -- asking also starts loading them
+    E.ok = all
+    return all
+  end
+
+  local function mix(a, b, t) return rgbm(lerp(a.r, b.r, t), lerp(a.g, b.g, t), lerp(a.b, b.b, t), lerp(a.mult, b.mult, t)) end
+  local U1, U2, U3, U4 = vec2(0, 0), vec2(1, 0), vec2(1, 1), vec2(0, 1)
+  -- a square image around a point, turned by rot
+  local function img(name, x, y, half, tint, rot)
+    if not rot then
+      ui.drawImageQuad(E.path(name), vec2(x - half, y - half), vec2(x + half, y - half), vec2(x + half, y + half), vec2(x - half, y + half), A(tint), U1, U2, U3, U4)
+      return
+    end
+    local cs, sn = math.cos(rot) * half, math.sin(rot) * half
+    ui.drawImageQuad(E.path(name), vec2(x - cs + sn, y - sn - cs), vec2(x + cs + sn, y + sn - cs), vec2(x + cs - sn, y + sn + cs), vec2(x - cs - sn, y - sn + cs),
+      A(tint), U1, U2, U3, U4)
+  end
+  -- the slice of a ring image between two angles; tint = colour or function (0..1 along the slice)
+  local function slice(name, x, y, k, a, b, tint)
+    if math.abs(b - a) < 1e-4 then return end
+    local n = math.max(1, math.ceil(math.abs(b - a) / math.rad(9)))
+    local h = (b - a) / n * 0.5
+    local out = 206 / math.cos(h)
+    local path = E.path(name)
+    local function at(ang, r)
+      local cs, sn = math.cos(ang), math.sin(ang)
+      return vec2(x + cs * r * k, y + sn * r * k), vec2(0.5 + cs * r / 420, 0.5 + sn * r / 420)
+    end
+    for i = 0, n - 1 do
+      local m = a + (2 * i + 1) * h
+      local p0, u0 = at(m - h, 206)
+      local p1, u1 = at(m, out)
+      local p2, u2 = at(m + h, 206)
+      local c = type(tint) == 'function' and tint((i + 0.5) / n) or tint
+      ui.drawImageQuad(path, vec2(x, y), p0, p1, p2, A(c), vec2(0.5, 0.5), u0, u1, u2)
+    end
+  end
+  -- numbers from the sheet, centred; h = height of a digit
+  local function number(str, x, y, h, col, glow)
+    if not E.ok then return text(str, h * 1.3, vec2(x, y), col, 0.5, glow) end
+    local q = h / 92
+    local w, cw, ch = 104 * q, 64 * q, 80 * q
+    local x0 = x - w * (#str - 1) * 0.5
+    for pass = 1, 2 do
+      local path, c = E.path(pass == 1 and 'digitsglow' or 'digits'), pass == 1 and glow or col
+      for i = 1, #str do
+        local ix = (('0123456789RN'):find(str:sub(i, i), 1, true) or 1) - 1
+        local cx = x0 + (i - 1) * w
+        local u0, u1 = ix / 12, (ix + 1) / 12
+        ui.drawImageQuad(path, vec2(cx - cw, y - ch), vec2(cx + cw, y - ch), vec2(cx + cw, y + ch), vec2(cx - cw, y + ch), A(c),
+          vec2(u0, 0), vec2(u1, 0), vec2(u1, 1), vec2(u0, 1))
+      end
+    end
+  end
+  -- small lettering in the same style. h = letter height, align 0 left / 0.5 centre / 1 right, maxW: shrink to fit.
+  -- Returns the width.
+  local function put(str, x, y, h, col, align, glow, maxW)
+    str = tostring(str):upper()
+    local list, w = {}, 0
+    for c in str:gmatch('[%z\1-\127\194-\244][\128-\191]*') do
+      local i = INDEX[c]
+      local a = i and WIDTH[i + 1] + 0.13 or 0.55
+      list[#list + 1] = { i, w + a * 0.5 }
+      w = w + a
+    end
+    if maxW and w * h > maxW then h = maxW / w end
+    local x0 = x - w * h * (align or 0)
+    if not E.ok then
+      text(str, h * 1.45, vec2(x, y), col, align, glow)
+      return w * h
+    end
+    local small = h < 17
+    local path, r = E.path(small and 'fontsmall' or 'font'), h * (small and 38 / 15 or 86 / 34) * 0.5
+    if glow then
+      local n = math.max(1, math.floor(w * h / (h * 2.2)))
+      for i = 0, n - 1 do ui.drawImageQuad(E.path('flare'), vec2(x0 + w * h * (i + 0.5) / n - h * 2.6, y - h * 2), vec2(x0 + w * h * (i + 0.5) / n + h * 2.6, y - h * 2),
+        vec2(x0 + w * h * (i + 0.5) / n + h * 2.6, y + h * 2), vec2(x0 + w * h * (i + 0.5) / n - h * 2.6, y + h * 2), A(fade(glow, 0.45)), U1, U2, U3, U4) end
+    end
+    local tint = A(col)
+    for _, g in ipairs(list) do
+      if g[1] then
+        local cx, u, v = x0 + g[2] * h, (g[1] % 8) / 8, math.floor(g[1] / 8) / 6
+        ui.drawImageQuad(path, vec2(cx - r, y - r), vec2(cx + r, y - r), vec2(cx + r, y + r), vec2(cx - r, y + r), tint,
+          vec2(u, v), vec2(u + 1 / 8, v), vec2(u + 1 / 8, v + 1 / 6), vec2(u, v + 1 / 6))
+      end
+    end
+    return w * h
+  end
+
+  local function easeOut(t) t = 1 - clamp(t, 0, 1); return 1 - t * t * t end
+  function E.update(car, dt)
+    if not DK.isEL() then E.boot = 0 return end
+    E.boot = math.min(1.2, E.boot + dt)                  -- rings sweep in when the skin comes on
+    E.rpmV = E.rpmV + ((car.rpm or 0) - E.rpmV) * math.min(1, dt * 22)
+    local psi = (car.turboBoost or 0) * 14.5038
+    E.psiPeak = math.max(E.psiPeak, psi)
+    E.boostV = E.boostV + (psi - E.boostV) * math.min(1, dt * 14)
+    E.spin = (E.spin + dt * (0.05 + (car.speedKmh or 0) * 0.0035)) % (2 * math.pi)
+    E.range = E.range + (110 + math.min(260, car.speedKmh or 0) * 0.9 - E.range) * math.min(1, dt * 1.2)
+    E.t = (E.t or 0) + dt
+    pcall(E.buildMap)
+    local okP, errP = pcall(E.pick, dt)
+    if not okP and not E.err then E.err = true; ac.log('MkElite HUD: ELITE page failed: ' .. tostring(errP)) end
+  end
+
+  -- the track, from its AI line, a few points per frame
+  function E.buildMap()
+    local M = E.map
+    if M and M.done then return end
+    if not M then
+      M = { pts = {}, i = 0, n = 0 }
+      E.map = M
+      local has = true
+      pcall(function () if ac.hasTrackSpline then has = ac.hasTrackSpline() end end)
+      local len = 0
+      pcall(function () len = ac.getSim().trackLengthM or 0 end)
+      if not has or not len or len < 50 or len ~= len then M.done = true return end
+      M.n = math.floor(clamp(len / 9, 40, 2400))
+    end
+    for _ = 1, 40 do
+      if M.i > M.n then M.done = true break end
+      local p = ac.trackProgressToWorldCoordinate(M.i / M.n)
+      M.i = M.i + 1
+      if p and p.x == p.x then M.pts[#M.pts + 1] = { p.x, p.z } end
+    end
+  end
+
+  -- glass, rim and ticks: shared by both rings
+  local function dial(x, y, k, tint, turn, on)
+    local half = 210 * k
+    img('glass', x, y, half, fade(WHITE, on))
+    img('sheen', x, y, half, fade(WHITE, on))
+    local a1 = math.rad(-128) + math.pi * 2 * easeOut(on)
+    if on >= 1 then
+      img('rimglow', x, y, half, tint)
+      img('rim', x, y, half, mix(tint, WHITE, 0.85))
+    else
+      slice('rimglow', x, y, k, math.rad(-128), a1, tint)
+      slice('rim', x, y, k, math.rad(-128), a1, WHITE)
+    end
+    img('inner', x, y, half, fade(mix(tint, WHITE, 0.35), 0.8 * on))
+    img('ticks', x, y, half, fade(mix(tint, WHITE, 0.15), 0.9 * on), turn)
+  end
+  -- the light band from its start to v (0..1); dir -1 = mirrored for the right ring
+  local function band(x, y, k, v, dir, state, on)
+    local a = dir > 0 and A0 or math.pi - A0
+    local full = SWEEP * dir
+    slice('track', x, y, k, a, a + full * on, fade(mix(RED, WHITE, 0.25), 0.75))
+    v = clamp(v, 0, 1) * on
+    if v <= 0.002 then return a, 0 end
+    local flash = state == 'red' and (math.sin((E.t or 0) * 42) > 0 and 1 or 0.45) or 1
+    local function col(t)
+      t = t * v
+      if state == 'green' then return mix(rgbm(0.05, 0.55, 0.22, 1), GREEN, t) end
+      if state == 'red' then return fade(mix(RED, WHITE, 0.55), flash) end
+      return t < 0.6 and mix(DEEP, RED, t / 0.6) or mix(RED, HOT, (t - 0.6) / 0.4)
+    end
+    slice('bandglow', x, y, k, a, a + full * v, function (t) return fade(col(t), 0.95) end)
+    slice('band', x, y, k, a, a + full * v, col)
+    slice('bandcore', x, y, k, a, a + full * v, function (t) return rgbm(1, 0.94, 0.92, (0.25 + 0.75 * t) * flash) end)
+    local h = a + full * v                               -- the hot end
+    local hx, hy = x + math.cos(h) * 125 * k, y + math.sin(h) * 125 * k
+    img('flare', hx, hy, 46 * k, fade(col(1), 0.85))
+    for r = 0, 1 do
+      local p1, p2 = vec2(x + math.cos(h) * 104 * k, y + math.sin(h) * 104 * k), vec2(x + math.cos(h) * 145 * k, y + math.sin(h) * 145 * k)
+      D.line(p1, p2, r == 0 and fade(col(1), 0.5) or rgbm(1, 1, 1, 0.95), (r == 0 and 5 or 2) * k)
+    end
+    return h, v
+  end
+
+  -- plain rings while the artwork isn't there
+  local function plain(x, y, k, v, dir, col)
+    D.circleF(vec2(x, y), 150 * k, rgbm(0.03, 0.02, 0.03, 0.55), 64)
+    D.circle(vec2(x, y), 150 * k, rgbm(1, 0.15, 0.17, 0.35), 64, 7 * k)
+    D.circle(vec2(x, y), 150 * k, rgbm(1, 0.9, 0.9, 0.95), 64, 2 * k)
+    local a = dir > 0 and A0 or math.pi - A0
+    local function part(to, c, w)
+      local b = a + SWEEP * dir * to
+      arc(vec2(x, y), 125 * k, math.min(a, b), math.max(a, b), c, w * k)
+    end
+    part(1, rgbm(0.5, 0.05, 0.07, 0.35), 38)
+    if v > 0.002 then part(v, col, 38) end
+  end
+
+  -- tires: an arc outside the ring per wheel, in the colour of its temperature, the numbers in the corners
+  local function tires(x, y, k, on)
+    local M = DK.DP
+    if not S.on_dp_tires or not S.dp_on or not M or not M.tireState then return end
+    for i = 0, 3 do
+      local t = M.tires[i] or {}
+      local left, front = i % 2 == 0, i < 2
+      local mid = math.rad(front and (left and -135 or -45) or (left and 135 or 45))
+      local col = rgbm(1, 1, 1, 0.16)
+      if t.core then local _, c = M.tireState(t.core, t.opt); col = c end
+      local c = vec2(x, y)
+      arc(c, 189 * k, mid - 0.33, mid + 0.33, rgbm(0, 0, 0, 0.45 * on), 8 * k)
+      if t.core then arc(c, 189 * k, mid - 0.33, mid + 0.33, fade(col, 0.28 * on), 11 * k) end
+      arc(c, 189 * k, mid - 0.32, mid + 0.32, fade(col, on), 4.5 * k)
+      if t.core then
+        local tx, ty, al = x + (left and -204 or 204) * k, y + (front and -188 or 178) * k, left and 0 or 1
+        for pass = 1, 2 do                                -- a soft shadow, readable over bright road
+          local d, c1, c2 = pass == 1 and 1.4 * k or 0, rgbm(0, 0, 0, 0.75 * on), rgbm(0, 0, 0, 0.75 * on)
+          if pass == 2 then c1, c2 = fade(WHITE, on), rgbm(1, 1, 1, 0.78 * on) end
+          put(M.deg(t.core), tx + d, ty + d, 10 * k, c1, al)
+          if t.psi then put(string.format('%.0f PSI', t.psi), tx + d, ty + 17 * k + d, 7 * k, c2, al) end
+        end
+      end
+    end
+  end
+
+  -- one line under the speed: Perfect Shift / Over Rev / Perfect Launch / Drafting, and the streak
+  local function message()
+    if S.on_rating then
+      if rating.over > 0 and rating.t <= 0 then return 'OVER REV', RED, shift.state == 'red' and 1 or clamp(rating.over / OVER_FADE, 0, 1) end
+      if rating.t <= 0 and race.launchT > 0 then return 'PERFECT LAUNCH', GREEN, clamp(race.launchT / 0.4, 0, 1) end
+      if rating.t > 0 then return 'PERFECT SHIFT', GREEN, clamp(rating.t / 0.4, 0, 1), streak.count >= 2 and 'STREAK X' .. streak.count or nil end
+    end
+    if S.on_draft and draft.alpha > 0.01 then return 'DRAFTING', rgbm(0.62, 0.86, 1, 1), draft.alpha end
+  end
+
+  function E.rpm(o, k, car, editing)
+    local x, y = o.x + 210 * k, o.y + 210 * k
+    local lim = shift.limiter
+    local v = clamp(E.rpmV / (lim * 1.03), 0, 1)
+    local state = shift.blackout <= 0 and shift.state or 'idle'
+    local spd = math.floor((S.speedKmh and car.speedKmh or car.speedKmh / MPH_KMH) + 0.5)
+    local g = car.gear
+    local gs = g < 0 and 'R' or (g == 0 and 'N' or tostring(g))
+    local art = E.ready()
+    local on = art and easeOut(E.boot / 0.9) or 1
+    local tint = state == 'green' and GREEN or RED
+    if art then
+      dial(x, y, k, tint, E.spin, on)
+      -- where to shift: the perfect zone and the limiter, marked on the unlit band
+      local function mark(from, to, c)
+        slice('track', x, y, k, A0 + SWEEP * clamp(from / 1.03, 0, 1), A0 + SWEEP * clamp(to / 1.03, 0, 1), c)
+      end
+      band(x, y, k, v, 1, state, on)
+      if on >= 1 then
+        if v < S.perfect / 1.03 then mark(S.perfect, OVERREV_RATIO, rgbm(0.25, 1, 0.45, 0.9)) end
+        if v < OVERREV_RATIO / 1.03 then mark(OVERREV_RATIO, 1.03, rgbm(1, 0.05, 0.08, 1)) end
+      end
+    else plain(x, y, k, v, 1, state == 'green' and COL.green or RED) end
+    pcall(tires, x, y, k, on)
+
+    -- shift light: chevrons over the speed
+    if S.on_shift and (state ~= 'idle' or editing) then
+      local col = state == 'red' and RED or (state == 'green' and GREEN or rgbm(0.72, 0.86, 1, 1))
+      local a = state == 'blue' and lerp(0.4, 1, shift.intensity) or 1
+      local pulse = state == 'red' and (math.sin((E.t or 0) * 42) > 0 and 1.15 or 0.95) or (state == 'green' and 1.08 or 1)
+      if art then
+        img('flare', x, y - 66 * k, 58 * k * pulse, fade(col, 0.55 * a))
+        img('shift', x, y - 66 * k, 31 * k * pulse, fade(mix(col, WHITE, 0.25), a))
+      else D.quad(vec2(x, y - 80 * k), vec2(x + 13 * k, y - 58 * k), vec2(x, y - 65 * k), vec2(x - 13 * k, y - 58 * k), fade(col, a)) end
+    end
+
+    local str = tostring(math.max(0, spd))
+    local msg, mcol, ma, sub = message()
+    if editing and not msg then msg, mcol, ma, sub = 'PERFECT SHIFT', GREEN, 0.7, 'STREAK X3' end
+    local glow = state == 'green' and rgbm(0.15, 1, 0.4, 0.75) or rgbm(1, 0.10, 0.14, 0.75)
+    number(str, x, y - 8 * k, (#str >= 3 and 47 or 58) * k, fade(WHITE, on), fade(glow, on))
+    put(S.speedKmh and 'KM/H' or 'MPH', x, y + 39 * k, 12 * k, rgbm(1, 0.86, 0.86, 0.95 * on), 0.5)
+    if msg and ma > 0.01 then
+      put(msg, x, y + 62 * k, 10.5 * k, fade(mix(mcol, WHITE, 0.25), ma * on), 0.5, fade(mcol, ma * on), 142 * k)
+      if sub then put(sub, x, y + 80 * k, 8 * k, fade(WHITE, ma * on), 0.5, nil, 104 * k) end
+    end
+    if art then img('flare', x, y + 126 * k, 52 * k, fade(tint, 0.22 * on)) end
+    number(gs, x, y + 124 * k, 33 * k, fade(WHITE, on), fade(glow, on))
+  end
+
+  -- right ring: the map around you, turned so that ahead is up; boost as the band
+  local function mapPage(x, y, k, car, on, art, fx, fz)
+    -- track and cars, inside the glass
+    local RAD, cy = 97, y + 14 * k
+    local q = RAD / E.range
+    local px, pz = car.position.x, car.position.z
+    local function loc(wx, wz)                           -- world -> module units from the arrow (right, down)
+      local dx, dz = wx - px, wz - pz
+      return (dx * -fz + dz * fx) * q, -(dx * fx + dz * fz) * q
+    end
+    local function dim(a, b) local r = math.sqrt(a * a + (b + 14) * (b + 14)) / RAD; return r end
+    local M = E.map
+    if M and #M.pts > 1 then
+      local segs, lx, ly = {}, nil, nil
+      local n = #M.pts
+      local p1, pn = M.pts[1], M.pts[n]
+      local loop = M.done and (p1[1] - pn[1]) ^ 2 + (p1[2] - pn[2]) ^ 2 < 3600
+      local reach = (E.range * 1.35) ^ 2
+      for i = 1, n + (loop and 1 or 0) do
+        local p = M.pts[(i - 1) % n + 1]
+        if (p[1] - px) ^ 2 + (p[2] - pz) ^ 2 < reach then
+          local a, b = loc(p[1], p[2])
+          if lx then
+            local r0, r1 = dim(lx, ly), dim(a, b)
+            if r0 < 1 or r1 < 1 then                     -- cut where it leaves the glass
+              local ax, ay, bx, by = lx, ly, a, b
+              for _ = 1, 7 do
+                if dim(ax, ay) > 1 then ax, ay = (ax + bx) * 0.5, (ay + by) * 0.5 end
+                if dim(bx, by) > 1 then bx, by = (ax + bx) * 0.5, (ay + by) * 0.5 end
+              end
+              segs[#segs + 1] = { ax, ay, bx, by, clamp((1.02 - math.max(dim(ax, ay), dim(bx, by))) / 0.30, 0.12, 1) }
+            end
+          end
+          lx, ly = a, b
+        else lx = nil end
+      end
+      for pass = 1, 3 do
+        local w = pass == 1 and 15 or (pass == 2 and 8 or 2.4)
+        for _, g in ipairs(segs) do
+          local c = pass == 1 and rgbm(1, 0.10, 0.13, 0.13 * g[5]) or (pass == 2 and rgbm(1, 0.14, 0.17, 0.55 * g[5]) or rgbm(1, 0.92, 0.90, 0.95 * g[5]))
+          D.line(vec2(x + g[1] * k, cy + g[2] * k), vec2(x + g[3] * k, cy + g[4] * k), fade(c, on), w * k)
+          if pass == 2 then D.circleF(vec2(x + g[3] * k, cy + g[4] * k), 3.6 * k, fade(c, on), 10) end
+        end
+      end
+    end
+    local okS, sim = pcall(ac.getSim)
+    for i = 1, (okS and sim and sim.carsCount or 1) - 1 do
+      local c = ac.getCar(i)
+      if c and c.isConnected ~= false and c.position then
+        local a, b = loc(c.position.x, c.position.z)
+        local r = dim(a, b)
+        if r < 0.97 then
+          local p = vec2(x + a * k, cy + b * k)
+          local al = clamp((1 - r) / 0.15, 0, 1) * on
+          if art then img('flare', p.x, p.y, 15 * k, rgbm(1, 0.75, 0.25, 0.9 * al)) end
+          D.circleF(p, 3.2 * k, rgbm(1, 0.93, 0.80, al), 14)
+        end
+      end
+    end
+    if art then
+      img('flare', x, cy, 44 * k, rgbm(1, 0.15, 0.18, 0.55 * on))
+      img('arrow', x, cy, 29 * k, fade(WHITE, on))
+    else
+      D.quad(vec2(x, cy - 16 * k), vec2(x + 12 * k, cy + 14 * k), vec2(x, cy + 7 * k), vec2(x - 12 * k, cy + 14 * k), WHITE)
+    end
+    -- the last time stays readable on the map
+    local last = S.on_drag and T.lastId and T.results[T.lastId]
+    if last then
+      for _, row in ipairs(ROWS) do if row.id == T.lastId then
+        put(row.tag .. '  ' .. string.format('%.2f', last.time), x, y + 82 * k, 8 * k, fade(last.valid and WHITE or RED, 0.85 * on), 0.5, nil, 100 * k)
+      end end
+    end
+  end
+
+
+  -- half the width inside the ring at height dy
+  local function room(dy) return math.sqrt(math.max(0, 93 * 93 - dy * dy)) end
+
+  -- drag timer: the running clock, then your rows with trap speed or personal best
+  local function timerPage(x, y, k, on)
+    local last = T.lastId and T.results[T.lastId]
+    local P = S.on_progress and race.prog and race.prog.on and race.prog.list or nil
+    local me
+    if P then for _, e in ipairs(P) do if e.me then me = e end end end
+    local head, hc, big, bc
+    if T.state == 'running' and T.run then
+      big, bc = string.format('%.2f', T.clock - (T.run.tZero or T.clock)), DK.runHit(T.run) and COL.invalid or WHITE
+      head, hc = DK.runHit(T.run) and 'CONTACT' or (me and #P > 1 and string.format('PLACE %d / %d', me.place, #P) or 'RUN'), DK.runHit(T.run) and COL.invalid or rgbm(1, 0.72, 0.20, 1)
+    elseif T.state == 'ready' then big, bc, head, hc = 'READY', GREEN, 'DRAG TIMER', rgbm(1, 0.62, 0.62, 1)
+    elseif last then
+      big, bc = string.format('%.2f', last.time), last.valid and WHITE or COL.invalid
+      head, hc = last.newPB and 'NEW PB' or (last.valid and 'VALID' or (last.hit and 'CONTACT' or 'INVALID')), last.valid and GREEN or COL.invalid
+    else big, bc, head, hc = 'STOP TO ARM', rgbm(1, 1, 1, 0.55), 'DRAG TIMER', rgbm(1, 0.62, 0.62, 1) end
+    put(head, x, y - 73 * k, 8 * k, fade(hc, on), 0.5, nil, 100 * k)
+    put(big, x, y - 47 * k, (big == 'STOP TO ARM' and 11 or 24) * k, fade(bc, on), 0.5, big ~= 'STOP TO ARM' and rgbm(1, 0.10, 0.14, 0.8 * on) or nil, 140 * k)
+
+    local rows = {}
+    for _, row in ipairs(ROWS) do if S['dts_' .. row.key] then rows[#rows + 1] = row end end
+    while #rows > 5 do                                   -- more than fit: the ones without a time go first
+      local cut = #rows
+      for i = #rows, 1, -1 do if not T.results[rows[i].id] then cut = i break end end
+      table.remove(rows, cut)
+    end
+    local gap = #rows <= 3 and 27 or (#rows == 4 and 22 or 18.5)
+    local y0 = -14 + (#rows <= 3 and 3 or 0)
+    for i, row in ipairs(rows) do
+      local dy = y0 + (i - 1) * gap
+      local hw = room(math.abs(dy) + 6)
+      local res, tracker = T.results[row.id], T.roll[row.id]
+      local val, col, sub = '-.--', rgbm(1, 1, 1, 0.38), nil
+      if res then
+        val, col = string.format('%.2f', res.time), not res.valid and COL.invalid or (res.newPB and GREEN or WHITE)
+      elseif tracker and tracker.active then val, col = string.format('%.1f', T.clock - tracker.t), rgbm(1, 0.72, 0.20, 1) end
+      if res and res.newPB and row.id == '1/4' and pbFx.quarter > 0 then sub = 'NEW PB'
+      elseif res and res.trap then sub = string.format('%.0f %s', TRAP_UNIT == 'kmh' and res.trap or res.trap / MPH_KMH, TRAP_UNIT == 'kmh' and 'KMH' or 'MPH')
+      else local best = pbTime(row); if best then sub = string.format('PB %.2f', best) end end
+      if i > 1 then D.line(vec2(x - hw * 0.86 * k, y + (dy - gap * 0.5) * k), vec2(x + hw * 0.86 * k, y + (dy - gap * 0.5) * k), rgbm(1, 0.3, 0.32, 0.22 * on), 1 * k) end
+      put(row.tag, x - 38 * k, y + dy * k, 7.2 * k, rgbm(1, 0.70, 0.70, 0.95 * on), 1, nil, (hw - 40) * k)
+      put(val, x + 18 * k, y + dy * k, (gap < 20 and 10.5 or 12.5) * k, fade(col, on), 1, nil, 52 * k)
+      if sub then put(sub, x + 25 * k, y + dy * k, 6.6 * k, sub == 'NEW PB' and fade(GREEN, on) or rgbm(1, 1, 1, 0.78 * on), 0, nil, (hw - 27) * k) end
+    end
+  end
+
+  -- drag strip: the tree while staging, then who won and the times
+  local function racePage(x, y, k, on)
+    local res = S.raceResults and race.result or nil
+    if not res then
+      local white, amber = rgbm(1, 1, 1, 1), rgbm(1, 0.62, 0.1, 1)
+      local function bulb(bx, by, r, lit, c)
+        local p = vec2(x + bx * k, y + by * k)
+        if lit then
+          if E.ok then img('flare', p.x, p.y, r * 3.4 * k, fade(c, 0.9 * on)) end
+          D.circleF(p, r * k, fade(c, on), 24)
+        else D.circleF(p, r * k, rgbm(0.20, 0.10, 0.11, 0.85 * on), 24) end
+        D.circle(p, r * k, rgbm(1, 0.6, 0.6, 0.35 * on), 24, 1 * k)
+      end
+      put('LANE ' .. (RACE_LANE_NO[race.lane] or '-'), x, y - 72 * k, 8 * k, rgbm(1, 0.7, 0.7, on), 0.5)
+      bulb(-14, -50, 6, race.occupied, white); bulb(14, -50, 6, race.staged, white)
+      bulb(-34, -20, 11, race.tree == 3, amber); bulb(0, -20, 11, race.tree == 4, amber); bulb(34, -20, 11, race.tree == 5, amber)
+      local big, col = 'STAGED', fade(WHITE, 0.8)
+      if race.fs then big, col = 'RED LIGHT', RED elseif race.tree == 6 then big, col = 'GO', GREEN elseif race.toGo then big, col = string.format('%.1f', race.toGo), WHITE end
+      put(big, x, y + 28 * k, (big == 'GO' and 34 or 20) * k, fade(col, on), 0.5, fade(col, 0.8 * on), 150 * k)
+      return
+    end
+    local a = clamp(res.t / 0.6, 0, 1) * on
+    local head, col, sub = 'RUN DONE', WHITE, nil
+    if res.kind == 'win' then head, col = 'WIN', GREEN elseif res.kind == 'loss' then head, col = 'LOSS', RED elseif res.kind == 'red' then head, col = 'RED LIGHT', RED end
+    if res.margin and (res.kind == 'win' or res.kind == 'loss') then sub = string.format('BY %.3f', res.margin) end
+    put(head, x, y - 42 * k, 25 * k, fade(col, a), 0.5, fade(col, a), 140 * k)
+    if sub then put(sub, x, y - 14 * k, 9 * k, fade(WHITE, 0.85 * a), 0.5) end
+    local et = DK.raceEtText(res)
+    put(res.rt and string.format('RT %.3f', res.rt) or 'RT -.---', x, y + 12 * k, 11 * k, fade(WHITE, a), 0.5)
+    put(et or 'ET -.---', x, y + 36 * k, 14 * k, fade(WHITE, a), 0.5, rgbm(1, 0.1, 0.14, 0.7 * a), 150 * k)
+    if res.kind == 'win' and (res.streak or 0) >= 2 then put('WIN STREAK X' .. res.streak, x, y + 62 * k, 7.5 * k, fade(GREEN, a), 0.5, nil, 120 * k) end
+  end
+
+  -- drift and cut up: points, multiplier with its time / progress line, what just happened
+  local function scorePage(x, y, k, on, kind)
+    local pts, mult, prog, top, topCol, l1, l2, popT, popCol, pop, popSub, fx
+    if kind == 'drift' then
+      pts, mult = drift.chain, drift.mult
+      prog = mult < DK.DRIFT_MAX_MULT and drift.comboProg or 1
+      if (drift.tandemN or 1) >= 2 then top, topCol = 'TANDEM X' .. drift.tandemN, rgbm(1, 0.72, 0.2, 1) end
+      l1 = 'BANKED ' .. fmtInt(drift.banked)
+      l2, fx = 'BEST ' .. fmtInt(S.dm_best or 0), pbFx.drift
+      if (drift.tandemN or 1) >= 2 or drift.tandemChain == true or (not drift.live and drift.lastTandem) then l2 = 'TANDEM BEST ' .. fmtInt(S.dm_bestTandem or 0) end
+      popT, popCol, pop, popSub = drift.popT, drift.popCol, drift.pop, drift.popSub
+      -- angle: a light arc along the inside of the ring, full at 90 degrees
+      local f = clamp((drift.angle or 0) / 90, 0, 1)
+      arc(vec2(x, y), 95 * k, math.rad(-150), math.rad(-30), rgbm(1, 1, 1, 0.12 * on), 3 * k)
+      if f > 0.01 then arc(vec2(x, y), 95 * k, math.rad(-150), math.rad(-150 + 120 * f), rgbm(1, 0.75, 0.70, on), 4 * k) end
+    else
+      local cu = DK.cu
+      pts, mult = cu.score, cu.mult
+      prog = mult > 1 and 1 - cu.holdT / DK.CU_COMBO_HOLD or 0
+      if cu.emptyT then top, topCol = string.format('EMPTY LANE %.1f', math.max(0, cu.emptyT)), RED
+      elseif cu.onc then top, topCol = 'ONCOMING', RED end
+      l1 = string.format('NEAR %d  PASS %d', cu.near or 0, cu.overtakes or 0)
+      l2, fx = 'BEST ' .. fmtInt(S.cu_best or 0), pbFx.cutup
+      popT, popCol, pop, popSub = cu.popT, cu.popCol, cu.pop, cu.popSub
+    end
+    if (popT or 0) > 0 and popCol and pop then
+      local a = clamp(popT / 0.4, 0, 1) * on
+      put((tostring(pop):gsub('\194\183', ' ')), x, y - 62 * k, 10 * k, fade(mix(popCol, WHITE, 0.2), a), 0.5, fade(popCol, a), 118 * k)
+      if popSub then put((tostring(popSub):gsub('\194\183', ' ')), x, y - 45 * k, 7 * k, fade(WHITE, 0.9 * a), 0.5, nil, 135 * k) end
+    elseif top then put(top, x, y - 56 * k, 9 * k, fade(topCol, (0.75 + 0.25 * math.sin((E.t or 0) * 6)) * on), 0.5, fade(topCol, 0.8 * on), 124 * k) end
+    put(fmtInt(pts), x, y - 16 * k, 23 * k, fade(WHITE, on), 0.5, rgbm(1, 0.10, 0.14, 0.85 * on), 164 * k)
+    local hot = mult > 1 and rgbm(1, 0.72, 0.20, 1) or rgbm(1, 1, 1, 0.55)
+    put('X' .. mult, x, y + 18 * k, 16 * k, fade(hot, on), 0.5, mult > 1 and fade(hot, 0.8 * on) or nil)
+    D.line(vec2(x - 45 * k, y + 36 * k), vec2(x + 45 * k, y + 36 * k), rgbm(1, 1, 1, 0.14 * on), 3 * k)
+    local p = clamp(prog or 0, 0, 1)
+    if p > 0.01 then D.line(vec2(x - 45 * k, y + 36 * k), vec2(x + (-45 + 90 * p) * k, y + 36 * k), fade(hot, on), 3 * k) end
+    put(l1, x, y + 52 * k, 7 * k, rgbm(1, 0.72, 0.72, on), 0.5, nil, 136 * k)
+    if (fx or 0) > 0 then put('NEW PB', x, y + 68 * k, 8.5 * k, fade(GREEN, on), 0.5, fade(GREEN, on))
+    else put(l2, x, y + 68 * k, 7 * k, rgbm(1, 1, 1, 0.72 * on), 0.5, nil, 108 * k) end
+  end
+
+  -- what the right ring shows now
+  function E.pick(dt)
+    local want
+    local running = T.state == 'running' and T.run ~= nil
+    local last = T.lastId and T.results[T.lastId]
+    if last ~= E.lastRes then E.lastRes = last; if last then E.hold = 12 end end
+    if running then E.hold = math.max(E.hold, 3) end
+    E.hold = math.max(0, E.hold - dt)
+    local tree = S.raceTree and race.available and race.lane and race.staged and race.tree >= 1 and race.tree <= 6
+    if S.on_race and ((S.raceResults and race.result) or tree) then want = 'race'
+    elseif S.on_drift and driftOn() and (drift.live or drift.chain >= 1 or (drift.popT or 0) > 0 or (pbFx.drift or 0) > 0) then want = 'drift'
+    elseif S.on_cutup and DK.cutupOn() and (DK.cu.score >= 1 or (DK.cu.popT or 0) > 0 or DK.cu.onc) then want = 'cutup'
+    elseif S.el_page == 1 or not S.on_drag then want = 'map'
+    elseif S.el_page == 2 then want = 'timer'
+    else want = (running or E.hold > 0 or (T.state == 'ready' and race.available)) and 'timer' or 'map' end
+    if want ~= E.page then E.page, E.swap = want, 0 end
+    E.swap = math.min(1, E.swap + dt / 0.25)
+  end
+
+  -- right ring: boost as the band; inside the map around you (ahead is up), the drag timer, results or your score
+  function E.nav(o, k, car, editing)
+    local x, y = o.x + 210 * k, o.y + 210 * k
+    local full = math.max(24, E.psiPeak)
+    local v = clamp(E.boostV / full, 0, 1)
+    local art = E.ready()
+    local on = art and easeOut((E.boot - 0.12) / 0.9) or 1
+    local f = car.look or vec3(0, 0, 1)
+    local l = math.sqrt(f.x * f.x + f.z * f.z)
+    local fx, fz = 0, 1
+    if l > 0.01 then fx, fz = f.x / l, f.z / l end
+    local head = math.atan2(fx, -fz)                     -- 0 = north
+    pcall(function () local c = car.compass; if c == c then head = math.rad(c) end end)
+    if art then
+      dial(x, y, k, RED, -head, on)
+      band(x, y, k, v, -1, v > 0.97 and E.psiPeak > 5 and 'hot' or 'idle', on)
+    else plain(x, y, k, v, -1, RED) end
+
+    -- race progress: outside the ring, start lower right, finish lower left; you white, the others amber
+    local P = S.on_progress and race.prog and race.prog.on and race.prog.list or nil
+    if P and #P > 0 then
+      local a = math.pi - A0
+      local c = vec2(x, y)
+      arc(c, 193 * k, a - SWEEP, a, rgbm(0, 0, 0, 0.5 * on), 7 * k)
+      arc(c, 193 * k, a - SWEEP, a, rgbm(1, 0.35, 0.37, 0.45 * on), 1.6 * k)
+      for pass = 1, 2 do for _, e in ipairs(P) do if (pass == 2) == (e.me == true) then
+        local g = a - SWEEP * clamp(e.p, 0, 1)
+        local col = e.me and WHITE or rgbm(1, 0.66, 0.16, 1)
+        if e.me then arc(c, 193 * k, g, a, rgbm(1, 0.85, 0.83, 0.9 * on), 3.5 * k) end
+        local q = polar(c, 193 * k, g)
+        if art then img('flare', q.x, q.y, 20 * k, fade(col, 0.8 * on)) end
+        D.circleF(q, (e.me and 5.5 or 4.5) * k, fade(col, on), 18)
+      end end end
+      local fin = polar(c, 193 * k, a - SWEEP)
+      D.circle(fin, 5 * k, rgbm(1, 1, 1, 0.9 * on), 18, 1.6 * k)
+    elseif art then
+      -- compass letters ride on the tick ring
+      for i, n in ipairs({ 'N', 'E', 'S', 'W' }) do
+        local a = (i - 1) * math.pi / 2 - head - math.pi / 2
+        put(n, x + math.cos(a) * 187 * k, y + math.sin(a) * 187 * k, (i == 1 and 12 or 9) * k, i == 1 and fade(WHITE, on) or rgbm(1, 0.55, 0.56, 0.85 * on), 0.5)
+      end
+    end
+    local pg, sw = E.page, on * E.swap
+    if pg == 'timer' then timerPage(x, y, k, sw)
+    elseif pg == 'race' then racePage(x, y, k, sw)
+    elseif pg == 'drift' or pg == 'cutup' then scorePage(x, y, k, sw, pg)
+    else mapPage(x, y, k, car, sw, art, fx, fz) end
+    -- boost number in the gap at the bottom (only cars with a turbo)
+    if E.psiPeak > 1 then
+      local str = tostring(math.floor(math.max(0, E.boostV) + 0.5))
+      if art then
+        number(str, x, y + 119 * k, 25 * k, fade(WHITE, on), rgbm(1, 0.10, 0.14, 0.7 * on))
+        put('PSI', x, y + 142 * k, 7 * k, rgbm(1, 0.80, 0.80, 0.9 * on), 0.5)
+      else text(str .. ' PSI', 26 * k, vec2(x, y + 124 * k), WHITE, 0.5) end
+    end
+  end
+  return E
+end)()
+
+---------------------------------------------------------------------------
+-- HUD in 3D at the car (any skin). The HUD is drawn into a picture, and that picture is bent around you and
+-- fixed to the car: when the car rolls, dives or slides in the camera's view, the HUD does it too.
+-- It is fitted to the camera first (so it looks just as big as on the screen) and then only follows slowly.
+-- O side camera, layout editing and cameras that aren't on the car: flat on the screen as usual.
+---------------------------------------------------------------------------
+do   -- (its own block: Lua allows 200 locals at a time)
+DK.H3 = { w = 0, why = 'off', cols = 28, rows = 10, tau = 2.4, margin = 0.94 }
+function DK.H3.frame(car)                                 -- the car's axes: position, right, up, forward
+  local p, f, u = car.position, car.look, car.up or vec3(0, 1, 0)
+  local rx, ry, rz = u.y * f.z - u.z * f.y, u.z * f.x - u.x * f.z, u.x * f.y - u.y * f.x
+  return { p.x, p.y, p.z, rx, ry, rz, u.x, u.y, u.z, f.x, f.y, f.z }
+end
+function DK.H3.cam()                                      -- the camera's: position, right (on screen), up, forward, FOV
+  local sim = ac.getSim()
+  local p, f, u = sim.cameraPosition, sim.cameraLook, sim.cameraUp
+  -- right on the screen: AC's world is left handed on screen, x to the left when looking along +z
+  local rx, ry, rz = f.y * u.z - f.z * u.y, f.z * u.x - f.x * u.z, f.x * u.y - f.y * u.x
+  local l = math.sqrt(rx * rx + ry * ry + rz * rz)
+  if not (l > 0.01) then return nil end
+  rx, ry, rz = rx / l, ry / l, rz / l
+  local ux, uy, uz = ry * f.z - rz * f.y, rz * f.x - rx * f.z, rx * f.y - ry * f.x
+  return { p.x, p.y, p.z, rx, ry, rz, ux, uy, uz, f.x, f.y, f.z }, sim.cameraFOV, sim.cameraMode
+end
+local function h3Dot(F, i, x, y, z) return F[i] * x + F[i + 1] * y + F[i + 2] * z end
+
+function DK.H3.update(dt)
+  local H = DK.H3
+  local why
+  if not S.hud3d then why = 'off'
+  elseif editMode then why = 'layout editing'
+  elseif DK.SIDE.on then why = 'O camera'
+  elseif H.broken then why = 'not available: ' .. tostring(H.broken) end
+  local car = ac.getCar(0)
+  if not why and car then
+    local ok, C, fov, mode = pcall(H.cam)
+    if not ok or not C or not (fov and fov > 5 and fov < 150) then why = 'no camera'
+    elseif mode ~= nil and mode ~= 0 and mode ~= 1 and mode ~= 2 and mode ~= 5 then why = 'this camera is not on the car'
+    else
+      -- the camera as the car sees it
+      local F = H.frame(car)
+      local dx, dy, dz = C[1] - F[1], C[2] - F[2], C[3] - F[3]
+      local now = { h3Dot(F, 4, dx, dy, dz), h3Dot(F, 7, dx, dy, dz), h3Dot(F, 10, dx, dy, dz),
+        h3Dot(F, 4, C[10], C[11], C[12]), h3Dot(F, 7, C[10], C[11], C[12]), h3Dot(F, 10, C[10], C[11], C[12]),
+        h3Dot(F, 4, C[7], C[8], C[9]), h3Dot(F, 7, C[7], C[8], C[9]), h3Dot(F, 10, C[7], C[8], C[9]) }
+      local a = H.at
+      local jump = not a or H.mode ~= mode or (now[1] - a[1]) ^ 2 + (now[2] - a[2]) ^ 2 + (now[3] - a[3]) ^ 2 > 9
+      if dx * dx + dy * dy + dz * dz > 40 * 40 then why = 'this camera is not on the car'
+      else
+        if jump then
+          H.at, H.mode, H.fov = now, mode, fov
+        else
+          -- slowly after it; the further off, the faster, so it never slides out of the picture
+          local off = math.deg(math.acos(clamp(now[4] * a[4] + now[5] * a[5] + now[6] * a[6], -1, 1)))
+          local t = 1 - math.exp(-dt / H.tau * (1 + (off / 2.5) ^ 2))
+          for i = 1, 9 do a[i] = a[i] + (now[i] - a[i]) * t end
+          for i = 4, 7, 3 do
+            local l = math.sqrt(a[i] ^ 2 + a[i + 1] ^ 2 + a[i + 2] ^ 2)
+            if l > 0.01 then a[i], a[i + 1], a[i + 2] = a[i] / l, a[i + 1] / l, a[i + 2] / l end
+          end
+          H.fov = H.fov + (fov - H.fov) * t
+          H.off = off
+          if off > 55 then why = 'looking away' end
+        end
+      end
+    end
+  end
+  H.why = why
+  local goal = why and 0 or 1
+  if H.w < goal then H.w = math.min(1, H.w + dt / 0.45) elseif H.w > goal then H.w = math.max(0, H.w - dt / 0.30) end
+  if not S.hud3d and H.w == 0 then H.at = nil end
+end
+
+-- screen position (pixels) of a point of the HUD picture, u and v 0..1; nil = behind the camera
+function DK.H3.project(C, F, fov, aspect, screen)
+  local H = DK.H3
+  local a = H.at
+  -- the fitted camera's right, from its forward and up
+  local fx, fy, fz, ux, uy, uz = a[4], a[5], a[6], a[7], a[8], a[9]
+  local dot = fx * ux + fy * uy + fz * uz
+  ux, uy, uz = ux - fx * dot, uy - fy * dot, uz - fz * dot
+  local ul = math.sqrt(ux * ux + uy * uy + uz * uz)
+  ux, uy, uz = ux / ul, uy / ul, uz / ul
+  -- (the car's axes here: right hand system x = up x forward, on screen that's to the left)
+  local rx, ry, rz = fy * uz - fz * uy, fz * ux - fx * uz, fx * uy - fy * ux
+  -- mirrored axes: which way is right on the screen
+  local s = h3Dot(C, 4, F[4], F[5], F[6]) * rx + h3Dot(C, 4, F[7], F[8], F[9]) * ry + h3Dot(C, 4, F[10], F[11], F[12]) * rz
+  if s < 0 then rx, ry, rz = -rx, -ry, -rz end
+  -- how far away it floats: at the back of the car in chase views, a bit ahead of you on board
+  local behind = -a[3] * fz - a[1] * fx - a[2] * fy
+  local dist = clamp((a[3] < -2.6) and (behind - 2.2) or 2.2, 1.8, 14)
+  local tv = math.tan(math.rad(H.fov) * 0.5)
+  local th = tv * aspect
+  local bend = clamp(S.hud3dCurve or 1, 0, 1.6) * 0.52
+  -- half width as an arc: pick the radius so the outer edge just fits the picture
+  local function edge(W) if bend < 0.01 then return W, dist end local r = W / bend; return r * math.sin(bend), dist - r * (1 - math.cos(bend)) end
+  local lo, hi = 0.05 * dist * th, 1.5 * dist * th
+  for _ = 1, 18 do
+    local W = (lo + hi) * 0.5
+    local ex, ez = edge(W)
+    if ez > 0.3 and ex / (ez * th) < H.margin then lo = W else hi = W end
+  end
+  local W = lo
+  local _, ez = edge(W)
+  local Hh = H.margin * ez * tv
+  local tn = math.tan(math.rad(fov) * 0.5)
+  local tnh = tn * aspect
+  return function (u, v)
+    local q, y = u * 2 - 1, (0.5 - v) * 2 * Hh
+    local x, z = q * W, dist
+    if bend >= 0.01 then local r = W / bend; x, z = r * math.sin(q * bend), dist - r * (1 - math.cos(q * bend)) end
+    -- fitted camera -> car -> world -> the real camera
+    local cx, cy, cz = a[1] + rx * x + ux * y + fx * z, a[2] + ry * x + uy * y + fy * z, a[3] + rz * x + uz * y + fz * z
+    local wx = F[1] + F[4] * cx + F[7] * cy + F[10] * cz - C[1]
+    local wy = F[2] + F[5] * cx + F[8] * cy + F[11] * cz - C[2]
+    local wz = F[3] + F[6] * cx + F[9] * cy + F[12] * cz - C[3]
+    local d = h3Dot(C, 10, wx, wy, wz)
+    if d < 0.15 then return nil end
+    return screen.x * (0.5 + 0.5 * h3Dot(C, 4, wx, wy, wz) / (d * tnh)), screen.y * (0.5 - 0.5 * h3Dot(C, 7, wx, wy, wz) / (d * tn))
+  end
+end
+
+-- draws the modules in 3D; false = not now, draw them flat. rects: the modules' boxes, only those parts are used
+function DK.H3.draw(screen, car, rects, drawAll)
+  local H = DK.H3
+  if H.w <= 0 or not H.at or not car then return false end
+  local okC, C, fov = pcall(H.cam)
+  if not okC or not C or not fov then return false end
+  local okP, map = pcall(H.project, C, H.frame(car), fov, screen.x / screen.y, screen)
+  if not okP then H.broken = map return false end
+  if not H.canvas or H.cw ~= screen.x or H.ch ~= screen.y then
+    if H.canvas then pcall(function () H.canvas:dispose() end) end
+    local ok, c = pcall(ui.ExtraCanvas, vec2(screen.x, screen.y))
+    if not ok or not c then H.broken = tostring(c) return false end
+    H.canvas, H.cw, H.ch = c, screen.x, screen.y
+  end
+  local nx, ny, e = H.cols, H.rows, H.w * H.w * (3 - 2 * H.w)
+  local pts = {}
+  for j = 0, ny do for i = 0, nx do
+    local u, v = i / nx, j / ny
+    local x, y = map(u, v)
+    if not x then return false end                       -- part of it behind you: flat this time
+    pts[j * (nx + 1) + i] = { lerp(u * screen.x, x, e), lerp(v * screen.y, y, e) }
+  end end
+  local ok, err = pcall(function ()
+    H.canvas:clear(rgbm(0, 0, 0, 0))
+    H.canvas:update(function ()
+      if ui.beginPremultipliedAlphaTexture then ui.beginPremultipliedAlphaTexture() end
+      drawAll()
+      if ui.endPremultipliedAlphaTexture then ui.endPremultipliedAlphaTexture() end
+    end)
+  end)
+  if not ok then H.broken = tostring(err) return false end
+  local white = rgbm(1, 1, 1, 1)
+  local pad = 40 * screen.y / 1080
+  for j = 0, ny - 1 do for i = 0, nx - 1 do
+    local x0, x1, y0, y1 = i / nx * screen.x, (i + 1) / nx * screen.x, j / ny * screen.y, (j + 1) / ny * screen.y
+    local used = false
+    for _, r in ipairs(rects) do if r[1] - pad < x1 and r[3] + pad > x0 and r[2] - pad < y1 and r[4] + pad > y0 then used = true break end end
+    if used then
+      local a, b, c, d = pts[j * (nx + 1) + i], pts[j * (nx + 1) + i + 1], pts[(j + 1) * (nx + 1) + i + 1], pts[(j + 1) * (nx + 1) + i]
+      ui.drawImageQuad(H.canvas, vec2(a[1], a[2]), vec2(b[1], b[2]), vec2(c[1], c[2]), vec2(d[1], d[2]), white,
+        vec2(i / nx, j / ny), vec2((i + 1) / nx, j / ny), vec2((i + 1) / nx, (j + 1) / ny), vec2(i / nx, (j + 1) / ny))
+    end
+  end end
+  return true
+end
+end
+
+---------------------------------------------------------------------------
 -- Layout editing (drag to move, drag corner / mouse wheel to resize)
 ---------------------------------------------------------------------------
 local drag = nil   -- { id, mode = 'move'|'size', startMouse, startX, startY, startS }
@@ -3450,15 +4203,18 @@ local drag = nil   -- { id, mode = 'move'|'size', startMouse, startX, startY, st
 local function moduleH(m)
   if m.id == 'drag' then return dragHeight() end
   if DK.isPS() and DK.PS_SIZE[m.id] then return DK.PS_SIZE[m.id][2] end
+  if DK.isEL() and DK.EL.size[m.id] then return DK.EL.size[m.id] end
   return m.h
 end
 function DK.moduleW(m)
   if m.id == 'board' then return DK.boardWidth(DK.boardView()) end
   if DK.isPS() and DK.PS_SIZE[m.id] then return DK.PS_SIZE[m.id][1] end
+  if DK.isEL() and DK.EL.size[m.id] then return DK.EL.size[m.id] end
   return m.w
 end
 local function moduleShown(m)
   if not S['on_' .. m.id] then return false end
+  if DK.isEL() and DK.EL.home[m.id] and S['on_' .. DK.EL.home[m.id]] then return false end   -- ELITE: it's inside a ring
   if m.id == 'boost' and DK.isPS() then return false end   -- ProStreet: boost is the green line on the tach
   if DK.SIDE and DK.SIDE.on and DK.SIDE.cam and DK.SIDE.hide[m.id] then return false end   -- drag side camera layout
   if DK.DP and DK.DP.ids[m.id] then return DK.DP.shown(m.id) end
@@ -5920,10 +6676,23 @@ local function settingsUI()
   ui.separator()
 
   if ui.checkbox('Edit layout (drag to move, corner/mouse wheel to resize)', editMode) then editMode = not editMode end
+  if DK.isEL() then
+    ui.text('ELITE right ring:')
+    for i, n in ipairs({ 'By itself', 'Always map', 'Always drag timer' }) do
+      ui.sameLine(i == 1 and 130 or (i == 2 and 230 or 345))
+      if ui.checkbox(n .. '##elpage', (S.el_page or 0) == i - 1) then S.el_page = i - 1 end
+    end
+  end
+  if ui.checkbox('Attach HUD to the car (3D, works with every theme)', S.hud3d) then S.hud3d = not S.hud3d; DK.H3.broken = nil end
+  if S.hud3d then
+    local v3, c3 = ui.slider('##hud3dCurve', (S.hud3dCurve or 1) * 100, 0, 160, '3D curve: %.0f%%')
+    if c3 then S.hud3dCurve = v3 / 100 end
+    if DK.H3.why then ui.text('Now flat: ' .. DK.H3.why) end
+  end
   if ui.checkbox('Boost gauge shake + flames near max boost', S.boostFx) then S.boostFx = not S.boostFx end
   if ui.button('Reset layout') then
     for _, m in ipairs(MODULES) do
-      local d = DK.isPS() and m.ps or m
+      local d = DK.spot(m)
       S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = d.x, d.y, d.s
     end
   end
@@ -6202,6 +6971,8 @@ function script.update(dt)
   end
   updateShift(car, dt)
   updateBoostFx(car, dt)
+  pcall(DK.EL.update, car, dt)
+  pcall(DK.H3.update, dt)
   pcall(updateRace, dt)
   pbFx.quarter, pbFx.drift = math.max(0, pbFx.quarter - dt), math.max(0, pbFx.drift - dt)
   pbFx.cutup = math.max(0, pbFx.cutup - dt)
@@ -6523,21 +7294,35 @@ function script.drawUI()
   if S.throttleFade then HUD_A = lerp(S.fadeMin, S.fadeMax, clamp(gasSmooth, 0, 1)) else HUD_A = S.opacity end
   HUD_A = clamp(HUD_A, 0, 1)
 
-  for _, m in ipairs(MODULES) do
-    if moduleShown(m) then
-      local o, k, p2 = moduleRect(m, screen)
-      if m.id == 'board' and LB.auto and welcome.t > 0 then      -- next to the welcome card: never on top of it
-        local cardL = screen.x * 0.5 - 320 * (screen.y / 1080) - 12
-        local w = DK.moduleW(m)
-        if o.x < screen.x * 0.5 and o.x + w * k > cardL then k = math.max(k * 0.5, (cardL - o.x) / w) end
-      end
-      local ok, err = pcall(draw[m.id], o, k, car, editMode)
-      if not ok and not loggedErr[m.id] then
-        loggedErr[m.id] = true
-        ac.log('MkElite HUD: ' .. m.id .. ' failed: ' .. tostring(err))
-      end
-      if editMode then drawEditOverlay(m, o, p2) end
+  local function one(m)
+    local o, k, p2 = moduleRect(m, screen)
+    if m.id == 'board' and LB.auto and welcome.t > 0 then      -- next to the welcome card: never on top of it
+      local cardL = screen.x * 0.5 - 320 * (screen.y / 1080) - 12
+      local w = DK.moduleW(m)
+      if o.x < screen.x * 0.5 and o.x + w * k > cardL then k = math.max(k * 0.5, (cardL - o.x) / w) end
     end
+    local ok, err = pcall(draw[m.id], o, k, car, editMode)
+    if not ok and not loggedErr[m.id] then
+      loggedErr[m.id] = true
+      ac.log('MkElite HUD: ' .. m.id .. ' failed: ' .. tostring(err))
+    end
+    if editMode then drawEditOverlay(m, o, p2) end
+  end
+  local in3d = false
+  if S.hud3d and DK.H3.w > 0 and not editMode then         -- everything but the leaderboard floats at the car
+    local rects = {}
+    for _, m in ipairs(MODULES) do
+      if m.id ~= 'board' and moduleShown(m) then
+        local o, _, p2 = moduleRect(m, screen)
+        rects[#rects + 1] = { o.x, o.y, p2.x, p2.y }
+      end
+    end
+    in3d = DK.H3.draw(screen, car, rects, function ()
+      for _, m in ipairs(MODULES) do if m.id ~= 'board' and moduleShown(m) then one(m) end end
+    end)
+  end
+  for _, m in ipairs(MODULES) do
+    if (not in3d or m.id == 'board') and moduleShown(m) then one(m) end
   end
   HUD_A = 1
   pcall(DK.sideDraw, screen)
@@ -6618,6 +7403,7 @@ DK.DP = (function ()
   end
   M.store = function () return store end
   M.encode, M.decode = encode, decode
+  M.deg = deg
 
   local function driven(i)
     if M.drive == 'AWD' then return true end
@@ -6649,6 +7435,7 @@ DK.DP = (function ()
     elseif core <= opt + win * 1.5 then return 'READY', COL.green end
     return 'TOO HOT', COL.red
   end
+  M.tireState = tireState
   local function updateTires(car, dt)
     local sum, n, opt, slip, gas = 0, 0, 0, 0, car.gas or 0
     for i = 0, 3 do
