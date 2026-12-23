@@ -1,9 +1,11 @@
 -- MkElite Damage: car bodies crumple where they are hit. Server script for Assetto Corsa (CSP online script).
--- Test version: looks only, the car drives as before.
+-- Test version.
 --
 --   * Your own car's crashes are measured on your PC (that's the only place with the real contact and speed),
 --     then sent to everybody as one small message per hit. Every PC bends the same car the same way from it.
 --   * Hits add up. Glass near a hard hit breaks, a badly crushed front smokes.
+--   * Bent wheels: the wheel moves with the crushed body, the car pulls to that side, the steering wheel shakes, the
+--     tyre there grips less, and a crushed front costs power. How much depends on where and how hard the hits were.
 --   * Any teleport (pits, reset) repairs the car.
 --   * No collision change: cars still bump into each other's original shape.
 --
@@ -11,15 +13,19 @@
 --   [SCRIPT_...]
 --   SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_damage'
 --   testKeys = 1        ; Ctrl+Shift+1 test hit, Ctrl+Shift+2 repair, Ctrl+Shift+3 status text (default 1 for now)
+--   drive = 1           ; how strongly damage changes the driving: 0 off ... 1 normal ... 2 brutal
+--   ffb = 1             ; the steering wheel part of it: 0 off ... 1 normal ... 1.5
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-23.5'
+local BUILD = '2026-12-23.6'
 
-local CFG = { testKeys = 1, intensity = 1.25 }
+local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1 }
 pcall(function ()
-  local c = ac.configValues({ testKeys = 1, intensity = 1.25 })
+  local c = ac.configValues({ testKeys = 1, intensity = 1.25, drive = 1, ffb = 1 })
   CFG.testKeys, CFG.intensity = tonumber(c.testKeys) or 1, tonumber(c.intensity) or 1.25
+  CFG.drive, CFG.ffb = tonumber(c.drive) or 1, tonumber(c.ffb) or 1
 end)
 CFG.intensity = math.max(0.3, math.min(2, CFG.intensity))
+CFG.drive, CFG.ffb = math.max(0, math.min(2, CFG.drive)), math.max(0, math.min(1.5, CFG.ffb))
 
 local MIN_HIT      = 1.4      -- m/s the car's speed has to jump by in a contact: below this it's a rub, no dent
 local SCRAPE_HIT   = 2.2      -- m/s for the ground or a curb: below this the lip just rubs
@@ -104,12 +110,21 @@ end
 ---------------------------------------------------------------------------------------------------
 -- Car models: which meshes to bend and how each one sits in the car (read once, in small steps)
 ---------------------------------------------------------------------------------------------------
--- parts that move on their own (wheels, steering, needles...) keep their shape
-local MOVING = { 'WHEEL', 'SUSP', 'STEER', 'HUB', 'DISC', 'RIM', 'TYRE', 'TIRE', 'ARROW', 'NEEDLE', 'DRIVER', 'SHIFT', 'PADDLE', 'PEDAL',
-                 'CALIPER', 'SEATBELT', 'CINTURE', 'WIPER' }
+-- parts that move on their own (wheels, steering, needles...) keep their shape. Wheel parts are named after their corner;
+-- just "RIM" or "DISC" somewhere in a name can be the trim of a lamp
+local WHEELPART = { 'WHEEL', 'SUSP', 'HUB', 'DISC', 'RIM', 'TYRE', 'TIRE', 'CALIPER' }
+local CORNER = { LF = 1, RF = 1, LR = 1, RR = 1, FL = 1, FR = 1, RL = 1 }
+local MOVING = { 'STEER', 'ARROW', 'NEEDLE', 'SHIFT', 'PADDLE', 'PEDAL', 'SEATBELT', 'CINTURE', 'WIPER' }
 local function moving(name)
-  name = name:upper():gsub('TRIM', '')                   -- (trims are no rims)
+  name = name:upper()
+  if name:sub(1, 6) == 'DRIVER' then return true end
   for _, m in ipairs(MOVING) do if name:find(m, 1, true) then return true end end
+  for _, m in ipairs(WHEELPART) do
+    if name:sub(1, #m) == m then
+      local rest = name:sub(#m + 1):gsub('^[_ ]', ''):gsub('^BLUR[_ ]?', '')
+      if CORNER[rest:sub(1, 2)] and not rest:sub(3, 3):find('%u') then return true end
+    end
+  end
   return false
 end
 
@@ -160,14 +175,21 @@ function D.readPacked(c, ref, name, zones)
     c.pack = c.pack or { n = 0, zones = {}, of = {} }
     z = c.pack.zones[id] or { id = id }
     c.pack.zones[id] = z
-    if not z.id2 then z.id2 = true; c.pack[#c.pack + 1] = z; table.sort(c.pack, function (p, q) return p.id < q.id end) end
+    if lv ~= '0' and not z.id2 then z.id2 = true; c.pack[#c.pack + 1] = z; table.sort(c.pack, function (p, q) return p.id < q.id end) end
     z[tonumber(lv)] = D.makeHit({ px = v[1] / 1000, py = v[2] / 1000, pz = v[3] / 1000, nx = v[4] / 1000, ny = 0, nz = v[5] / 1000, depth = v[6] / 1000, radius = v[7] / 1000, seed = v[8] })
     zones[zn] = z
   end
   local lv, cm, of = name:match('^MKD_%w%d(%d)_(%d+)_(.*)$')
-  local p = { ref = ref, node = node, zone = z, level = tonumber(lv), cm = tonumber(cm), small = node:getTransformationRaw():clone() }
-  local t = c.pack.of[of] or {}
-  c.pack.of[of], t[#t + 1], c.pack.n = t, p, c.pack.n + 1
+  local piece, whole = of:match('^@(%w+)@(.*)$')         -- part of a mesh that reaches from the front to the rear
+  piece, of = piece or '', whole or of
+  local t = c.pack.of[of] or { clean = {}, spot = {} }
+  local p = { ref = ref, node = node, zone = z, level = tonumber(lv), cm = tonumber(cm), piece = piece, small = node:getTransformationRaw():clone() }
+  c.pack.of[of], c.pack.n = t, c.pack.n + 1
+  if p.level == 0 then                                   -- the undamaged piece, and where it sits
+    t.clean[piece] = p
+    local ctr, rad = ref:boundingSphere()
+    if ctr then t.spot[piece] = { x = ctr.x, y = ctr.y, z = ctr.z, r = rad } end
+  else t[#t + 1] = p end
   ref:setVisible(false)
 end
 
@@ -518,11 +540,15 @@ local function pushLocked(c, info)
       end
       mesh.cur = cur
       mesh.A = hit and fit(mesh, c.pack ~= nil) or nil
-      -- the crumpled version that changes this panel most
+      -- the crumpled version that changes this panel most; parts in several pieces: for each piece
       local best
-      if c.pack and not mesh.inside then for _, p in ipairs(c.pack.of[mesh.name] or {}) do
-        if level[p.zone] == p.level and (not best or p.cm > best.cm) then best = p end
-      end end
+      local of = c.pack and not mesh.inside and c.pack.of[mesh.name]
+      if of then
+        for _, p in ipairs(of) do
+          if level[p.zone] == p.level and (not best or not best[p.piece] or p.cm > best[p.piece].cm) then best = best or {}; best[p.piece] = p end
+        end
+        if best then for id, p in pairs(of.clean) do best[id] = best[id] or p end end
+      end
       mesh.want = best
       breathe()
     end
@@ -536,23 +562,24 @@ local function pushLocked(c, info)
         if mesh.want then info.crumpled = info.crumpled + 1 else info.pushed = info.pushed + 1 end
         mesh.L = matOf(mesh.m):mul(matOf(A or { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 })):mul(matOf(mesh.inv))
       elseif A or mesh.want then info.stuck = info.stuck + 1 end
-      mesh.swap = mesh.want ~= mesh.shown
+      mesh.swap = true
       breathe()
     end
   end
 end
 
--- shows a crumpled panel in place of the original one (or the original again)
-local function show(mesh, p)
-  if mesh.shown == p then return end
+-- shows crumpled panels in place of the original one (or the original again: want = nil)
+local function show(mesh, want)
   local old = mesh.shown
-  mesh.shown = p
-  if p then
-    p.node:getTransformationRaw():set(mat4x4.identity())
-    p.ref:setVisible(true)
-  end
-  if old then old.ref:setVisible(false); old.node:getTransformationRaw():set(old.small) end
-  mesh.ref:setVisible(p == nil and not mesh.broken)
+  if old then for id, p in pairs(old) do
+    if not want or want[id] ~= p then p.ref:setVisible(false); p.node:getTransformationRaw():set(p.small) end
+  end end
+  if want then for id, p in pairs(want) do
+    if not old or old[id] ~= p then p.node:getTransformationRaw():set(mat4x4.identity()) end
+    p.ref:setVisible(not mesh.broken and not (mesh.gone and mesh.gone[id]))
+  end end
+  mesh.shown = want
+  if (old or want) and not mesh.hidden then mesh.ref:setVisible(not want and not mesh.broken) end
 end
 
 -- where smoke comes out of a car whose shape isn't known: the front part of the highest crushed panel (the hood)
@@ -602,9 +629,17 @@ local function applyHits(i)
       if mesh.L then mesh.node:getTransformationRaw():set(mesh.L); mesh.L, mesh.bent = nil, true end
       if mesh.swap then show(mesh, mesh.want); mesh.swap = nil end
       if mesh.dirty then mesh.dirty = nil; mesh.ref:alterVertices(mesh.vb) end
-      if mesh.glass and not mesh.broken and not mesh.hidden and not h.low and h.dv >= GLASS_HIT and reaches(mesh, h, -0.5 * mesh.r) then
-        mesh.broken = true
-        mesh.ref:setVisible(false)
+      if mesh.glass and not mesh.broken and not mesh.hidden and not h.low and h.dv >= GLASS_HIT then
+        local spots = mesh.shown and c.pack.of[mesh.name].spot
+        if spots and next(spots) then                    -- only the pieces near the hit: a headlight, not all windows
+          for id, q in pairs(spots) do
+            if reaches(q, h, -0.5 * q.r) then mesh.gone = mesh.gone or {}; mesh.gone[id] = true; mesh.shown[id].ref:setVisible(false) end
+          end
+        elseif reaches(mesh, h, -0.5 * mesh.r) then
+          mesh.broken = true
+          mesh.ref:setVisible(false)
+          if mesh.shown then for _, p in pairs(mesh.shown) do p.ref:setVisible(false) end end
+        end
       end
     end
     -- smoke starts only now that the metal is bent, and sits on the bent metal
@@ -636,7 +671,7 @@ end
 local function repairCar(i, epoch)
   local c = state(i)
   local was = #c.hits
-  c.hits, c.applied, c.front, c.smoke = {}, 0, 0, nil
+  c.hits, c.applied, c.front, c.smoke, c.crush = {}, 0, 0, nil, 0
   c.epoch = epoch or c.epoch
   if c.meshes then
     for _, mesh in ipairs(c.meshes) do
@@ -645,7 +680,7 @@ local function repairCar(i, epoch)
       if mesh.shown then pcall(show, mesh, nil) end
       mesh.cur, mesh.A, mesh.L, mesh.want, mesh.swap = nil, nil, nil, nil, nil
       if mesh.broken then pcall(function () mesh.ref:setVisible(true) end) end
-      mesh.vb, mesh.orig, mesh.bent, mesh.dirty, mesh.broken = nil, nil, nil, nil, nil
+      mesh.vb, mesh.orig, mesh.bent, mesh.dirty, mesh.broken, mesh.gone = nil, nil, nil, nil, nil, nil
     end
   end
   return was
@@ -784,6 +819,7 @@ local function addHit(i, m, quiet)
   p.fold = 1 - 0.7 * clamp(before / cap, 0, 1)           -- metal that is folded already doesn't fold much more
   local h = D.makeHit(p)
   h.msg = m
+  if h.nz < -0.5 and not h.low then c.crush = (c.crush or 0) + h.D end
   c.hits[#c.hits + 1] = h
   if not quiet then burst(i, h) end
   queue('hits', i, true)
@@ -971,6 +1007,214 @@ local function watch(car, dt)
 end
 
 ---------------------------------------------------------------------------------------------------
+-- Wheels: they move with the body around them
+---------------------------------------------------------------------------------------------------
+local CORNERS = { 'LF', 'RF', 'LR', 'RR' }               -- the game's order: 0 .. 3
+local HUBS = { { 0.78, 0.32, 1.3 }, { -0.78, 0.32, 1.3 }, { 0.78, 0.32, -1.3 }, { -0.78, 0.32, -1.3 } }
+local WHEEL_MOVES = 0.17                                 -- m a wheel gives in at most
+
+-- c.wheels[1..4] = { x, z, sev } from the hits so far. sev: 0 fine ... 1 as bent as it gets
+local function bentWheels(i)
+  local c, car = state(i), ac.getCar(i)
+  if c.wheels and c.wheels.n == #c.hits and c.wheels.epoch == c.epoch then return c.wheels end
+  local w = { n = #c.hits, epoch = c.epoch, any = false }
+  if #c.hits > 0 and not c.hubs then                     -- where the wheels sit in the car
+    c.hubs = {}
+    local inv = car.bodyTransform:inverse()
+    for k = 1, 4 do
+      local h = HUBS[k]
+      pcall(function ()
+        local q = inv:transformPoint(car.wheels[k - 1].position)
+        if abs(q.x) > 0.4 and abs(q.x) < 1.4 and abs(q.z) > 0.6 and abs(q.z) < 2.6 and q.x * HUBS[k][1] > 0 and q.z * HUBS[k][3] > 0 then h = { q.x, q.y, q.z } end
+      end)
+      c.hubs[k] = h
+    end
+  end
+  for k = 1, 4 do
+    local x, z, sev = 0, 0, 0
+    if #c.hits > 0 then
+      local h0 = c.hubs[k]
+      local px, py, pz = h0[1], h0[2], h0[3]
+      for _, h in ipairs(c.hits) do
+        if not h.low then
+          local fold = h.fold
+          h.fold = 0                                     -- the push only, no folds
+          px, py, pz = D.bend(h, px, py, pz)
+          h.fold = fold
+        end
+      end
+      x, z = px - h0[1], pz - h0[3]
+      local d = sqrt(x * x + z * z)
+      sev = clamp((d - 0.015) / 0.24, 0, 1)
+      if d > WHEEL_MOVES then x, z = x / d * WHEEL_MOVES, z / d * WHEEL_MOVES end
+      if sev > 0 then w.any = true end
+    end
+    w[k] = { x = x, z = z, sev = sev }
+  end
+  c.wheels = w
+  return w
+end
+
+-- the wheels' own places are set by the game every frame, so each gets a node above it that adds the shift
+local WHEEL_NODE = 'MKDMG_WHEEL'
+local function moveWheels(i)
+  local c = D.cars[i]
+  if not c or (#c.hits == 0 and not c.rig) then return end
+  local car = ac.getCar(i)
+  local w = bentWheels(i)
+  if not c.rig then
+    if not w.any then return end
+    c.rig = {}
+    local root = ac.findNodes('carRoot:' .. i)
+    for k, corner in ipairs(CORNERS) do for _, kind in ipairs({ 'WHEEL_', 'SUSP_', 'HUB_', 'DISC_' }) do
+      pcall(function ()
+        local ref = root:findNodes(kind .. corner)
+        if ref:size() == 0 then return end
+        ref = ref:at(1)
+        local p = ref:getParent()
+        local pn = p:name() or ''
+        if pn ~= WHEEL_NODE then
+          if moving(pn) then return end                  -- rides on another wheel part already
+          p = p:createNode(WHEEL_NODE, true)
+          ref:setParent(p)
+          if ref:getParent():name() ~= WHEEL_NODE then return end
+        end
+        c.rig[#c.rig + 1] = { node = p, k = k }
+      end)
+    end end
+    if i == 0 then note(#c.rig > 0 and 'wheels move with the body' or 'wheels of this car cannot be moved') end
+  end
+  for _, r in ipairs(c.rig) do
+    local q = w[r.k]
+    if q.x ~= 0 or q.z ~= 0 or r.on then
+      r.on = q.x ~= 0 or q.z ~= 0
+      local o = car.bodyTransform:transformVector(vec3(q.x, 0, q.z))
+      local above = r.node:getParent():getWorldTransformationRaw()
+      if above then o = above:inverse():transformVector(o) end
+      local m = mat4x4.identity()
+      m.row4.x, m.row4.y, m.row4.z = o.x, o.y, o.z
+      r.node:getTransformationRaw():set(m)
+    end
+  end
+end
+
+---------------------------------------------------------------------------------------------------
+-- Driving a damaged car (your own only: everybody's physics runs on their own PC)
+---------------------------------------------------------------------------------------------------
+local DR = { steer = 0, pull = 0, phase = 0, knock = 0, learnT = 0, learnF = 0, set = {} }
+D.drive = DR
+local STEER_PULL = 0.045      -- of full steering, fully bent on one side
+local FFB_PULL   = 0.15       -- of full force: the steady tug to that side
+local FFB_SHAKE  = 0.09       -- the shake with every turn of the wheel
+local FFB_KNOCK  = 0.10       -- single knocks from a badly bent wheel
+local FFB_MAX    = 0.28       -- never more than this on top of the normal force
+
+-- which way is which? Learned from normal driving, so it's right for every wheel and driver setup:
+-- DR.dir: sign of car.steer that turns towards +x of the car, DR.fdir: sign of the force that turns the wheel that way
+local function learn(car, dt)
+  local look, last = car.look, DR.look
+  DR.look = vec3(look.x, look.y, look.z)
+  if not last or car.speedKmh < 25 or abs(car.steer) < 5 then return end
+  local side = car.bodyTransform:transformVector(vec3(1, 0, 0))
+  local turn = ((look.x - last.x) * side.x + (look.y - last.y) * side.y + (look.z - last.z) * side.z) / dt
+  if abs(turn) < 0.03 or abs(turn) > 3 then return end
+  local s = car.steer > 0 and 1 or -1
+  DR.learnT = clamp(DR.learnT + (turn > 0 and s or -s) * dt, -3, 3)
+  local dir = DR.learnT > 0 and 1 or -1
+  local f = car.ffbPure
+  if f and abs(f) > 0.03 and (turn > 0 and dir or -dir) == s then      -- (not while countersteering)
+    DR.learnF = clamp(DR.learnF + (f * s > 0 and 1 or -1) * dt, -3, 3)
+  end
+end
+
+local function setOnce(key, value, f)                    -- only when it changed
+  if DR.set[key] == value then return end
+  DR.set[key] = value
+  local ok, err = pcall(f, value)
+  if not ok and not DR.err then DR.err = true; note('driving damage: ' .. tostring(err)) end
+end
+
+local function driveOff()
+  if DR.touchedSteer then DR.touchedSteer = nil; pcall(physics.offsetUserSteering, 0, true) end
+  if DR.touchedFfb then DR.touchedFfb = nil; pcall(physics.offsetFinalFFB, 0) end
+  DR.steer, DR.pull, DR.knock = 0, 0, 0
+end
+
+local function drive(car, sim, dt)
+  if CFG.drive == 0 or not physics or not physics.allowed then return end
+  if DR.ok == nil then
+    local ok, yes = pcall(physics.allowed)
+    DR.ok = ok and yes == true
+    if not DR.ok then note('driving damage not allowed here (physics access)') end
+  end
+  if not DR.ok then return end
+  local w = bentWheels(0)
+  local c = state(0)
+  local crushed = clamp(((c.crush or 0) - 0.12) / 0.75, 0, 1)
+  -- things that stay set until they change
+  for k = 1, 4 do
+    local sev = floor(w[k].sev * 20 + 0.5) / 20 * min(1, CFG.drive)
+    if sev > 0 or DR.set['g' .. k] then
+      setOnce('g' .. k, sev, function (v) physics.setGripDecrease(0, k - 1, v * 0.22 * max(1, CFG.drive)) end)
+      setOnce('s' .. k, sev, function (v) physics.setSuspensionDamage(0, k - 1, v * 75) end)
+    end
+  end
+  local power = floor(crushed * 10 + 0.5) / 10 * CFG.drive
+  if power > 0 or DR.set.power then
+    if not DR.restrictor then DR.restrictor = car.restrictor or 0 end
+    setOnce('power', power, function (v) physics.setCarRestrictor(0, DR.restrictor + v * 160) end)
+  end
+  DR.power = power
+
+  local v = car.speedKmh / 3.6
+  if not w.any then learn(car, dt) end
+  if not w.any or sim.isReplayActive or sim.isPaused or car.isInPit or v ~= v then driveOff(); return end
+
+  -- towards the side that's bent more (+x); both the same: a bit to one side anyway, nothing stays straight in a crash
+  local side = (w[1].sev - w[2].sev) + 0.35 * (w[3].sev - w[4].sev)
+  local front = max(w[1].sev, w[2].sev)
+  if abs(side) < 0.15 * front then side = 0.15 * front * ((c.hits[1].seed % 2 == 0) and 1 or -1) end
+  side = clamp(side, -1, 1)
+  local dir = DR.learnT ~= 0 and (DR.learnT > 0 and 1 or -1) or -1
+  DR.t = (DR.t or 0) + dt
+  local rear = max(w[3].sev, w[4].sev)
+  local wander = (0.010 * front + 0.008 * rear) * sin(DR.t * 1.9) * sin(DR.t * 0.7 + 1)
+  local goal = (side * STEER_PULL + wander) * dir * CFG.drive * min(1, v / 8)
+  goal = clamp(goal, -0.09, 0.09)
+  DR.steer = DR.steer + clamp(goal - DR.steer, -0.12 * dt, 0.12 * dt)      -- comes in slowly, no jerk
+  DR.touchedSteer = true
+  if not pcall(physics.offsetUserSteering, DR.steer, true) then DR.ok = false; note('driving damage: steering not available') return end
+
+  -- the steering wheel
+  if CFG.ffb == 0 or DR.ffbOff then return end
+  local pull = 0
+  if abs(DR.learnF) > 0.25 then                          -- force that turns the wheel the way the car pulls
+    -- in a normal corner the force pushes the wheel back to straight. So if force and car.steer had opposite signs
+    -- there, a positive force turns the wheel to positive car.steer, and the other way round
+    pull = (DR.learnF < 0 and 1 or -1) * dir * side * FFB_PULL * min(1, v / 14)
+  end
+  DR.pull = DR.pull + clamp(pull - DR.pull, -0.4 * dt, 0.4 * dt)
+  DR.phase = (DR.phase + min(v / 0.32, 70) * dt) % 6.2832
+  local shake = sin(DR.phase) * front * front * FFB_SHAKE * clamp((v - 2) / 18, 0, 1)
+  if front > 0.5 and math.random() < dt * 1.6 * (front - 0.3) * min(1, v / 20) then DR.knock = (math.random() < 0.5 and -1 or 1) * front end
+  DR.knock = DR.knock * max(0, 1 - dt * 9)
+  if v < 1 then shake, DR.knock = 0, 0 end
+  local total = clamp((DR.pull + shake + DR.knock * FFB_KNOCK) * CFG.ffb * min(1.3, CFG.drive), -FFB_MAX, FFB_MAX)
+  -- safety: if the wheel's force sits at its limit for long although the car itself doesn't ask for it, stop for good
+  local full, pure = car.ffbFinal or 0, car.ffbPure or 0
+  DR.hot = (abs(full) > 0.97 and abs(pure) < 0.6) and (DR.hot or 0) + dt or 0
+  if DR.hot > 0.7 then
+    DR.ffbOff = true
+    pcall(physics.offsetFinalFFB, 0)
+    DR.touchedFfb = nil
+    note('steering wheel effects switched off (force was stuck at the limit)')
+    return
+  end
+  DR.touchedFfb = true
+  if not pcall(physics.offsetFinalFFB, total) then DR.ffbOff = true end
+end
+
+---------------------------------------------------------------------------------------------------
 -- Every frame
 ---------------------------------------------------------------------------------------------------
 local started, connected, smokeT, keyWas, showStatus = 0, {}, 0, {}, CFG.testKeys ~= 0
@@ -1043,6 +1287,12 @@ function script.update(dt)
     end
   end
   runJobs()
+  for i in pairs(D.cars) do
+    local okW, errW = pcall(moveWheels, i)
+    if not okW and not D.wheelErr then D.wheelErr = true; note('wheels: ' .. tostring(errW)) end
+  end
+  local okD, errD = pcall(drive, car, sim, dt)
+  if not okD and not D.driveErr then D.driveErr = true; pcall(driveOff); note('driving damage failed: ' .. tostring(errD)) end
   pump(dt)
   smokeUpdate(dt)
 
@@ -1063,14 +1313,23 @@ function script.drawUI()
   local m = c.meshes and (#c.meshes .. ' parts') or (c.failed and 'could not read this car' or 'reading the car...')
   if D.stats.noVerts > 0 then m = m .. string.format(', encrypted: %s', c.pack and c.pack.n .. ' crumpled panels packed' or 'moved as whole pieces (no damage pack in this car)') end
   ui.text(string.format('Your car: %s   hits: %d   last dent took %.0f ms', m, #c.hits, D.stats.ms or 0))
+  local w = c.wheels
+  if w and w.any then
+    ui.setCursor(vec2(40, 158))
+    ui.text(string.format('Wheels bent: front %.0f%% / %.0f%%, rear %.0f%% / %.0f%%   steering %+.1f%%   wheel force %s   engine damage %.0f%%',
+      w[1].sev * 100, w[2].sev * 100, w[3].sev * 100, w[4].sev * 100, DR.steer * 100, DR.ffbOff and 'off' or string.format('%+.0f%%', DR.pull * 100), (DR.power or 0) * 100))
+  end
   for n, s in ipairs(D.log) do
-    ui.setCursor(vec2(40, 140 + n * 18))
+    ui.setCursor(vec2(40, 158 + n * 18))
     ui.text(s)
   end
   ui.endOutline(rgbm(0, 0, 0, 0.8))
 end
 
-pcall(function () ac.onRelease(function () for i in pairs(D.cars) do repairCar(i) end end) end)
+pcall(function () ac.onRelease(function ()
+  for i in pairs(D.cars) do repairCar(i); pcall(moveWheels, i) end
+  pcall(function () drive(ac.getCar(0), ac.getSim(), 0.01); driveOff() end)
+end) end)
 
 note('build ' .. BUILD)
 if type(__MKDMG_TEST) == 'table' then
