@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-21.14'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-22.2'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -219,6 +219,17 @@ local MODULES = {
   { id = 'cutup',  name = 'Cut up score',       w = 360, h = 120, x = 0.4063, y = HUD_EDITION == 'cutup' and 0.035 or 0.010, s = 1.0 },
   { id = 'progress', name = 'Race progress (drag strip)', w = 150, h = 380, x = 0.195, y = 0.400, s = 1.0 },
   { id = 'board',  name = 'Leaderboard (L)',    w = 340, h = 354, x = 0.010, y = 0.420, s = 1.0 },
+  -- Drag Plus (DK.DP)
+  { id = 'dp_tires',  name = 'Tire temps',       w = 210, h = 105, x = 0.0050, y = 0.905, s = 0.9, ps = { x = 0.0070, y = 0.894, s = 1.0 } },
+  { id = 'dp_trac',   name = 'Traction meter',   w = 210, h = 105, x = 0.3960, y = 0.894, off = true, s = 1.0, ps = { x = 0.1195, y = 0.894, s = 1.0 } },
+  { id = 'dp_g',      name = 'G-force + wheelie', w = 210, h = 105, x = 0.5100, y = 0.894, off = true, s = 1.0, ps = { x = 0.2320, y = 0.894, s = 1.0 } },
+  { id = 'dp_cond',   name = 'Track conditions', w = 250, h = 105, x = 0.6240, y = 0.894, off = true, s = 1.0, ps = { x = 0.3445, y = 0.894, s = 1.0 } },
+  { id = 'dp_burn',   name = 'Burnout coach',    w = 540, h = 84,  x = 0.3594, y = 0.655, off = true, s = 1.0 },
+  { id = 'dp_delta',  name = 'Live delta',       w = 230, h = 70,  x = 0.2850, y = 0.270, off = true, s = 1.0 },
+  { id = 'dp_gap',    name = 'Rival gap',        w = 230, h = 70,  x = 0.2850, y = 0.345, off = true, s = 1.0 },
+  { id = 'dp_launch', name = 'Launch report',    w = 230, h = 150, x = 0.2850, y = 0.420, off = true, s = 1.0 },
+  { id = 'dp_slip',   name = 'Time slip',        w = 300, h = 342, x = 0.6100, y = 0.325, off = true, s = 1.0 },
+  { id = 'dp_log',    name = 'Run log + dial-in', w = 180, h = 190, x = 0.7770, y = 0.710, off = true, s = 1.0 },
 }
 
 local LAYOUT_VERSION = 8
@@ -272,6 +283,7 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   cu_volume = 0.25,
   cu_tick = true,         -- cut up: tick sound while driving oncoming
   cu_best = 0,            -- best cut up run
+  dp_on = true, dp_tempF = true, dp_tireWin = 12, dp_slipSec = 15, dp_dial = 0,    -- Drag Plus (temperature window in °C)
   sc_enabled = true,      -- showcase cameras after 10 s parked with no input
   fl_enabled = true,      -- KERS exhaust pops
   fl_size = 0.6,          -- their flame size (CSP's default flame particle is 0.2)
@@ -280,7 +292,7 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   sc_auto = true,
   sc_raise = true }                             -- ...climb to 30 m past the 1/4-mile line                              -- drag side camera: auto framing per lane on the drag strip                 -- ...and where it aims: above / ahead of the car (moves the car in the picture)
 for _, m in ipairs(MODULES) do
-  defaults['on_' .. m.id] = true
+  defaults['on_' .. m.id] = not m.off
   defaults['x_' .. m.id]  = m.x
   defaults['y_' .. m.id]  = m.y
   defaults['s_' .. m.id]  = m.s
@@ -3365,6 +3377,7 @@ local function moduleShown(m)
   if not S['on_' .. m.id] then return false end
   if m.id == 'boost' and DK.isPS() then return false end   -- ProStreet: boost is the green line on the tach
   if DK.SIDE and DK.SIDE.on and DK.SIDE.cam and DK.SIDE.hide[m.id] then return false end   -- drag side camera layout
+  if DK.DP and DK.DP.ids[m.id] then return DK.DP.shown(m.id) end
   if m.id == 'drift' then return driftOn() end
   if m.id == 'cutup' then return DK.cutupOn() end
   if m.id == 'progress' then return editMode or (race.prog ~= nil and race.prog.on) end
@@ -3379,6 +3392,8 @@ local function moduleRect(m, screen)
   if m.id == 'rating' and not editMode and DK.SIDE.on and DK.SIDE.cam then
     o.x = o.x + DK.SIDE.ratingShift * screen.x    -- drag side camera: the car sits mid-screen, shift text moves right
   end
+  local dpShift = DK.DP and DK.DP.sideShift[m.id]
+  if dpShift and not editMode and DK.SIDE.on and DK.SIDE.cam then o.x, o.y = o.x + dpShift * screen.x, o.y + 0.085 * screen.y end   -- below the shift text there
   return o, k, vec2(o.x + DK.moduleW(m) * k, o.y + moduleH(m) * k)
 end
 
@@ -3864,8 +3879,23 @@ end
 -- the HUD reads it (window position, display scaling), so the mapping is measured when you step out
 -- (two test moves) and corrected on the fly if the cursor keeps "moving" by the same amount each frame.
 -- No edge turning: if the cursor can't be moved at all, the view only turns while the mouse moves.
+-- Only while the right mouse button is held: let go and the cursor is back where it was, free to click things.
+function DK.walkMouseFree(st, screen)
+  if not st.looking then return end
+  st.looking = false
+  local mc, p = st.mc, st.mouseWas
+  if not mc then return end
+  if mc.ok == nil then st.mc = nil                 -- let go while still measuring: measure again next time
+  elseif mc.ok and p and ac.setMousePosition then
+    pcall(ac.setMousePosition, vec2((p.x - mc.ox) / mc.sx, (p.y - mc.oy) / mc.sy))
+  end
+end
 function DK.walkMouse(st, screen)
   local m = ui.mousePos()
+  if not st.looking then
+    st.looking, st.mouseWas, st.grabN = true, vec2(m.x, m.y), 0
+    if st.mc then st.mc.last, st.mc.hist = nil, {} end
+  end
   local c = vec2(screen.x * 0.5, screen.y * 0.5)
   local mc = st.mc
   if not mc then
@@ -3905,6 +3935,15 @@ function DK.walkMouse(st, screen)
     mc.ok, mc.step = true, 3
     warp((c.x - mc.ox) / mc.sx, (c.y - mc.oy) / mc.sy)
     return 0, 0
+  end
+  -- just grabbed: first bring the cursor to the middle, without turning the view by that jump
+  if st.grabN < 4 then
+    st.grabN = st.grabN + 1
+    if st.grabN == 1 or math.abs(m.x - c.x) > 30 or math.abs(m.y - c.y) > 30 then
+      if not warp((c.x - mc.ox) / mc.sx, (c.y - mc.oy) / mc.sy) then mc.ok, mc.last = false, m end
+      return 0, 0
+    end
+    st.grabN = 4
   end
   -- running: how far it moved from the middle since last frame, then back to the middle
   dx, dy = m.x - c.x, m.y - c.y
@@ -3947,7 +3986,9 @@ local WALK_OK, WALK = pcall(function ()
   local LAND_F, LAND_Z = 3.2, 0.45     -- the knees giving a little when you land a jump
   local LOCK_ANGLE   = math.rad(12)   -- a car must be within this angle of screen centre to lock on
   local LOCK_RANGE   = 400    -- m
-  local DOUBLE_CLICK = 0.35   -- s between two right clicks to keep the lock on without holding
+  local CURSOR_ANGLE = math.rad(6)    -- ...or this close to the mouse cursor, when the cursor is free
+  local DOUBLE_CLICK = 0.35   -- s between two left clicks to keep the lock on without holding
+  local TIPS_TIME    = 6      -- s the tips line stays up after stepping out
   local JUMP_SPEED   = 4.2    -- m/s up when jumping (about 0.9 m high)
   local GRAVITY      = 9.81
   local function wrapAngle(a) return (a + math.pi) % (2 * math.pi) - math.pi end
@@ -3970,7 +4011,7 @@ local WALK_OK, WALK = pcall(function ()
 
   local st = { active = false, x = 0, y = 0, z = 0, yaw = 0, pitch = 0, vx = 0, vz = 0,
                phase = 0, t = 0, fov = 70, fovTarget = 70, holdF = 0, msg = nil, msgT = 0,
-               lastMouse = nil, rollWarned = false, speed = 0, lockIdx = nil, lockName = nil, rmbWas = false,
+               lastMouse = nil, rollWarned = false, speed = 0, lockIdx = nil, lockName = nil, lmbWas = false,
                sYaw = spring(LOOK_F, LOOK_Z), sPitch = spring(LOOK_F, LOOK_Z), sVx = spring(MOVE_F, MOVE_Z),
                sVz = spring(MOVE_F, MOVE_Z), sEye = spring(EYE_F, EYE_Z), sLand = spring(LAND_F, LAND_Z),
                sAmp = spring(2.5, 1), sLean = spring(3, 1), mc = nil }
@@ -4013,14 +4054,16 @@ local WALK_OK, WALK = pcall(function ()
     st.fov, st.fovTarget = W.fov, W.fov
     st.active, st.rollWarned, st.lastMouse = true, false, nil
     st.mc = nil                                  -- mouse capture: measured again each time you step out
+    st.looking, st.rmb, st.tipsT, st.lmbWas = false, false, TIPS_TIME, false
     reset(st.sYaw, st.yaw); reset(st.sPitch, 0); reset(st.sVx, 0); reset(st.sVz, 0)
     reset(st.sEye, st.y); reset(st.sLand, 0); reset(st.sAmp, 0); reset(st.sLean, 0)
-    st.air, st.vy, st.sticky, st.rmbLastT, st.lockIdx = false, 0, false, nil, nil
+    st.air, st.vy, st.sticky, st.lmbLastT, st.lockIdx = false, 0, false, nil, nil
     say('F near the car to get back in  ·  hold F to return from anywhere', 4)
   end
 
   local function stop()
     st.active = false
+    DK.walkMouseFree(st)                         -- cursor back where it was
     if cam then pcall(function () cam:dispose() end) end
     cam = nil
   end
@@ -4060,12 +4103,21 @@ local WALK_OK, WALK = pcall(function ()
     if sim.isPaused then return end
     st.t = st.t + dt
 
-    -- lock-on: hold right mouse button while a car is near the centre of the screen
-    local okR, rmb = pcall(function () return ac.getUI().isMouseRightKeyDown end)
-    rmb = okR and rmb == true
-    local pressed = rmb and not st.rmbWas and not typing
-    local doubleClick = pressed and st.rmbLastT and (st.t - st.rmbLastT) < DOUBLE_CLICK
-    if pressed then st.rmbLastT = st.t end
+    -- mouse: hold the right button to look around, the left one to lock on to a car
+    local function button(f, b)
+      local ok, v = pcall(function () return ac.getUI()[f] end)
+      if ok and v ~= nil then return v == true end
+      ok, v = pcall(function () return ui.mouseDown(ui.MouseButton[b]) end)
+      return ok and v == true
+    end
+    st.rmb = button('isMouseRightKeyDown', 'Right')
+    st.tipsT = math.max(0, (st.tipsT or 0) - dt)
+    local lmb = button('isMouseLeftKeyDown', 'Left')
+    -- lock-on: hold it while a car is under the cursor or near the centre of the screen
+    -- (clicks while the settings window is open are for the window)
+    local pressed = lmb and not st.lmbWas and not typing and not settingsOpen
+    local doubleClick = pressed and st.lmbLastT and (st.t - st.lmbLastT) < DOUBLE_CLICK
+    if pressed then st.lmbLastT = st.t end
     if pressed and st.sticky and not doubleClick then
       st.sticky, st.lockIdx, pressed = false, nil, false        -- kept lock: one click lets go
     elseif doubleClick and st.sticky then
@@ -4073,6 +4125,16 @@ local WALK_OK, WALK = pcall(function ()
     end
     if pressed then
       local best, bestA = nil, LOCK_ANGLE
+      local under, underA, cx, cy, cz = nil, CURSOR_ANGLE, nil, nil, nil
+      if not st.looking and st.mPos and st.mScreen then      -- free cursor: where it points in the world
+        local h = math.tan(math.rad(st.fov) / 2)
+        local u = (st.mPos.x / st.mScreen.x - 0.5) * 2 * h * st.mScreen.x / st.mScreen.y
+        local v = (0.5 - st.mPos.y / st.mScreen.y) * 2 * h
+        local sy, cyw, sp, cp = math.sin(st.yaw), math.cos(st.yaw), math.sin(st.pitch), math.cos(st.pitch)
+        cx, cy, cz = sy * cp - cyw * u - sy * sp * v, sp + cp * v, cyw * cp + sy * u - cyw * sp * v
+        local l = math.sqrt(cx * cx + cy * cy + cz * cz)
+        cx, cy, cz = cx / l, cy / l, cz / l
+      end
       local lookX, lookY, lookZ = math.sin(st.yaw) * math.cos(st.pitch), math.sin(st.pitch), math.cos(st.yaw) * math.cos(st.pitch)
       local eyeY = st.y + W.eye
       for i = 0, sim.carsCount - 1 do
@@ -4084,18 +4146,23 @@ local WALK_OK, WALK = pcall(function ()
             local cosA = (dx * lookX + dy * lookY + dz * lookZ) / d
             local ang = math.acos(math.max(-1, math.min(1, cosA)))
             if ang < bestA then best, bestA = i, ang end
+            if cx then
+              local a2 = math.acos(math.max(-1, math.min(1, (dx * cx + dy * cy + dz * cz) / d)))
+              if a2 < underA then under, underA = i, a2 end
+            end
           end
         end
       end
+      best = under or best
       if best then
         st.lockIdx = best
         local okN, name = pcall(ac.getDriverName, best)
         st.lockName = okN and name or ('car ' .. best)
-        if doubleClick then st.sticky = true; st.rmbLastT = nil end   -- double click: stays locked
+        if doubleClick then st.sticky = true; st.lmbLastT = nil end   -- double click: stays locked
       end
     end
-    if not rmb and not st.sticky then st.lockIdx = nil end
-    st.rmbWas = rmb
+    if not lmb and not st.sticky then st.lockIdx = nil end
+    st.lmbWas = lmb
     if st.lockIdx then
       local c = ac.getCar(st.lockIdx)
       if not c or c.isConnected == false then st.lockIdx, st.sticky = nil, false
@@ -4209,7 +4276,7 @@ local WALK_OK, WALK = pcall(function ()
       if st.msgT > 0 and st.msg then text(st.msg, 22, vec2(screen.x * 0.5, screen.y * 0.82), rgbm(1, 1, 1, math.min(1, st.msgT)), 0.5) end
       return
     end
-    if not settingsVisible then
+    if st.rmb then
       local dx, dy = DK.walkMouse(st, screen)
       local sens = 0.0022 * W.sens * (st.fov / 70)     -- slower when zoomed in
       local sx, sy = (W.invertX and 1 or -1), (W.invertY and -1 or 1)
@@ -4217,17 +4284,22 @@ local WALK_OK, WALK = pcall(function ()
         st.yaw = st.yaw + dx * sens * sx
         st.pitch = clampv(st.pitch - dy * sens * sy, math.rad(-85), math.rad(85))
       end
+      pcall(function () ui.setMouseCursor(ui.MouseCursor.None) end)
+    else
+      DK.walkMouseFree(st, screen)
+      st.mPos, st.mScreen = ui.mousePos(), screen
+    end
+    if not settingsVisible then
       local wheel = ui.mouseWheel()
       if wheel ~= 0 then st.fovTarget = clampv(st.fovTarget - wheel * 5, FOV_MIN, FOV_MAX) end
-      pcall(function () ui.setMouseCursor(ui.MouseCursor.None) end)
     end
     if not st.lockIdx then
       ui.drawCircle(vec2(screen.x * 0.5, screen.y * 0.5), 3, rgbm(1, 1, 1, 0.35), 12, 1.2)   -- small centre dot for aiming
     end
-    if W.hints then
-      local hint = string.format('WALKING  ·  %s get in (near car)  ·  hold %s run  ·  %s jump  ·  scroll zoom  ·  right mouse on a car: lock on (double click keeps it)',
+    if W.hints and (st.tipsT or 0) > 0 then
+      local hint = string.format('WALKING  ·  %s get in (near car)  ·  hold %s run  ·  %s jump  ·  hold right mouse look  ·  scroll zoom  ·  left click a car: lock on (double click keeps it)',
         btnName(BTN.walk, 'F'), btnName(BTN.run, 'Shift'), btnName(BTN.jump, 'Space'))
-      text(hint, 18, vec2(screen.x * 0.5, screen.y * 0.94), rgbm(1, 1, 1, 0.55), 0.5)
+      text(hint, 18, vec2(screen.x * 0.5, screen.y * 0.94), rgbm(1, 1, 1, 0.55 * math.min(1, st.tipsT / 0.5)), 0.5)
     end
     if st.msgT > 0 and st.msg then text(st.msg, 22, vec2(screen.x * 0.5, screen.y * 0.82), rgbm(1, 1, 1, math.min(1, st.msgT)), 0.5) end
   end
@@ -4253,7 +4325,7 @@ local WALK_OK, WALK = pcall(function ()
     ui.sameLine(230)
     if ui.checkbox('Invert mouse left/right', W.invertX) then W.invertX = not W.invertX end
     if ui.checkbox('Swap A/D (if strafing feels mirrored)', W.swapLR) then W.swapLR = not W.swapLR end
-    if ui.checkbox('Show walking tips at the bottom of the screen', W.hints) then W.hints = not W.hints end
+    if ui.checkbox('Show walking tips for 6 s after stepping out', W.hints) then W.hints = not W.hints end
   end
 
   api.test = { st = st, W = W, start = start, stop = stop, cam = function () return cam end }
@@ -5348,8 +5420,10 @@ end
 
 local resetArmedUntil = nil
 local function settingsUI()
+  if DK.DP then DK.DP.settingsUI(); ui.separator() end
   DK.title('Modules')
   for i, m in ipairs(MODULES) do
+    if DK.DP and DK.DP.ids[m.id] then break end          -- those have their own list above
     if i % 2 == 0 then ui.sameLine(210) end
     if ui.checkbox(m.name, S['on_' .. m.id]) then S['on_' .. m.id] = not S['on_' .. m.id] end
   end
@@ -5932,6 +6006,8 @@ function script.update(dt)
   if not (sim.isPaused or sim.isReplayActive) then
     local pos = car.position
     dtStep(dt, car.speedKmh, pos.x, pos.y, pos.z)
+    local okDp, errDp = pcall(DK.DP.update, car, dt)
+    if not okDp and not loggedErr.dplus then loggedErr.dplus = true; ac.log('MkElite HUD: Drag Plus failed: ' .. tostring(errDp)) end
   end
 end
 
@@ -6221,6 +6297,677 @@ function script.drawUI()
   HUD_A = 1
   pcall(DK.sideDraw, screen)
 end
+
+---------------------------------------------------------------------------
+-- DRAG PLUS: 10 extra features for drag / street racing. Each one is its own module: on/off, position
+-- and size in J like the rest. Everything lives in this block (DK.DP); only the tires are on at first.
+--   1 Tires          2 Burnout coach   3 Traction meter   4 Launch report   5 Live delta to your best
+--   6 Time slip      7 Rival gap       8 G-force/wheelie  9 Track conditions 10 Run log + dial-in
+---------------------------------------------------------------------------
+DK.DP = (function ()
+  local M = { ids = {}, tires = { avg = nil }, spin = 0, g = 0, peakG = 0, burn = { t = 0, show = 0 },
+              wheelie = { on = false, ft = 0, last = 0, deg = 0 }, log = {}, slip = nil, slipT = 0,
+              launch = nil, launchT = 0, delta = nil, deltaHold = 0, gap = nil, cond = {}, R = nil }
+  for _, id in ipairs({ 'dp_tires', 'dp_burn', 'dp_trac', 'dp_launch', 'dp_delta', 'dp_slip', 'dp_gap', 'dp_g', 'dp_cond', 'dp_log' }) do
+    M.ids[id] = true
+  end
+  local QM, FT60, FT330, FT660, FT1000 = MILE_M / 4, 60 * FT, 330 * FT, 660 * FT, 1000 * FT
+  local STEP, NGRID = 10, 40                         -- best run is remembered every 10 m
+  local SPLITS = { { 'ft60', FT60 }, { 'ft330', FT330 }, { 'ft660', FT660 }, { 'ft1000', FT1000 }, { 'et', QM } }
+  local WHITE, AMBER, COLD = rgbm(1, 1, 1, 1), rgbm(1, 0.72, 0.16, 1), rgbm(0.35, 0.68, 1, 1)
+
+  -- CSP state objects throw on a field this version doesn't have: read it safely, numbers only
+  local function num(o, f)
+    local ok, v = pcall(function () return o[f] end)
+    v = ok and tonumber(v) or nil
+    if v and v == v and math.abs(v) < 1e9 then return v end
+    return nil
+  end
+  local function wheel(car, i)
+    local ok, w = pcall(function () return car.wheels[i] end)
+    return ok and w or nil
+  end
+  local function deg(c)                              -- a temperature for the screen
+    if S.dp_tempF then return string.format('%d°F', math.floor(c * 1.8 + 32.5)) end
+    return string.format('%d°C', math.floor(c + 0.5))
+  end
+
+  ---------------------------------------------------------------------------
+  -- Saved per car (the player's own CSP storage): best 1/4 run with its trace, best 60 ft, longest wheelie
+  ---------------------------------------------------------------------------
+  local store, storeCar
+  local function decode(str)
+    if type(str) ~= 'string' or str:sub(1, 3) ~= 'v1|' then return nil end
+    local f = {}
+    for part in str:sub(4):gmatch('[^|]+') do f[#f + 1] = part end
+    if #f < 10 then return nil end
+    local b = { et = tonumber(f[1]), mph = tonumber(f[2]), ft60 = tonumber(f[3]), ft330 = tonumber(f[4]), ft660 = tonumber(f[5]),
+                ft1000 = tonumber(f[6]), mph660 = tonumber(f[7]), grip = tonumber(f[8]), road = tonumber(f[9]), trace = {} }
+    for v in f[10]:gmatch('[^,]+') do b.trace[#b.trace + 1] = tonumber(v) end
+    if not b.et or b.et <= 0 or #b.trace ~= NGRID then return nil end
+    if b.grip and b.grip < 0 then b.grip = nil end
+    if b.road and b.road < -90 then b.road = nil end
+    return b
+  end
+  local function encode(b)
+    local tr = {}
+    for i = 1, NGRID do tr[i] = string.format('%.3f', b.trace[i]) end
+    return string.format('v1|%.4f|%.2f|%.4f|%.4f|%.4f|%.4f|%.2f|%.4f|%.1f|%s', b.et, b.mph, b.ft60, b.ft330, b.ft660, b.ft1000,
+      b.mph660, b.grip or -1, b.road or -99, table.concat(tr, ','))
+  end
+  local function load()
+    local id = ''
+    pcall(function () id = tostring(ac.getCarID(0) or '') end)
+    if id == storeCar and store then return end
+    storeCar = id
+    store = ac.storage({ best = '', ft60 = -1, rpm60 = -1, wheelie = 0 }, 'mkelite_dragplus_' .. id:lower():gsub('[^%w]', '_') .. '_')
+    M.best = decode(store.best)
+    M.log = {}
+    M.drive = 'RWD'                                  -- which wheels are driven (from the car's own data)
+    pcall(function ()
+      local sec = ac.INIConfig.carData(0, 'drivetrain.ini').sections.TRACTION
+      local t = tostring(sec.TYPE[1] or ''):upper():sub(1, 3)
+      if t == 'FWD' or t == 'AWD' then M.drive = t end
+    end)
+  end
+  M.store = function () return store end
+  M.encode, M.decode = encode, decode
+
+  local function driven(i)
+    if M.drive == 'AWD' then return true end
+    if M.drive == 'FWD' then return i < 2 end
+    return i >= 2
+  end
+
+  -- time of the best run at distance d (metres from the start). Between points time goes with the square
+  -- root of distance, which is exact for a steady launch and very close further down the strip.
+  local function bestAt(d)
+    local b = M.best
+    if not b or d < STEP or d > QM then return nil end
+    local i = math.min(NGRID, math.floor(d / STEP))
+    local d0, t0 = i * STEP, b.trace[i]
+    local d1, t1 = (i + 1) * STEP, b.trace[i + 1]
+    if i >= NGRID then d1, t1 = QM, b.et end
+    local s0, s1 = math.sqrt(d0), math.sqrt(d1)
+    return t0 + (t1 - t0) * (math.sqrt(d) - s0) / (s1 - s0)
+  end
+  M.bestAt = bestAt
+
+  ---------------------------------------------------------------------------
+  -- 1 Tires, 2 burnout, 3 traction
+  ---------------------------------------------------------------------------
+  local function tireState(core, opt)
+    local win = S.dp_tireWin
+    if core < opt - win * 2.5 then return 'COLD', COLD
+    elseif core < opt - win then return 'WARMING', AMBER
+    elseif core <= opt + win * 1.5 then return 'READY', COL.green end
+    return 'TOO HOT', COL.red
+  end
+  local function updateTires(car, dt)
+    local sum, n, opt, slip, gas = 0, 0, 0, 0, car.gas or 0
+    for i = 0, 3 do
+      local w = wheel(car, i)
+      local t = M.tires[i] or {}
+      M.tires[i] = t
+      t.core = w and num(w, 'tyreCoreTemperature')
+      t.opt = w and num(w, 'tyreOptimumTemperature')
+      if not t.opt or t.opt < 20 then t.opt = 85 end     -- car doesn't say: a usual AC slick
+      t.psi = w and num(w, 'tyrePressure')
+      if driven(i) then
+        if t.core then sum, opt, n = sum + t.core, opt + t.opt, n + 1 end
+        slip = math.max(slip, w and math.abs(num(w, 'slipRatio') or 0) or 0)
+      end
+    end
+    M.tires.avg, M.tires.opt = n > 0 and sum / n or nil, n > 0 and opt / n or nil
+    -- share of the driven wheels' speed that isn't moving the car, only with the throttle pressed
+    -- (slip ratios of a parked car are noise)
+    local want = gas > 0.15 and (slip / (1 + slip)) * 100 or 0
+    M.spin = M.spin + (want - M.spin) * math.min(1, dt * 14)
+    if M.spin < 0.05 then M.spin = 0 end
+  end
+  local function updateBurnout(car, dt)
+    local B = M.burn
+    local v, avg = car.speedKmh, M.tires.avg
+    -- a launch is through 20 km/h in a moment; a burnout stays slow (or holds the brake)
+    local burning = avg and M.spin > 25 and (v < 20 or ((car.brake or 0) > 0.1 and v < 60))
+    if burning then
+      if B.t == 0 then B.from = avg end
+      B.t = B.t + dt
+      if B.t > 0.7 then B.show = 3.5 end
+    else
+      B.show = math.max(0, B.show - dt)
+      if B.show <= 0 or B.t <= 0.7 then B.t = 0 end
+    end
+    if T.run and T.run.d > FT60 and v > 60 then B.show, B.t = 0, 0 end      -- off and running: out of the way
+    B.on = burning
+  end
+
+  ---------------------------------------------------------------------------
+  -- 8 G-force and wheelies
+  ---------------------------------------------------------------------------
+  local function updateG(car, dt)
+    local v = car.speedKmh / 3.6
+    if M.pv then
+      local g = (v - M.pv) / dt / 9.81
+      if math.abs(g) < 9 then M.g = M.g + (g - M.g) * math.min(1, dt * 10) end  -- anything more is a teleport / crash
+    end
+    M.pv = v
+    local W = M.wheelie
+    local pitch = math.deg(math.asin(clamp((car.look and car.look.y) or 0, -1, 1)))
+    if v < 0.3 then W.base = pitch end
+    local up = pitch - (W.base or pitch)
+    local w0, w1 = wheel(car, 0), wheel(car, 1)
+    local l0, l1 = w0 and num(w0, 'load'), w1 and num(w1, 'load')
+    local air
+    if l0 and l1 then air = l0 < 50 and l1 < 50 and up > 0.8 else air = up > 4 end    -- no load data: a clear nose-up only
+    air = air and v > 1.5 and (car.gas or 0) > 0.3
+    if air then
+      if not W.on then W.on, W.ft, W.maxDeg = true, 0, 0 end
+      W.ft = W.ft + v * dt / FT
+      W.deg, W.maxDeg = up, math.max(W.maxDeg, up)
+      W.gapT = 0
+    elseif W.on then
+      W.gapT = (W.gapT or 0) + dt                       -- a short touch doesn't end it
+      if W.gapT > 0.15 then
+        W.on = false
+        if W.ft >= 3 then
+          W.last, W.showT = W.ft, 6
+          if W.ft > (store.wheelie or 0) then store.wheelie = W.ft; W.newBest = true else W.newBest = false end
+        end
+      end
+    end
+    W.showT = math.max(0, (W.showT or 0) - dt)
+  end
+
+  ---------------------------------------------------------------------------
+  -- Run recorder: rides on the drag timer's own run, so the slip and the timer always agree
+  ---------------------------------------------------------------------------
+  local function launchTip(R)
+    if R.cold then return 'Tires were cold: longer burnout', AMBER end
+    if R.spinPct > 35 then return 'Too much wheelspin: less RPM', AMBER end
+    if R.spinPct < 4 and R.rpm and R.lim and R.rpm < R.lim * 0.6 then return 'Hooked hard: try more RPM', COL.green end
+    if R.spinPct > 15 then return 'A little wheelspin', WHITE end
+    return 'Clean launch', COL.green
+  end
+  local function startRun(car)
+    local lastRpm = M.rpmStill or car.rpm
+    M.R = { ref = T.run, split = {}, trace = {}, d = T.run.d, v = car.speedKmh, t = T.clock, gasT = 0, gasSum = 0, spinT = 0,
+            rpm = lastRpm, lim = car.rpmLimiter, grid = 1,
+            cold = M.tires.avg ~= nil and M.tires.avg < M.tires.opt - S.dp_tireWin * 2.5 }
+    M.peakG = math.max(0, M.g)
+  end
+  local function finishQuarter(R)
+    local res = T.results['1/4']
+    local valid = res ~= nil and res.valid == true
+    local b = M.best
+    local e = { et = R.split.et, mph = R.mph, valid = valid, rt = R.rt, n = (M.runN or 0) + 1 }
+    M.runN = e.n
+    M.log[#M.log + 1] = e
+    if #M.log > 20 then table.remove(M.log, 1) end
+    R.log = e
+    M.slip = { R = R, old = b, valid = valid, peakG = M.peakG }
+    M.slipT = S.dp_slipSec
+    if #R.trace == NGRID and valid and (not b or R.split.et < b.et) then
+      M.best = { et = R.split.et, mph = R.mph, ft60 = R.split.ft60, ft330 = R.split.ft330, ft660 = R.split.ft660,
+                 ft1000 = R.split.ft1000, mph660 = R.mph660, grip = M.cond.grip, road = M.cond.road, trace = R.trace }
+      M.slip.newBest = b ~= nil
+      store.best = encode(M.best)
+    end
+    if b then M.delta, M.deltaFinal, M.deltaHold = R.split.et - b.et, true, 5 else M.delta = nil end
+  end
+  local function updateRun(car, dt)
+    M.launchT = math.max(0, M.launchT - dt)
+    M.slipT = math.max(0, M.slipT - dt)
+    M.deltaHold = math.max(0, M.deltaHold - dt)
+    if T.run and (not M.R or M.R.ref ~= T.run) then startRun(car); return end
+    local R = M.R
+    if not R or R.over then
+      if car.speedKmh < 1 then M.rpmStill = car.rpm end
+      return
+    end
+    local run = R.ref
+    local d0, d1, v0, v1 = R.d, run.d, R.v, car.speedKmh
+    local moved = d1 - d0
+    M.peakG = math.max(M.peakG, M.g)
+    if d1 < FT60 then
+      R.gasT, R.gasSum = R.gasT + dt, R.gasSum + (car.gas or 0) * dt
+      if M.spin > 15 then R.spinT = R.spinT + dt end
+    end
+    if run.tZero and moved > 0 then
+      local function at(D)                              -- moment this frame reached distance D, and its speed
+        local f = timeFraction(v0, v1, (D - d0) / moved)
+        return R.t + f * dt - run.tZero, v0 + (v1 - v0) * f
+      end
+      while R.grid <= NGRID and d1 >= R.grid * STEP do R.trace[R.grid] = (at(R.grid * STEP)); R.grid = R.grid + 1 end
+      for _, sp in ipairs(SPLITS) do
+        if not R.split[sp[1]] and d1 >= sp[2] then
+          local t, v = at(sp[2])
+          R.split[sp[1]] = t
+          if sp[1] == 'ft660' then R.mph660 = v / MPH_KMH elseif sp[1] == 'et' then R.mph = v / MPH_KMH end
+          if sp[1] == 'ft60' and R.gasT > 0 and R.gasSum / R.gasT > 0.55 and t < 4 then      -- a real launch, not driving off
+            R.spinPct = R.spinT / R.gasT * 100
+            local tip, col = launchTip(R)
+            local old = store.ft60 or -1
+            local isBest = old < 0 or t < old
+            M.launch = { ft60 = t, rpm = R.rpm, g = M.peakG, spin = R.spinPct, tip = tip, col = col, old = old > 0 and old or nil,
+                         oldRpm = (store.rpm60 or -1) > 0 and store.rpm60 or nil, best = isBest and old > 0 }
+            M.launchT = 6
+            if isBest then store.ft60, store.rpm60 = t, R.rpm or -1 end
+          elseif sp[1] == 'et' then finishQuarter(R) end
+        end
+      end
+      if not R.split.et then
+        local bt = bestAt(d1)
+        M.deltaFinal = false
+        if bt and d1 >= FT60 then M.delta, M.deltaHold = T.clock - run.tZero - bt, 1.5 elseif d1 < FT60 then M.delta, M.deltaHold = nil, 0 end
+      end
+    end
+    R.d, R.v, R.t = d1, v1, T.clock
+    if T.run ~= run then R.over = true end
+  end
+
+  ---------------------------------------------------------------------------
+  -- Rival: on the strip the best placed opponent of your race; on the street the nearest car running with you
+  ---------------------------------------------------------------------------
+  local function updateRival(car, dt)
+    local rival, strip
+    if race.available and race.prog and race.prog.live then
+      strip = true
+      for _, e in ipairs(race.prog.list) do if not e.me then rival = e.idx; M.rivalLane = RACE_LANES[e.lane]; break end end
+    end
+    local p, l = car.position, car.look
+    local n = math.sqrt(l.x * l.x + l.z * l.z)
+    if n < 1e-3 then M.gap = nil; return end
+    local fx, fz = l.x / n, l.z / n
+    local function rel(c)
+      local dx, dz = c.position.x - p.x, c.position.z - p.z
+      return dx * fx + dz * fz, math.abs(dz * fx - dx * fz)
+    end
+    if not strip then
+      if car.speedKmh < 48 then M.near, M.nearT, M.gap = nil, 0, nil; return end
+      local bestI, bestD
+      for i = 1, ac.getSim().carsCount - 1 do
+        local c = ac.getCar(i)
+        if c and c.isConnected and c.speedKmh > 48 and c.look.x * fx + c.look.z * fz > 0.8 then
+          local along, side = rel(c)
+          local reach = i == M.near and 120 or 60           -- keeps the one you're already racing for longer
+          if side < 14 and math.abs(along) < reach then
+            local score = math.abs(along) - (i == M.near and 25 or 0)
+            if not bestD or score < bestD then bestI, bestD = i, score end
+          end
+        end
+      end
+      if bestI ~= M.near then M.near, M.nearT = bestI, 0 end
+      M.nearT = (M.nearT or 0) + dt
+      rival = M.nearT > 0.8 and bestI or nil               -- running together a moment, not just passing by
+    end
+    local c = rival and ac.getCar(rival)
+    if not c or (strip and car.speedKmh < 10 and c.speedKmh < 10) then M.gap = nil; return end
+    local gap = -(rel(c))                                    -- + = you're ahead
+    local trail = (gap > 0 and c.speedKmh or car.speedKmh) / 3.6
+    local name = ''
+    pcall(function () name = tostring(ac.getDriverName(rival) or '') end)
+    M.gap = { m = gap, cars = math.abs(gap) / CAR_LENGTH_M, sec = trail > 3 and math.abs(gap) / trail or nil, name = name, idx = rival }
+    if strip and M.R and not M.R.over then M.R.rival = { idx = rival, name = name, lane = M.rivalLane } end
+  end
+  -- reaction time and the other lane's numbers, for the slip
+  local function updateStrip()
+    local R = M.R
+    if not R then return end
+    if race.available and race.lane and not R.split.et then
+      if race.fs then R.red = true end
+      if laneVal(race.lane, 'rt_captured') == 1 then
+        local rt = laneVal(race.lane, 'rt')
+        if rt and rt >= 0 then R.rt = rt end
+      end
+    end
+    if R.log and R.rt and not R.log.rt then R.log.rt = R.rt end
+    local v = R.rival
+    if v and not v.et and v.lane and M.slipT > 0 and laneVal(v.lane, 'owner') == v.idx and laneVal(v.lane, 'finished') == 1 then
+      local et = laneVal(v.lane, 'true_et') or -1
+      if et <= 0 then et = laneVal(v.lane, 'et') or -1 end
+      if et > 0 then v.et = et end
+      local rt = laneVal(v.lane, 'rt')
+      if rt and rt >= 0 then v.rt = rt end
+    end
+  end
+
+  ---------------------------------------------------------------------------
+  -- 9 Track conditions, 10 run log numbers
+  ---------------------------------------------------------------------------
+  local function updateCond()
+    local sim = ac.getSim()
+    M.cond.air, M.cond.road = num(sim, 'ambientTemperature'), num(sim, 'roadTemperature')
+    M.cond.grip, M.cond.wind = num(sim, 'roadGrip'), num(sim, 'windSpeedKmh')
+  end
+  -- average, spread and a dial-in from the last 5 valid runs
+  function M.stats()
+    local list, sum = {}, 0
+    for i = #M.log, 1, -1 do
+      if M.log[i].valid and #list < 5 then list[#list + 1] = M.log[i].et; sum = sum + M.log[i].et end
+    end
+    if #list == 0 then return nil end
+    local lo, hi = math.min(unpack(list)), math.max(unpack(list))
+    return { n = #list, avg = sum / #list, spread = hi - lo, best = lo }
+  end
+
+  function M.update(car, dt)
+    if dt <= 0 then return end
+    load()
+    updateCond()
+    updateTires(car, dt)
+    updateG(car, dt)
+    updateBurnout(car, dt)
+    updateRival(car, dt)
+    updateRun(car, dt)
+    updateStrip()
+  end
+
+  ---------------------------------------------------------------------------
+  -- When each one is on screen (always while editing the layout)
+  ---------------------------------------------------------------------------
+  function M.shown(id)
+    if not S.dp_on then return false end
+    if editMode then return true end
+    local side = DK.SIDE.on and DK.SIDE.cam
+    if id == 'dp_burn' then return M.burn.show > 0 end
+    if id == 'dp_launch' then return M.launchT > 0 and not (side and M.slipT > 0) end
+    if id == 'dp_delta' then return M.delta ~= nil and M.deltaHold > 0 end
+    if id == 'dp_slip' then return M.slip ~= nil and M.slipT > 0 end
+    if id == 'dp_gap' then return M.gap ~= nil and not (side and M.slipT > 0) end
+    if id == 'dp_cond' then local c = ac.getCar(0); return c ~= nil and c.speedKmh < 10 end     -- between runs only
+    if id == 'dp_log' then return #M.log > 0 end
+    return true
+  end
+  -- drag side camera (O): these sit left of centre, where the car is; they move over to its right
+  M.sideShift = { dp_launch = 0.32, dp_delta = 0.32, dp_gap = 0.32 }
+
+  ---------------------------------------------------------------------------
+  -- Drawing (o = top-left, k = scale). Same plate, font and colours as the chosen theme.
+  ---------------------------------------------------------------------------
+  local function panel(o, k, w, h, title, a)
+    local th = theme()
+    local p2 = vec2(o.x + w * k, o.y + h * k)
+    D.rectF(o, p2, fade(rgbm(th.plate.r, th.plate.g, th.plate.b, math.max(th.plate.mult, 0.55)), a or 1), 8 * k)
+    D.rectF(o, vec2(o.x + 4 * k, p2.y), fade(th.accent, 0.9 * (a or 1)), 2 * k)
+    if title then text(title, 13 * k, vec2(o.x + 14 * k, o.y + 13 * k), fade(th.unit, 0.75 * (a or 1)), 0) end
+    return th
+  end
+  local function put(s, size, x, y, o, k, col, align) text(s, size * k, vec2(o.x + x * k, o.y + y * k), col, align or 0) end
+  -- text that has to fit a width: shrinks if it's too long
+  local function putFit(s, size, x, y, o, k, col, align, maxW)
+    ui.pushDWriteFont(FONT)
+    local w = ui.measureDWriteText(s, size * k).x
+    ui.popDWriteFont()
+    if w > maxW * k then size = size * maxW * k / w end
+    put(s, size, x, y, o, k, col, align)
+  end
+  local function signed(v, d) return string.format('%+.' .. d .. 'f', v) end
+  local function better(v) return v < 0 and COL.green or (v > 0 and COL.red or WHITE) end
+
+  draw.dp_tires = function (o, k, _, editing)
+    local th = panel(o, k, 210, 105, 'TIRES')
+    local W = M.tires
+    if W.avg then
+      local st, col = tireState(W.avg, W.opt)
+      put(st, 14, 200, 13, o, k, col, 1)
+      put('target ' .. deg(W.opt), 12, 105, 95, o, k, fade(th.text, 0.6), 0.5)
+    else
+      put(editing and 'READY' or 'NO DATA', 14, 200, 13, o, k, fade(th.text, 0.5), 1)
+    end
+    for i = 0, 3 do
+      local t = W[i] or {}
+      local x, y = i % 2 == 0 and 14 or 110, i < 2 and 26 or 57
+      local _, col = nil, fade(th.text, 0.25)
+      if t.core then _, col = tireState(t.core, t.opt) end
+      D.rectF(vec2(o.x + x * k, o.y + y * k), vec2(o.x + (x + 7) * k, o.y + (y + 27) * k), col, 3 * k)
+      put(t.core and deg(t.core) or '--', 18, x + 13, y + 9, o, k, th.text)
+      if t.psi then put(string.format('%.0f psi', t.psi), 11, x + 13, y + 23, o, k, fade(th.text, 0.6)) end
+    end
+  end
+
+  draw.dp_burn = function (o, k, _, editing)
+    local B, W = M.burn, M.tires
+    local a = editing and 1 or clamp(B.show / 0.5, 0, 1)
+    local th = panel(o, k, 540, 84, nil, a)
+    local avg, opt, from = W.avg or 60, W.opt or 85, B.from or 40
+    local st, col = tireState(avg, opt)
+    local msg = st == 'READY' and 'TIRES READY: STAGE UP!' or (st == 'TOO HOT' and 'TOO HOT: LET THEM COOL'
+      or (B.on and 'BURNOUT: KEEP GOING' or 'STILL COLD: DO ANOTHER BURNOUT'))
+    if editing and B.show <= 0 then msg = 'BURNOUT COACH' end
+    putFit(msg, 28, 270, 26, o, k, fade(col, a), 0.5, 510)
+    local lo, hi = math.min(from, opt - 1), opt + S.dp_tireWin * 1.5
+    local x1, x2, y = o.x + 90 * k, o.x + 450 * k, o.y + 60 * k
+    local function px(c) return x1 + (x2 - x1) * clamp((c - lo) / (hi - lo), 0, 1) end
+    D.rectF(vec2(x1, y - 6 * k), vec2(x2, y + 6 * k), rgbm(0, 0, 0, 0.55 * a), 6 * k)
+    D.rectF(vec2(px(opt - S.dp_tireWin), y - 6 * k), vec2(x2, y + 6 * k), fade(COL.green, 0.3 * a), 6 * k)     -- the ready zone
+    if px(avg) > x1 + 2 * k then D.rectF(vec2(x1, y - 6 * k), vec2(px(avg), y + 6 * k), fade(col, a), 6 * k) end
+    put(deg(avg), 18, 80, 60, o, k, fade(th.text, a), 1)
+    put(deg(opt), 18, 460, 60, o, k, fade(COL.green, a), 0)
+  end
+
+  draw.dp_trac = function (o, k, _, editing)
+    local th = panel(o, k, 210, 105, 'TRACTION')
+    local s = editing and 22 or M.spin
+    local st, col = 'HOOKED', COL.green
+    if s >= 20 then st, col = 'SPINNING', COL.red elseif s >= 8 then st, col = 'SLIPPING', AMBER end
+    local c = ac.getCar(0)
+    if not editing and (not c or (c.gas or 0) < 0.15) then st, col = 'NO THROTTLE', fade(th.text, 0.4) end
+    putFit(st, 26, 14, 42, o, k, col, 0, 186)
+    local x1, x2, y = o.x + 14 * k, o.x + 196 * k, o.y + 72 * k
+    D.rectF(vec2(x1, y - 6 * k), vec2(x2, y + 6 * k), rgbm(0, 0, 0, 0.5), 6 * k)
+    local f = clamp(s / 60, 0, 1)
+    if f > 0.02 then D.rectF(vec2(x1, y - 6 * k), vec2(x1 + (x2 - x1) * f, y + 6 * k), col, 6 * k) end
+    D.line(vec2(x1 + (x2 - x1) * 20 / 60, y - 9 * k), vec2(x1 + (x2 - x1) * 20 / 60, y + 9 * k), fade(th.text, 0.8), 1.5 * k)
+    put(string.format('wheelspin %d%%', math.floor(s + 0.5)), 13, 14, 92, o, k, fade(th.text, 0.7))
+  end
+
+  draw.dp_g = function (o, k)
+    local th = panel(o, k, 210, 105, 'G-FORCE')
+    put(string.format('%.2f', M.g), 38, 14, 45, o, k, th.text)
+    put('PEAK', 12, 200, 32, o, k, fade(th.text, 0.6), 1)
+    put(string.format('%.2f', M.peakG), 22, 200, 52, o, k, th.accent, 1)
+    local W = M.wheelie
+    local best = store and store.wheelie or 0
+    if W.on and W.ft >= 1 then put(string.format('WHEELIE  %.0f°  %.0f FT', W.deg or 0, W.ft), 16, 14, 86, o, k, COL.green)
+    elseif (W.showT or 0) > 0 then
+      put(string.format(W.newBest and 'NEW BEST WHEELIE  %.0f FT' or 'WHEELIE  %.0f FT', W.last), 14, 14, 86, o, k, W.newBest and COL.green or th.text)
+    else put(best > 0 and string.format('best wheelie %.0f ft', best) or 'no wheelie yet', 13, 14, 86, o, k, fade(th.text, 0.6)) end
+  end
+
+  draw.dp_cond = function (o, k)
+    local th = panel(o, k, 250, 105, 'TRACK CONDITIONS')
+    local C, b = M.cond, M.best
+    put(C.grip and string.format('%.1f%%', C.grip * 100) or '--', 28, 14, 42, o, k, th.text)
+    put('GRIP', 12, 14, 64, o, k, fade(th.text, 0.6))
+    put('Track ' .. (C.road and deg(C.road) or '--'), 15, 240, 36, o, k, th.text, 1)
+    put('Air ' .. (C.air and deg(C.air) or '--'), 15, 240, 55, o, k, th.text, 1)
+    if b and b.grip and C.grip then
+      local d = (C.grip - b.grip) * 100
+      local msg, col = 'Same grip as your best run', fade(th.text, 0.7)
+      if d >= 0.3 then msg, col = string.format('%.1f%% more grip than your best run', d), COL.green
+      elseif d <= -0.3 then msg, col = string.format('%.1f%% less grip than your best run', -d), AMBER end
+      putFit(msg, 13, 14, 88, o, k, col, 0, 226)
+    elseif C.wind then
+      local kmh = S.speedKmh
+      put(string.format('Wind %.0f %s', kmh and C.wind or C.wind / MPH_KMH, kmh and 'km/h' or 'mph'), 13, 14, 88, o, k, fade(th.text, 0.7))
+    end
+  end
+
+  draw.dp_delta = function (o, k, _, editing)
+    local th = panel(o, k, 230, 70, M.deltaFinal and 'FINISH VS YOUR BEST' or 'VS YOUR BEST RUN')
+    local d = M.delta or (editing and -0.084) or 0
+    if math.abs(d) < 0.0005 then d = 0 end
+    put(signed(d, 3), 34, 14, 43, o, k, better(d))
+    local best = M.best and M.best.et or (editing and 8.42)
+    if best and not M.deltaFinal then
+      put('ON PACE FOR', 11, 220, 34, o, k, fade(th.text, 0.6), 1)
+      put(string.format('%.2f', best + d), 22, 220, 52, o, k, th.text, 1)
+    end
+  end
+
+  draw.dp_gap = function (o, k, _, editing)
+    local G = M.gap or (editing and { m = 6, cars = 1.4, sec = 0.12, name = 'Rival' })
+    if not G then return end
+    local th = panel(o, k, 230, 70, nil)
+    putFit(G.name ~= '' and G.name or 'Rival', 13, 14, 13, o, k, fade(th.unit, 0.85), 0, 205)
+    local even = G.cars < 0.1
+    local col = even and WHITE or (G.m > 0 and COL.green or COL.red)
+    putFit(even and 'DEAD EVEN' or string.format('%.1f CARS %s', G.cars, G.m > 0 and 'AHEAD' or 'BEHIND'), 22, 14, 36, o, k, col, 0, 205)
+    if G.sec and not even then put(string.format('%.2f s', G.sec), 13, 14, 57, o, k, fade(th.text, 0.7)) end
+  end
+
+  draw.dp_launch = function (o, k, _, editing)
+    local X = M.launch or (editing and { ft60 = 1.42, rpm = 5200, g = 1.6, spin = 12, tip = 'Clean launch', col = COL.green })
+    if not X then return end
+    local a = editing and 1 or clamp(M.launchT / 0.5, 0, 1)
+    local th = panel(o, k, 230, 150, 'LAUNCH', a)
+    if X.best then put('BEST 60 FT', 14, 220, 13, o, k, fade(COL.green, a), 1) end
+    put(string.format('%.3f', X.ft60), 34, 14, 45, o, k, fade(X.best and COL.green or th.text, a))
+    put('60 FT', 13, 220, 38, o, k, fade(th.unit, a), 1)
+    if X.old then put(signed(X.ft60 - X.old, 3), 15, 220, 56, o, k, fade(better(X.ft60 - X.old), a), 1) end
+    put(string.format('%.0f RPM', X.rpm or 0), 14, 14, 78, o, k, fade(th.text, a))
+    put(string.format('%.2f G', X.g), 14, 128, 78, o, k, fade(th.text, a), 0.5)
+    put(string.format('spin %.0f%%', X.spin), 14, 220, 78, o, k, fade(th.text, a), 1)
+    putFit(X.tip, 16, 14, 104, o, k, fade(X.col, a), 0, 206)
+    if X.old and X.oldRpm then
+      putFit(string.format('your best: %.3f at %.0f RPM', X.old, X.oldRpm), 13, 14, 130, o, k, fade(th.text, 0.65 * a), 0, 206)
+    end
+  end
+
+  -- everything on the slip as rows: label, value, best, difference (- is quicker / slower speed)
+  function M.slipRows()
+    local X = M.slip
+    if not X then return {} end
+    local R, b, out = X.R, X.old, {}
+    local function add(label, v, bv, d, speed)
+      out[#out + 1] = { label = label, v = v and string.format('%.' .. d .. 'f', v) or '--', diff = v and bv and v - bv or nil, d = d, speed = speed }
+    end
+    add('R/T', R.rt, nil, 3)
+    if R.red then out[1].v, out[1].red = 'RED LIGHT', true end
+    add('60 FT', R.split.ft60, b and b.ft60, 3)
+    add('330 FT', R.split.ft330, b and b.ft330, 3)
+    add('1/8 ET', R.split.ft660, b and b.ft660, 3)
+    add('1/8 MPH', R.mph660, b and b.mph660, 1, true)
+    add('1000 FT', R.split.ft1000, b and b.ft1000, 3)
+    add('1/4 ET', R.split.et, b and b.et, 3)
+    out[#out].big = true
+    add('1/4 MPH', R.mph, b and b.mph, 1, true)
+    out[#out].big = true
+    return out
+  end
+  -- bracket racing: how the run did against the dial-in (nil = no dial-in set)
+  function M.dialLine(et)
+    local dial = S.dp_dial or 0
+    if dial <= 0 then return nil end
+    local d = et - dial
+    if d < -0.0005 then return string.format('BREAKOUT by %.3f  (dial %.2f)', -d, dial), COL.red end
+    return string.format('%.3f over your %.2f dial-in', d, dial), COL.green
+  end
+  local DEMO = { { 'R/T', '0.042' }, { '60 FT', '1.421' }, { '330 FT', '3.702' }, { '1/8 ET', '5.548' }, { '1/8 MPH', '128.4' },
+                 { '1000 FT', '7.120' }, { '1/4 ET', '8.421', true }, { '1/4 MPH', '162.7', true } }
+  draw.dp_slip = function (o, k, _, editing)
+    local X = M.slip
+    local a = (editing or not X) and 1 or clamp(M.slipT / 0.6, 0, 1)
+    local lines = {}
+    if X then
+      local R = X.R
+      if race.result and race.result.t > 0 and (race.result.kind == 'win' or race.result.kind == 'loss') then
+        X.won, X.margin = race.result.kind, race.result.margin or X.margin        -- keep it for as long as the slip is up
+      end
+      if R.rival then
+        local v = R.rival
+        local who = #v.name > 18 and v.name:sub(1, 17) .. '.' or v.name
+        local head = X.won and (X.won == 'win' and 'WIN' or 'LOSS') or 'VS'
+        if X.won and X.margin then head = string.format('%s by %.3f', head, X.margin) end
+        lines[#lines + 1] = { head .. '  ' .. who, X.won == 'win' and COL.green or (X.won and COL.red or WHITE) }
+        if v.et then lines[#lines + 1] = { string.format('their ET %.3f%s', v.et, v.rt and string.format('   R/T %.3f', v.rt) or ''), rgbm(1, 1, 1, 0.75) } end
+      end
+      local dl, dc = M.dialLine(R.split.et)
+      if dl then lines[#lines + 1] = { dl, dc } end
+      if X.valid == false then lines[#lines + 1] = { 'INVALID: track goes downhill', COL.red } end
+    end
+    local rows = M.slipRows()
+    if not X then for _, r in ipairs(DEMO) do rows[#rows + 1] = { label = r[1], v = r[2], big = r[3] } end end
+    local h = 42 + #rows * 25 + (#lines > 0 and 8 or 0) + #lines * 21 + 8
+    local th = panel(o, k, 300, h, 'TIME SLIP', a)
+    if X and X.newBest then put('NEW BEST', 15, 290, 13, o, k, fade(COL.green, a), 1)
+    elseif X and X.old then put('vs your best', 12, 290, 13, o, k, fade(th.text, 0.6 * a), 1) end
+    local y = 42
+    for _, r in ipairs(rows) do
+      put(r.label, 15, 14, y, o, k, fade(th.unit, 0.85 * a))
+      put(r.v, r.big and 23 or 19, 205, y, o, k, fade(r.red and COL.red or (r.big and th.accent or th.text), a), 1)
+      if r.diff then
+        local good = r.speed and -r.diff or r.diff
+        if math.abs(r.diff) < 0.0005 then good = 0 end
+        put(signed(r.diff, r.d), 14, 290, y, o, k, fade(better(good), a), 1)
+      end
+      y = y + 25
+    end
+    if #lines > 0 then D.line(vec2(o.x + 14 * k, o.y + (y - 8) * k), vec2(o.x + 290 * k, o.y + (y - 8) * k), fade(th.text, 0.25 * a), 1 * k); y = y + 6 end
+    for _, l in ipairs(lines) do putFit(l[1], 15, 14, y, o, k, fade(l[2], a), 0, 276); y = y + 21 end
+  end
+
+  draw.dp_log = function (o, k)
+    local rows = {}
+    for i = #M.log, math.max(1, #M.log - 4), -1 do rows[#rows + 1] = M.log[i] end
+    local st = M.stats()
+    local th = panel(o, k, 180, 190, 'RUN LOG')
+    local y = 34
+    for _, e in ipairs(rows) do
+      put('#' .. e.n, 12, 14, y, o, k, fade(th.text, 0.5))
+      put(string.format('%.3f', e.et), 17, 108, y, o, k, not e.valid and COL.invalid or (st and e.et == st.best and COL.green or th.text), 1)
+      put(string.format('%.0f mph', e.mph or 0), 12, 170, y, o, k, fade(th.text, 0.7), 1)
+      y = y + 21
+    end
+    if #rows == 0 then put('no runs yet', 14, 14, y, o, k, fade(th.text, 0.5)) end
+    if st then
+      put(string.format('AVG %.3f', st.avg), 13, 14, 146, o, k, th.text)
+      put(string.format('+/- %.3f', st.spread / 2), 13, 170, 146, o, k, st.n > 1 and (st.spread < 0.1 and COL.green or AMBER) or fade(th.text, 0.5), 1)
+      put('DIAL-IN', 12, 14, 170, o, k, fade(th.unit, 0.8))
+      put(string.format('%.2f', (S.dp_dial or 0) > 0 and S.dp_dial or st.avg), 20, 170, 170, o, k, th.accent, 1)
+    end
+  end
+
+  ---------------------------------------------------------------------------
+  -- J window
+  ---------------------------------------------------------------------------
+  local ROW = { { 'dp_tires', 'Tire temps' }, { 'dp_burn', 'Burnout coach' }, { 'dp_trac', 'Traction meter' }, { 'dp_launch', 'Launch report' },
+                { 'dp_delta', 'Live delta' }, { 'dp_slip', 'Time slip' }, { 'dp_gap', 'Rival gap' }, { 'dp_g', 'G-force + wheelie' },
+                { 'dp_cond', 'Track conditions' }, { 'dp_log', 'Run log + dial-in' } }
+  function M.settingsUI()
+    DK.title('Drag Plus')
+    if ui.checkbox('Drag Plus: show the features ticked below', S.dp_on) then S.dp_on = not S.dp_on end
+    for i, r in ipairs(ROW) do
+      if i % 2 == 0 then ui.sameLine(210) end
+      if ui.checkbox(r[2] .. '##dpx', S['on_' .. r[1]]) then S['on_' .. r[1]] = not S['on_' .. r[1]] end
+    end
+    if ui.checkbox('Temperatures in °F', S.dp_tempF) then S.dp_tempF = not S.dp_tempF end
+    local v1, c1 = ui.slider('##dpWin', S.dp_tireWin, 4, 25, 'Tires ready within %.0f °C of target')
+    if c1 then S.dp_tireWin = v1 end
+    local v2, c2 = ui.slider('##dpSlip', S.dp_slipSec, 5, 40, 'Time slip stays up: %.0f s')
+    if c2 then S.dp_slipSec = v2 end
+    ui.text((S.dp_dial or 0) > 0 and string.format('Dial-in: %.2f', S.dp_dial) or 'Dial-in: not set (bracket racing)')
+    for i, st in ipairs({ -0.1, -0.01, 0.01, 0.1 }) do
+      if i > 1 then ui.sameLine() end
+      if ui.button(string.format('%+.2f##dial', st)) then
+        local s = M.stats()
+        local from = (S.dp_dial or 0) > 0 and S.dp_dial or (s and s.avg) or (M.best and M.best.et) or 10
+        S.dp_dial = math.max(1, math.floor((from + st) * 100 + 0.5) / 100)
+      end
+    end
+    ui.sameLine()
+    if ui.button('Use my average##dial') then local s = M.stats(); if s then S.dp_dial = math.floor(s.avg * 100 + 0.5) / 100 end end
+    ui.sameLine()
+    if ui.button('Off##dial') then S.dp_dial = 0 end
+    ui.text(M.best and string.format('Best in this car: %.3f at %.1f mph', M.best.et, M.best.mph) or 'Best in this car: none yet')
+    if ui.button('Reset this car (best run, 60 ft, wheelie)') and store then
+      store.best, store.ft60, store.rpm60, store.wheelie = '', -1, -1, 0
+      M.best, M.delta = nil, nil
+    end
+  end
+  return M
+end)()
 
 -- test hook (ignored in game)
 if rawget(_G, '__MKHUD_TEST') then
