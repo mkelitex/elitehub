@@ -17,7 +17,7 @@
 --   drive = 1           ; how strongly damage changes the driving: 0 off ... 1 normal ... 2 brutal
 --   ffb = 1             ; the steering wheel part of it: 0 off ... 1 normal ... 1.5
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-23.10'
+local BUILD = '2026-12-23.11'
 
 local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1 }
 pcall(function ()
@@ -30,6 +30,7 @@ CFG.intensity = math.max(0.3, math.min(2, CFG.intensity))
 CFG.debris = math.max(0, math.min(2, CFG.debris))
 CFG.drive, CFG.ffb = math.max(0, math.min(2, CFG.drive)), math.max(0, math.min(1.5, CFG.ffb))
 
+local SLOW_HIT, FAST_HIT = 20 * 0.44704, 60 * 0.44704      -- m/s lost in a crash: half the damage below, all of it above
 local MIN_HIT      = 1.4      -- m/s the car's speed has to jump by in a contact: below this it's a rub, no dent
 local SCRAPE_HIT   = 2.2      -- m/s for the ground or a curb: below this the lip just rubs
 local SCRAPE_MAX   = 0.07     -- m a scraped edge gives in altogether, however often it rubs
@@ -232,7 +233,7 @@ function D.zonesFor(c, hits, upto)
   for _, z in ipairs(c.pack) do
     local d = depth[z]
     local a, b = z[1], z[2]
-    local l = d and ((b and d >= (a and (a.D + b.D) / 2 or b.D * 0.6)) and 2 or (a and d >= a.D * 0.4 and 1)) or nil
+    local l = d and ((b and d >= (a and a.D + (b.D - a.D) * 0.65 or b.D * 0.6)) and 2 or (a and d >= a.D * 0.4 and 1)) or nil
     if l then level[z] = l; list[#list + 1] = z[l] end
   end
   return level, list
@@ -547,6 +548,7 @@ local function pushLocked(c, info)
       hits[k] = o.soft
     end
   end
+  c.bodyHits = hits                                      -- (the wheels follow the same dents)
   for _, mesh in ipairs(c.meshes) do
     if c.epoch ~= epoch then return end
     if mesh.dead then
@@ -690,7 +692,7 @@ end
 local function repairCar(i, epoch)
   local c = state(i)
   local was = #c.hits
-  c.hits, c.applied, c.front, c.smoke, c.crush = {}, 0, 0, nil, 0
+  c.hits, c.applied, c.front, c.smoke, c.crush, c.bodyHits = {}, 0, 0, nil, 0, nil
   c.epoch = epoch or c.epoch
   if c.meshes then
     for _, mesh in ipairs(c.meshes) do
@@ -747,7 +749,8 @@ end
 -- from what happened to the car (jump in speed, contact point; both in model space) to a dent. nil = no dent
 -- top: how high the thing that was hit reaches (model space), nil = high enough. low: it was the ground or a curb,
 -- so only the edge that touched it gets scraped
-function D.shape(car, jx, jy, jz, cx, cy, cz, seed, level, top, low)
+-- spd: how fast it went (m/s)
+function D.shape(car, jx, jy, jz, cx, cy, cz, seed, level, top, low, spd)
   local dv = sqrt(jx * jx + jy * jy + jz * jz)
   if dv < MIN_HIT then return nil end
   local nx, ny, nz = jx / dv, jy / dv, jz / dv
@@ -774,13 +777,17 @@ function D.shape(car, jx, jy, jz, cx, cy, cz, seed, level, top, low)
   if abs(nz) > 1e-3 then far = min(far, ((nz > 0 and -hz or hz) - z) / -nz) end
   far = max(0, far)
   x, y, z = x - nx * far + C.x, y - ny * far + C.y, z - nz * far + C.z
+  -- Slow crashes do half of what the numbers below say, fast ones all of it, doubling on the way from 20 to 60 mph
+  -- (the speed only counts as far as the crash took some of it: brushing a wall at 90 is still a small one)
+  local v = max(dv, (spd or 0) * min(1, dv / 12))
+  local rough = 0.5 * 2 ^ clamp((v - SLOW_HIT) / (FAST_HIT - SLOW_HIT), 0, 1)
   local k = CFG.intensity
   if low then
     if dv < SCRAPE_HIT then return nil end
-    return { px = x, py = min(y, top), pz = z, nx = nx, ny = ny, nz = nz, depth = min(0.06, 0.012 + 0.006 * dv) * k, radius = 0.45, seed = seed, dv = dv, top = top, low = true }
+    return { px = x, py = min(y, top), pz = z, nx = nx, ny = ny, nz = nz, depth = min(0.06, 0.012 + 0.006 * dv) * k, radius = 0.45, seed = seed, dv = dv, top = top, low = true, spd = spd }
   end
   if top then y = min(y, top) end
-  return { px = x, py = y, pz = z, nx = nx, ny = ny, nz = nz, depth = (0.05 + 0.040 * dv) * k, radius = min(1.5, 0.5 + 0.055 * dv), seed = seed, dv = dv, top = top }
+  return { px = x, py = y, pz = z, nx = nx, ny = ny, nz = nz, depth = (0.05 + 0.040 * dv) * k * rough, radius = min(1.5, 0.5 + 0.055 * dv) * (0.7 + 0.3 * rough), seed = seed, dv = dv, top = top, spd = spd }
 end
 
 -- how deep a spot can go in all: ends crumple a lot, doors and roof less (people sit there)
@@ -1021,16 +1028,14 @@ local function watch(car, dt)
   if up and up.y < 0.5 then top, low = nil, false end    -- on its side or roof: heights mean nothing
   local cx, cy, cz = n and o.cx / n, n and o.cy / n, n and o.cz / n
   if low then cy = o.fy end
-  local hit = D.shape(car, l.x, l.y, l.z, cx, cy, cz, seed, not up or up.y > 0.5, top, low)
-  if hit then                                            -- how fast it went, or how fast the other car came in
-    local a = o.a
-    hit.spd = sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
-    local other = o.with and ac.getCar(o.with - 1)
-    if other and o.with > 1 then
-      local v = other.velocity
-      hit.spd = max(hit.spd, sqrt((v.x - a.x) ^ 2 + (v.y - a.y) ^ 2 + (v.z - a.z) ^ 2))
-    end
+  local a, spd = o.a, 0                                  -- how fast it went, or how fast the other car came in
+  spd = sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+  local other = o.with and o.with > 1 and ac.getCar(o.with - 1)
+  if other then
+    local v = other.velocity
+    spd = max(spd, sqrt((v.x - a.x) ^ 2 + (v.y - a.y) ^ 2 + (v.z - a.z) ^ 2))
   end
+  local hit = D.shape(car, l.x, l.y, l.z, cx, cy, cz, seed, not up or up.y > 0.5, top, low, spd)
   if hit and D.ownHit(hit) then
     note(string.format('hit %.0f km/h -> %.0f cm deep%s', hit.dv * 3.6, state(0).hits[#state(0).hits].D * 100, n and what or ' (no contact point)'))
     ME.quiet = 0.05
@@ -1042,15 +1047,43 @@ end
 ---------------------------------------------------------------------------------------------------
 local CORNERS = { 'LF', 'RF', 'LR', 'RR' }               -- the game's order: 0 .. 3
 local HUBS = { { 0.78, 0.32, 1.3 }, { -0.78, 0.32, 1.3 }, { 0.78, 0.32, -1.3 }, { -0.78, 0.32, -1.3 } }
-local WHEEL_MOVES = 0.09                                 -- m a wheel gives in at most
-local WHEEL_SPEED = 60 * 0.44704                         -- m/s (60 mph): slower hits leave the wheels alone
+local WHEEL_BACK, WHEEL_IN = 0.45, 0.28                  -- m a wheel goes along with the body at most, lengthways / inwards
+local WHEEL_SPEED = 60 * 0.44704                         -- m/s (60 mph): slower hits don't change how the car drives
 local WHEEL_HIT   = 4                                    -- m/s the car has to lose in the hit: brushing a wall at speed does nothing
 
--- c.wheels[1..4] = { x, z, sev } from the hits so far. sev: 0 fine ... 1 as bent as it gets
+-- Where the wheel belongs now: in the middle of its arch. Takes the arch's edge, bends it with the dents that are on the
+-- body you see, and looks how far its middle went.
+local ARCH = { { 1, 0 }, { 0.8, 0.6 }, { 0.38, 0.92 }, { -0.38, 0.92 }, { -0.8, 0.6 }, { -1, 0 } }
+local function archShift(c, hub, R)
+  if not c.meshes or c.applied == 0 then return 0, 0 end
+  local list, upto = c.bodyHits, c.bodyHits and #c.bodyHits or c.applied
+  list = list or c.hits
+  local side = hub[1] < 0 and -1 or 1
+  local x, front, back = 0, 0, 0
+  for n, a in ipairs(ARCH) do
+    local x0, y0, z0 = hub[1] + side * 0.08, hub[2] + a[2] * R, hub[3] + a[1] * R
+    local px, py, pz = x0, y0, z0
+    for k = 1, upto do
+      local h = list[k]
+      if not h.low then
+        local fold = h.fold
+        h.fold = 0                                       -- the push only, no folds
+        px, py, pz = D.bend(h, px, py, pz)
+        h.fold = fold
+      end
+    end
+    x = x + (px - x0) / #ARCH
+    if n <= 3 then front = front + (pz - z0) / 3 else back = back + (pz - z0) / 3 end
+  end
+  local z = (front + back) / 2
+  return side * clamp(side * x, -WHEEL_IN, 0.03), clamp(z, -WHEEL_BACK, WHEEL_BACK)
+end
+
+-- c.wheels[1..4] = { x, z, sev } from the hits so far. sev: 0 fine ... 1 as bent as it gets (how the car drives)
 local function bentWheels(i)
   local c, car = state(i), ac.getCar(i)
-  if c.wheels and c.wheels.n == #c.hits and c.wheels.epoch == c.epoch then return c.wheels end
-  local w = { n = #c.hits, epoch = c.epoch, any = false }
+  if c.wheels and c.wheels.n == #c.hits and c.wheels.epoch == c.epoch and c.wheels.body == c.applied then return c.wheels end
+  local w = { n = #c.hits, epoch = c.epoch, body = c.applied, any = false, moved = false }
   if #c.hits > 0 and not c.hubs then                     -- where the wheels sit in the car
     c.hubs = {}
     local inv = car.bodyTransform:inverse()
@@ -1081,9 +1114,11 @@ local function bentWheels(i)
       x, z = px - h0[1], pz - h0[3]
       local d = sqrt(x * x + z * z)
       sev = clamp((d - 0.015) / 0.24, 0, 1)
-      local go = d > 0 and min(WHEEL_MOVES, d * 0.4) / d or 0      -- the axle holds much better than the metal around it
-      x, z = x * go, z * go
       if sev > 0 then w.any = true end
+      local R = 0.38
+      pcall(function () local r = car.wheels[k - 1].tyreRadius; if r > 0.2 and r < 0.6 then R = r + 0.05 end end)
+      x, z = archShift(c, h0, R)
+      if abs(x) + abs(z) < 0.004 then x, z = 0, 0 else w.moved = true end
     end
     w[k] = { x = x, z = z, sev = sev }
   end
@@ -1099,7 +1134,7 @@ local function moveWheels(i)
   local car = ac.getCar(i)
   local w = bentWheels(i)
   if not c.rig then
-    if not w.any then return end
+    if not w.moved then return end
     c.rig = {}
     local root = ac.findNodes('carRoot:' .. i)
     for k, corner in ipairs(CORNERS) do for _, kind in ipairs({ 'WHEEL_', 'SUSP_', 'HUB_', 'DISC_' }) do
@@ -1748,8 +1783,7 @@ local function testHit()
   local kinds = { { 0, 0, -1, 0.35, 2 }, { 0, 0, 1, -0.4, -2 }, { -1, 0, -0.15, 0.9, 0.3 }, { 1, 0, 0.1, -0.9, -0.4 }, { -0.35, 0, -0.95, 0.7, 2 } }
   D.testN = (D.testN or 0) % 6 % #kinds + 1
   local k, dv = kinds[D.testN], 6 + math.random() * 10
-  local p = D.shape(car, k[1] * dv, 0, k[3] * dv, k[4], 0.45, k[5], math.random(0, 255), true)
-  if p then p.spd = max(30, car.speedKmh / 3.6) end      -- counts as a fast one
+  local p = D.shape(car, k[1] * dv, 0, k[3] * dv, k[4], 0.45, k[5], math.random(0, 255), true, nil, nil, max(30, car.speedKmh / 3.6))      -- counts as a fast one
   D.ownHit(p)
 end
 

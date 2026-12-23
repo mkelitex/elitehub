@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-23.1'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-23.2'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -4723,6 +4723,7 @@ end
 function DK.walkMouseFree(st, screen)
   if not st.looking then return end
   st.looking = false
+  if st.caught then st.caught = nil return end     -- the game lets go of the mouse itself and puts it back
   local mc, p = st.mc, st.mouseWas
   if not mc then return end
   if mc.ok == nil then st.mc = nil                 -- let go while still measuring: measure again next time
@@ -4731,6 +4732,18 @@ function DK.walkMouseFree(st, screen)
   end
 end
 function DK.walkMouse(st, screen)
+  -- The game's own mouse catcher (made for first-person cameras): holds the cursor in place and hands over how far
+  -- the hand moved, so there is no edge to run into. The way below is only for CSP versions without it.
+  if ac.accessMouseDelta and not st.noCatch then
+    local ok, d = pcall(ac.accessMouseDelta, false, true, true)
+    if ok and d then
+      local first = not st.caught
+      st.looking, st.caught = true, true
+      if first or d.x ~= d.x or d.y ~= d.y or math.abs(d.x) + math.abs(d.y) > 4000 then return 0, 0 end    -- (the first one is what moved before)
+      return d.x, d.y
+    end
+    st.noCatch, st.caught, st.looking = true, nil, false
+  end
   local m = ui.mousePos()
   if not st.looking then
     st.looking, st.mouseWas, st.grabN = true, vec2(m.x, m.y), 0
@@ -4951,6 +4964,10 @@ local WALK_OK, WALK = pcall(function ()
       return ok and v == true
     end
     st.rmb = button('isMouseRightKeyDown', 'Right')
+    if not st.rmb and st.caught then                       -- a caught mouse may not report its buttons: ask the key itself
+      local ok, v = pcall(ac.isKeyDown, 2)
+      st.rmb = ok and v == true
+    end
     st.tipsT = math.max(0, (st.tipsT or 0) - dt)
     local lmb = button('isMouseLeftKeyDown', 'Left')
     -- lock-on: hold it while a car is under the cursor or near the centre of the screen
