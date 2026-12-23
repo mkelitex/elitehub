@@ -5,12 +5,15 @@
   WHAT IT DOES
   - The race starter always stands at the race spot (CENTER + HEADING below), ahead of the two lanes.
   - ROLL UP AND STAGE: drive into a lane box, face the race direction and stop. When both lanes are staged
-    the starter's animation plays from its start to its end; the race goes GO at the hand drop.
+    the starter's animation jumps to ANIM_START_MS and plays to its end; the race goes GO at the hand drop.
+    With no race on, the starter loops the first ANIM_LOOP_MS of the clip.
   - Leaving the box before the last 4.6 s calls the start off. Moving more than ROLLOUT_M after that,
     before GO = JUMP START (red light), and the other driver wins.
-  - Now and then everyone also gets a "1v1 STREET RACE" offer. The first two to accept (Y key, or click
-    ACCEPT) are teleported into the lanes, then stage like everyone else.
-  - Y with no offer on screen sends your own race request to everyone; the first one to accept races you.
+  - Now and then everyone also gets a "1v1 STREET RACE" offer (Y key, or click ACCEPT). When it closes, everyone
+    who accepted is paired in the order they accepted: 1+2, 3+4, 5+6... An odd last one gets no race.
+    The first pair is teleported about 40 ft behind the line and rolls up to stage, the next pair one car
+    length and 15 ft behind them, and so on. The next pair stages once the pair ahead is gone.
+  - Y with no offer on screen sends your own race request to everyone.
   - Race is 1/4 mile (402.336 m) straight along HEADING. Everyone sees the result:
     winner, reaction time (RT) and 1/4-mile time (ET) of both drivers.
 
@@ -26,9 +29,10 @@
     STREETRACE_STARTER_KSANIM = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/racegirl_anim_v1.zip'
     STREETRACE_ANIM_LENGTH_MS = 82200 ; length of the .ksanim clip
     STREETRACE_ANIM_DROP_MS   = 39950 ; moment in the clip where the hands drop (= GO)
-    STREETRACE_ANIM_START_MS  = 0     ; moment in the clip where it starts playing once both cars are staged
+    STREETRACE_ANIM_START_MS  = 30767 ; moment in the clip it jumps to once both cars are staged (frame 923 at 30 fps)
+    STREETRACE_ANIM_LOOP_MS   = 17433 ; with no race on it loops from 0 to here (frame 523)
   Any value in CFG below can be set the same way with STREETRACE_ in front of its name.
-  TESTING ALONE: STREETRACE_TEST_MODE = 1, then F8 teleports you into a lane and starts a solo race
+  TESTING ALONE: STREETRACE_TEST_MODE = 1, then F8 teleports you behind a lane and starts a solo race
   once you are staged (starter animation, tree, 1/4 mile, result). Other players see the starter animation too. Set it back to 0 for the live server.
 
   FINDING CENTER AND HEADING: drive to the spot, point the car the way the race should go and press F7.
@@ -38,7 +42,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-22.3'
+local BUILD = '2026-12-22.4'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -49,9 +53,13 @@ local CFG = {
   ROLLOUT_M = 0.3,           -- how far a car moves before its run counts as started (RT / jump start)
   STARTER_KN5 = '',
   STARTER_KSANIM = '',
-  ANIM_LENGTH_MS = 6000,
-  ANIM_DROP_MS = 4600,
-  ANIM_START_MS = 0,         -- the clip starts playing from here once both cars are staged
+  ANIM_LENGTH_MS = 82200,
+  ANIM_DROP_MS = 39950,
+  ANIM_START_MS = 30767,     -- once both cars are staged the clip jumps here (frame 923) and plays to its end
+  ANIM_LOOP_MS = 17433,      -- with no race on, the clip loops from 0 to here (frame 523)
+  SPAWN_BACK_M = 12.2,       -- 40 ft: how far behind the line the first pair is teleported
+  SPAWN_GAP_M = 4.6,         -- 15 ft: space between one pair and the next behind it
+  CAR_LENGTH_M = 5.2,        -- room for the cars themselves, on top of that gap
   MODEL_SCALE = 1.0,
   MODEL_Y_OFFSET = 0.0,      -- raise/lower the model (m) if its feet aren't on the ground
   MODEL_YAW_OFFSET = 0.0,    -- turn the model (degrees) if it doesn't face the cars
@@ -201,7 +209,7 @@ buildScene()
 ---------------------------------------------------------------------------------------------------
 -- shared race state (every player runs the same logic on the same messages)
 ---------------------------------------------------------------------------------------------------
-local K_OPEN, K_ACCEPT, K_CALL, K_RESULT, K_HELLO, K_START, K_CANCEL, K_STAGED = 1, 2, 3, 4, 5, 6, 7, 8
+local K_OPEN, K_ACCEPT, K_CALL, K_RESULT, K_HELLO, K_START, K_CANCEL, K_STAGED, K_DECLINE = 1, 2, 3, 4, 5, 6, 7, 8, 9
 local HELLO_EVERY_S, HELLO_LOST_S = 10, 25   -- players running this script say hello; AI cars and players without CSP never do
 local F_FOUL, F_DNF, F_LAUNCHED = 1, 2, 4
 
@@ -209,7 +217,11 @@ local R = {
   state = 'IDLE',          -- IDLE / OPEN / RACE / RESULTS
   offer = 0, expire = 0,
   accepts = {},            -- session IDs in arrival order
+  declined = {},           -- [sid] = true: said no to this offer
   iAccepted = false, dismissed = false,
+  calledIn = 0,            -- the last offer that put this player in a race
+  idleFrom = nil,          -- server time the starter's idle loop began
+  last = nil,              -- the last race's result, still on screen when the next race begins
   a = -1, b = -1, go = 0,  -- a = driver in lane 1, b = driver in lane 2, -1 = empty lane (solo test)
   animFrom = nil,          -- server time the starter's animation began
   closedOffer = 0, deadStart = 0,
@@ -250,13 +262,13 @@ end
 
 function OUT.update()
   if R.clock - OUT.last < OUT.GAP_S then return end
+  local best
   for i, o in ipairs(OUT.list) do
-    if R.clock >= o.at then
-      OUT.last = R.clock
-      if send(o.m) ~= false then table.remove(OUT.list, i) end   -- refused: stays first in line
-      return
-    end
+    if R.clock >= o.at and (not best or o.at < OUT.list[best].at) then best = i end
   end
+  if not best then return end
+  OUT.last = R.clock
+  if send(OUT.list[best].m) ~= false then table.remove(OUT.list, best) end   -- refused: goes again next time
 end
 
 local function notice(text, good)
@@ -265,16 +277,14 @@ end
 
 local function animLead() return CFG.ANIM_DROP_MS - CFG.ANIM_START_MS end   -- animation start -> GO
 
--- the starter's animation is still playing (it always runs to its end before the next race)
-local function animLeft()
-  if not R.animFrom then return 0 end
-  local left = R.animFrom + (CFG.ANIM_LENGTH_MS - CFG.ANIM_START_MS) - U.now()
-  return (left > 0 and left < CFG.ANIM_LENGTH_MS + 5000) and left / 1000 or 0
-end
-
 local function toIdle(cooldown)
   R.state = 'IDLE'
   R.nextOfferAt = R.clock + cooldown
+end
+
+-- keep the result on screen even if the next pair starts right away
+local function keepResult()
+  R.last = { a = R.a, b = R.b, names = R.names, res = R.res, winner = R.winner, margin = R.margin, untilClock = R.shownUntil }
 end
 
 local function decideWinner()
@@ -298,6 +308,7 @@ local function endRace()
   decideWinner()
   R.state = 'RESULTS'
   R.shownUntil = R.clock + CFG.RESULTS_SHOW_S
+  keepResult()
   ME.racing = false
 end
 
@@ -307,18 +318,38 @@ local function startMyRun(lane)
   ME.prevD, ME.prevT, ME.cancelled = nil, nil, false
 end
 
--- teleport this player into a lane (accepted offer, or F8 in test mode)
-local function callToLane(lane)
+-- a spawn point: row 1 is SPAWN_BACK_M behind the line, every next row a car length and SPAWN_GAP_M further back
+local function spawnPoint(lane, row)
+  local L, back = SC.lane[lane], CFG.SPAWN_BACK_M + (row - 1) * (CFG.CAR_LENGTH_M + CFG.SPAWN_GAP_M)
+  return L.x - SC.fx * back, L.z - SC.fz * back
+end
+
+-- is a spawn point clear of cars (skip = session IDs that don't count)
+local function spawnFree(lane, row, skip)
+  local x, z = spawnPoint(lane, row)
+  for _, c in ipairs(U.humans()) do
+    if not skip[c.sessionID] then
+      local dx, dz = c.position.x - x, c.position.z - z
+      local along, side = dx * SC.fx + dz * SC.fz, dx * SC.sx + dz * SC.sz
+      if math.abs(along) < CFG.CAR_LENGTH_M + 1 and math.abs(side) < 2.3 then return false end
+    end
+  end
+  return true
+end
+
+-- teleport this player behind a lane (accepted offer, or F8 in test mode); they roll up and stage themselves
+local function callToLane(lane, row)
   local car = ac.getCar(0)
   if not car then return end
-  local L = SC.lane[lane]
+  local x, z = spawnPoint(lane, row)
   local gNow = U.ground(car.position.x, car.position.y, car.position.z)
   local lift = gNow and U.clamp(car.position.y - gNow, 0.15, 1.5) or 0.5
-  ME.tp = { x = L.x, y = (U.ground(L.x, SC.cy, L.z) or SC.cy) + lift, z = L.z, tries = 0 }
+  ME.tp = { x = x, y = (U.ground(x, SC.cy + 3, z) or SC.cy) + lift, z = z, tries = 0 }
 end
 
 local function cancelRace(text)
-  R.state, R.animFrom, ME.racing, ME.stagedFor, R.staged = 'IDLE', nil, false, 0, {}
+  R.prevAnim = nil
+  R.state, R.animFrom, R.idleFrom, ME.racing, ME.stagedFor, R.staged = 'IDLE', nil, U.now(), false, 0, {}
   notice(text)
 end
 
@@ -332,6 +363,7 @@ local function openOffer(o)
   local again = R.state == 'OPEN'
   R.state, R.offer, R.expire, R.accepts, R.from = 'OPEN', o.offer, o.t, o.from, o.from[1]
   if not again then R.iAccepted, R.dismissed = false, false end
+  R.declined = {}
   if R.mineUntil and U.now() <= R.mineUntil then R.iAccepted = true end
   R.acceptAt, R.pending, R.notice = 0, nil, nil
 end
@@ -364,25 +396,39 @@ local function onMessage(sender, m)
   elseif k == K_ACCEPT then
     if R.state ~= 'OPEN' or m.offer ~= R.offer then return end
     addTo(R.accepts, from)
+    R.declined[from] = nil
+  elseif k == K_DECLINE then
+    if R.state == 'OPEN' and m.offer == R.offer then R.declined[from] = true end
   elseif k == K_STAGED then
     R.staged[from] = m.flags > 0 and { lane = m.flags, at = R.clock } or nil
   elseif k == K_CALL then
-    if m.offer == R.closedOffer or R.state == 'RACE' then return end
-    R.closedOffer, R.pending, R.mineUntil = m.offer, nil, nil
-    toIdle(CFG.OFFER_EVERY_S)
+    -- one message per pair: a, b = the two drivers, flags = spawn row, fin = who was left without an opponent
+    if R.state == 'RACE' then return end
     local me = U.mySid()
-    if me == m.a then callToLane(1) elseif me == m.b then callToLane(2) end
+    if m.offer ~= R.closedOffer then
+      R.closedOffer, R.pending, R.mineUntil = m.offer, nil, nil
+      toIdle(CFG.OFFER_EVERY_S)
+      if m.fin == me and me >= 0 then notice('Odd number of drivers: no opponent for you this time') end
+    end
+    if (me == m.a or me == m.b) and R.calledIn ~= m.offer then
+      R.calledIn, ME.solo = m.offer, false
+      callToLane(me == m.a and 1 or 2, m.flags)
+    end
   elseif k == K_START then
     if m.offer == R.deadStart then return end                             -- late repeat of a called-off start
     if R.state == 'RACE' then
       -- both drivers announced the same race: everyone takes the earlier one
       if m.a == R.a and m.b == R.b and m.t < R.go and U.now() < m.t - GO_AFTER_SEQ then
         R.offer, R.go, R.animFrom = m.offer, m.t, m.t - animLead()
+        return
       end
-      return
+      -- the next pair started because the race is over for them: we only missed its last result
+      if m.offer == R.offer or U.now() < R.go or ME.racing then return end
+      endRace()
     end
     if m.offer == R.offer or U.now() > m.t + 2000 then return end         -- repeat of a race already run
     R.state, R.offer, R.a, R.b, R.go = 'RACE', m.offer, m.a, m.b, m.t
+    R.prevAnim = R.animFrom                          -- she finishes what she is doing until the new start
     R.animFrom, R.staged = m.t - animLead(), {}
     R.res, R.winner, R.margin, R.notice = {}, nil, nil, nil
     R.names = { [m.a] = U.nameOf(m.a), [m.b] = U.nameOf(m.b) }
@@ -402,7 +448,7 @@ local function onMessage(sender, m)
       launched = bit.band(m.flags, F_LAUNCHED) ~= 0,
     }
     if R.state == 'RACE' and (R.a < 0 or R.res[R.a]) and (R.b < 0 or R.res[R.b]) then endRace()
-    elseif R.state == 'RESULTS' then decideWinner() end
+    elseif R.state == 'RESULTS' then decideWinner() keepResult() end
   end
 end
 
@@ -462,13 +508,40 @@ local function inBox(car, lane, extra)
     and facing > 0.8 and dy < 4
 end
 
-local function spotBusy(s1, s2)   -- s1, s2: drivers who don't count
-  if animLeft() > 0 then return true end
+local function spotBusy(s1)       -- s1: driver who doesn't count
   for _, c in ipairs(U.humans()) do
-    local dx, dz = c.position.x - SC.cx, c.position.z - SC.cz
-    if dx * dx + dz * dz < 15 * 15 and c.sessionID ~= s1 and c.sessionID ~= s2 then return true end
+    local along, side = inLane(c, 1)                -- on the line, or lined up behind it
+    if along < 10 and along > -CFG.SPAWN_BACK_M - 2 * (CFG.CAR_LENGTH_M + CFG.SPAWN_GAP_M)
+      and math.abs(side) < 8 and c.sessionID ~= s1 then return true end
   end
   return false
+end
+
+-- When the offer closes, the accepted player with the lowest session ID pairs everyone up: 1+2, 3+4, 5+6...
+-- It closes when its time is up (plus a moment for last-second accepts to arrive), or once everybody answered.
+local function updateCall(humans)
+  local picked, low = {}, nil
+  for _, s in ipairs(R.accepts) do
+    if stillHere(s) then
+      picked[#picked + 1] = s
+      if not low or s < low then low = s end
+    end
+  end
+  if low ~= U.mySid() or #picked < 2 or R.callSentFor == R.offer then return end
+  local answered = true
+  local isIn = {}
+  for _, s in ipairs(picked) do isIn[s] = true end
+  for _, c in ipairs(humans) do
+    if not isIn[c.sessionID] and not R.declined[c.sessionID] then answered = false end
+  end
+  if not answered and U.now() < R.expire + 1200 then return end
+  R.callSentFor = R.offer
+  local left = #picked % 2 == 1 and picked[#picked] or -1
+  local row = 0
+  for i = 1, #picked - 1, 2 do
+    repeat row = row + 1 until row > 40 or (spawnFree(1, row, isIn) and spawnFree(2, row, isIn))
+    OUT.post({ kind = K_CALL, offer = R.offer, a = picked[i], b = picked[i + 1], flags = row, fin = left }, 3, 1.0)
+  end
 end
 
 local function updateHost()
@@ -486,21 +559,12 @@ local function updateHost()
     R.nextOfferAt = R.clock + CFG.OFFER_EVERY_S
     postOffer(0)
   elseif R.state == 'OPEN' and R.iAccepted then
-    -- keep saying "I accept" until the race is called, so a lost message can't leave both waiting
+    -- keep saying "I accept" until the races are called, so a lost message can't leave anyone out
     if R.clock >= (R.acceptAt or 0) then
       R.acceptAt = R.clock + 2
       OUT.post({ kind = K_ACCEPT, offer = R.offer })
     end
-    local picked = {}
-    for _, s in ipairs(R.accepts) do
-      if stillHere(s) then picked[#picked + 1] = s end
-      if #picked == 2 then break end
-    end
-    if #picked == 2 and U.mySid() == math.min(picked[1], picked[2]) and R.callSentFor ~= R.offer
-      and not spotBusy(picked[1], picked[2]) then
-      R.callSentFor = R.offer
-      OUT.post({ kind = K_CALL, offer = R.offer, a = picked[1], b = picked[2] }, 4, 0.5)
-    end
+    updateCall(humans)
   end
 end
 
@@ -515,7 +579,7 @@ local function updateTeleport()
   if T.at then
     local car = ac.getCar(0)
     local dx, dz = car.position.x - T.x, car.position.z - T.z
-    if dx * dx + dz * dz < 5 * 5 then
+    if dx * dx + dz * dz < 8 * 8 then
       if car.look.x * SC.fx + car.look.z * SC.fz > 0 then ME.tp, ME.tpError = nil, nil return end
       ME.sign = -ME.sign                              -- arrived, but backwards: this CSP reads the direction the other way
     end
@@ -560,10 +624,10 @@ end
 
 -- tell the others when we stage or leave, and keep repeating it while we stand there
 local function reportStaged()
-  local lane = (R.state ~= 'RACE' and ME.stagedFor >= CFG.STAGE_HOLD_S and STG.lane) or 0
+  local lane = (not ME.racing and ME.stagedFor >= CFG.STAGE_HOLD_S and STG.lane) or 0
   if lane ~= STG.reported then
     STG.reported, STG.reportAt = lane, R.clock + 2.5
-    if R.state ~= 'RACE' then OUT.post({ kind = K_STAGED, flags = lane }, 1, 0.5) end
+    if not ME.racing then OUT.post({ kind = K_STAGED, flags = lane }, 1, 0.5) end
   elseif lane > 0 and R.clock >= STG.reportAt then
     STG.reportAt = R.clock + 2.5
     OUT.post({ kind = K_STAGED, flags = lane })
@@ -572,11 +636,14 @@ end
 
 local function updateStaging(dt)
   STG.lane, STG.other = nil, nil
-  if not SC.ok or R.state == 'RACE' then ME.stagedFor, STG.bothFor = 0, 0 return end
+  if not SC.ok or ME.racing then ME.stagedFor, STG.bothFor = 0, 0 return end
   local car = ac.getCar(0)
   if not car then return end
   for lane = 1, 2 do if inBox(car, lane, 0) then STG.lane = lane end end
-  if ME.solo and not ME.tp and not STG.lane and math.abs((inLane(car, 1))) > 10 then ME.solo = false end   -- drove off
+  if ME.solo and not ME.tp then
+    local along, side = inLane(car, 1)
+    if along > 10 or along < -100 or math.abs(side) > 30 then ME.solo = false end   -- drove off
+  end
   if not STG.lane or (car.speedKmh or 0) > 1.5 or ME.tp then ME.stagedFor, STG.bothFor = 0, 0 return end
   ME.stagedFor = ME.stagedFor + dt
   if ME.stagedFor < CFG.STAGE_HOLD_S then return end
@@ -584,8 +651,8 @@ local function updateStaging(dt)
     if c.sessionID ~= U.mySid() and otherStaged(c, 3 - STG.lane) then STG.other = c.sessionID end
   end
   if not STG.other and not ME.solo then STG.bothFor = 0 return end
-  if animLeft() > 0 then return end
   STG.bothFor = STG.bothFor + dt
+  if R.state == 'RACE' or R.state == 'OPEN' then return end   -- the race before ours, or people still accepting
   -- lane 1 announces the start; lane 2 only if nothing came of it
   if STG.bothFor < ((STG.lane == 1 or not STG.other) and CFG.STAGE_HOLD_S or CFG.STAGE_HOLD_S + 4) then return end
   if R.clock - STG.sentAt < 5 then return end
@@ -653,12 +720,21 @@ end
 ---------------------------------------------------------------------------------------------------
 local ST = { node = nil, anim = nil, status = 'no model set: stick figure stands in', progress = 0 }
 
--- animation position 0..1 at server time `now`: first frame while waiting, then start to end once a race is on
+-- animation position 0..1 at server time `now`: loops 0..ANIM_LOOP_MS while no race is on; a race plays it from
+-- ANIM_START_MS to its end (a new race may cut in on that), then the loop starts over from 0
 function ST.progressAt(now)
-  local t = CFG.ANIM_START_MS
-  if R.animFrom and now > R.animFrom then
-    t = t + (now - R.animFrom)
-    if t > CFG.ANIM_LENGTH_MS then t = CFG.ANIM_START_MS end
+  local t
+  if R.animFrom and now < R.animFrom and R.prevAnim then
+    local played = CFG.ANIM_START_MS + (now - R.prevAnim)
+    if played <= CFG.ANIM_LENGTH_MS then t = played
+    else R.idleFrom, R.prevAnim = now - (played - CFG.ANIM_LENGTH_MS), nil end
+  elseif R.animFrom then
+    local played = CFG.ANIM_START_MS + (now - R.animFrom)
+    if now >= R.animFrom and played <= CFG.ANIM_LENGTH_MS then t = played
+    elseif now >= R.animFrom then R.idleFrom, R.animFrom = now - (played - CFG.ANIM_LENGTH_MS), nil end
+  end
+  if not t then
+    t = CFG.ANIM_LOOP_MS > 0 and (now - (R.idleFrom or 0)) % CFG.ANIM_LOOP_MS or 0
   end
   return U.clamp(t / math.max(1, CFG.ANIM_LENGTH_MS), 0, 1)
 end
@@ -808,14 +884,23 @@ local C_AMBER, C_GREEN, C_RED = rgbm(1, 0.55, 0, 1), rgbm(0.1, 1, 0.2, 1), rgbm(
 
 local function acceptOffer()
   if R.state ~= 'OPEN' or R.iAccepted then return end
+  if U.now() > R.expire then return end              -- closed, pairs are being made
   R.iAccepted, R.dismissed = true, false
   R.acceptAt = 0                                     -- updateHost sends it, and repeats it until the race is called
 end
 
+local function declineOffer()
+  if R.state ~= 'OPEN' or R.iAccepted or R.dismissed then return end
+  R.dismissed = true
+  OUT.post({ kind = K_DECLINE, offer = R.offer }, 1)
+end
+
 -- Y with no offer on screen: ask everyone for a race
 local function requestRace()
-  if not SC.ok or R.state ~= 'IDLE' or R.pending or ME.tp or R.clock < (R.requestAt or 0) then return end
-  if R.clock < CFG.STARTUP_WAIT_S then
+  if not SC.ok or ME.racing or R.pending or ME.tp or R.clock < (R.requestAt or 0) then return end
+  if R.state ~= 'IDLE' then
+    notice('A race is on, try again when it is over')
+  elseif R.clock < CFG.STARTUP_WAIT_S then
     notice(string.format('Race requests are ready in %d s', math.ceil(CFG.STARTUP_WAIT_S - R.clock)))
   elseif #scriptPlayers() < 2 then
     notice('No other player to race right now')
@@ -834,11 +919,17 @@ local function drawOffer(W)
   D.text('1v1 STREET RACE', 28, vec2(W * 0.5, y1 + 12), C_AMBER, true)
   local left = math.max(0, math.ceil((R.expire - U.now()) / 1000))
   if R.iAccepted then
-    D.text((R.from == U.mySid() and 'Request sent' or 'Accepted') .. '. Waiting for an opponent...  ' .. left .. 's', 17, vec2(W * 0.5, y1 + 58), C_WHITE, true)
+    local place = 0
+    for i, sid in ipairs(R.accepts) do if sid == U.mySid() then place = i end end
+    local opp = place > 0 and R.accepts[place % 2 == 1 and place + 1 or place - 1]
+    local text = (R.from == U.mySid() and 'Request sent' or 'Accepted') .. '. Waiting for an opponent...  '
+    if opp then text = string.format('Race %d: you vs %s.  Starting in ', math.ceil(place / 2), U.nameOf(opp)) end
+    if left <= 0 then text = 'Setting up the races...' else text = text .. left .. 's' end
+    D.text(text, 17, vec2(W * 0.5, y1 + 58), C_WHITE, true)
   else
-    D.text((R.from and U.nameOf(R.from) .. ' wants to race the 1/4 mile.  ' or 'First two to accept race the 1/4 mile.  ') .. left .. 's', 17, vec2(W * 0.5, y1 + 58), C_WHITE, true)
+    D.text((R.from and U.nameOf(R.from) .. ' wants to race the 1/4 mile.  ' or 'Accept to race the 1/4 mile.  ') .. left .. 's', 17, vec2(W * 0.5, y1 + 58), C_WHITE, true)
     if D.button(x1 + 30, y1 + 98, W * 0.5 - 10, y1 + 134, 'ACCEPT  [Y]', rgbm(0.1, 0.55, 0.15, 0.85)) then acceptOffer() end
-    if D.button(W * 0.5 + 10, y1 + 98, x2 - 30, y1 + 134, 'NO THANKS  [N]', rgbm(0.35, 0.35, 0.35, 0.85)) then R.dismissed = true end
+    if D.button(W * 0.5 + 10, y1 + 98, x2 - 30, y1 + 134, 'NO THANKS  [N]', rgbm(0.35, 0.35, 0.35, 0.85)) then declineOffer() end
   end
   if #R.accepts > 0 then
     D.text(#R.accepts .. ' accepted', 14, vec2(W * 0.5, y1 + 80), C_DIM, true)
@@ -887,7 +978,7 @@ end
 
 local function fmt(v) return string.format('%.3f', v) end
 
-local function drawResults(W)
+local function drawResults(W, R)   -- R: the kept result (keepResult)
   local x1, x2, y1 = W * 0.5 - 280, W * 0.5 + 280, 70
   D.panel(x1, y1, x2, y1 + 190)
   if R.winner then
@@ -926,20 +1017,27 @@ local function stagingText()
   local car = ac.getCar(0)
   if not car then return nil end
   local dx, dz = car.position.x - SC.cx, car.position.z - SC.cz
-  if dx * dx + dz * dz > 30 * 30 or math.abs(car.position.y - SC.cy) > 6 then return nil end
+  local a1, s1, facing = inLane(car, 1)
+  local a2, s2 = inLane(car, 2)
+  local lined = a1 < 0 and a1 > -100 and (math.abs(s1) < 3 or math.abs(s2) < 3)   -- waiting in line behind the boxes
+  if (dx * dx + dz * dz > 30 * 30 and not lined) or math.abs(car.position.y - SC.cy) > 10 then return nil end
   if ME.tp then return 'Moving you to the line...', C_WHITE end
   if ME.stagedFor >= CFG.STAGE_HOLD_S then
-    local wait = animLeft()
-    if wait > 0 then return string.format('STAGED - starter is ready in %d s', math.ceil(wait)), C_GREEN end
+    if R.state == 'RACE' then return 'STAGED - you are next, wait for this race to finish', C_GREEN end
+    if R.state == 'OPEN' then return 'STAGED - starts when the race requests close', C_GREEN end
     if STG.other or ME.solo then return 'BOTH STAGED - get ready', C_GREEN end
     return 'STAGED - waiting for an opponent in the other lane', C_GREEN
   end
-  local a1, s1, facing = inLane(car, 1)
-  local a2, s2 = inLane(car, 2)
   local lane, along, side = 1, a1, s1
   if math.abs(s2) < math.abs(s1) then lane, along, side = 2, a2, s2 end
   if facing <= 0.8 then return 'Face the race direction to stage', C_AMBER end
   if math.abs(side) > CFG.BOX_WIDTH_M * 0.5 then return 'Line up in one of the two lane boxes to stage', C_AMBER end
+  for _, c in ipairs(U.humans()) do                  -- someone ahead of us in this lane, up to the line
+    local ca, cs = inLane(c, lane)
+    if c.sessionID ~= U.mySid() and math.abs(cs) < 1.8 and ca > along + 2 and ca < 4 then
+      return 'In line - pull up when the car ahead is gone', C_AMBER
+    end
+  end
   if along < -CFG.BOX_LENGTH_M * 0.5 then return string.format('Pull forward %.1f m to stage', -along), C_AMBER end
   if along > CFG.BOX_LENGTH_M * 0.5 then return string.format('Back up %.1f m to stage', along), C_AMBER end
   return 'Stop and hold the brake to stage', C_AMBER
@@ -949,7 +1047,7 @@ local function drawStaging(W)
   local text, col = stagingText()
   if R.notice and R.clock < R.noticeUntil then text, col = R.notice, R.noticeGood and C_GREEN or C_RED end
   if not text then return end
-  local y = R.state == 'OPEN' and 240 or 70
+  local y = (R.state == 'OPEN' and 240) or (R.last and R.clock < R.last.untilClock and 270) or (R.state == 'RACE' and 118) or 70
   D.panel(W * 0.5 - 270, y, W * 0.5 + 270, y + 40)
   D.text(text, 19, vec2(W * 0.5, y + 9), col, true)
 end
@@ -959,7 +1057,7 @@ local function drawBoxes()
   local car = ac.getCar(0)
   if not car then return end
   local dx, dz = car.position.x - SC.cx, car.position.z - SC.cz
-  if R.state == 'RACE' or dx * dx + dz * dz > 80 * 80 then return end
+  if ME.racing or dx * dx + dz * dz > 100 * 100 then return end
   local hl, hw = CFG.BOX_LENGTH_M * 0.5, CFG.BOX_WIDTH_M * 0.5
   for lane, L in ipairs(SC.lane) do
     local full = false
@@ -1023,7 +1121,8 @@ local function updateState()
     and ((R.a >= 0 and not stillHere(R.a)) or (R.b >= 0 and not stillHere(R.b))) then
     R.deadStart = R.offer
     cancelRace('A driver left the server: start called off')
-  elseif R.state == 'OPEN' and (now > R.expire + 1500 or now < R.expire - CFG.OFFER_OPEN_S * 1000 - 5000) then
+  elseif R.state == 'OPEN' and (now > R.expire + 4000 or now < R.expire - CFG.OFFER_OPEN_S * 1000 - 5000) then
+    if R.iAccepted then notice('Nobody else accepted this time') end
     toIdle(CFG.OFFER_EVERY_S)
   elseif R.state == 'RACE' and U.now() > R.go + (CFG.MAX_RACE_S + 5) * 1000 then
     endRace()
@@ -1038,17 +1137,19 @@ local function updateKeys()
   local force = KEY.force:pressed()
   if setup and not typing then SETUP.open = not SETUP.open end
   if force and not typing and CFG.TEST_MODE ~= 0 and SC.ok and R.state ~= 'RACE' then
-    -- into a free lane; the race starts once the car is staged
-    local lane = 1
+    -- behind a free lane; the race starts once the car has rolled up and staged
+    local lane, row, skip = 1, 1, { [U.mySid()] = true }
     for _, c in ipairs(U.humans()) do
-      if c.sessionID ~= U.mySid() and inBox(c, 1, 2) then lane = 2 end
+      local along, side = inLane(c, 1)
+      if c.sessionID ~= U.mySid() and along < 4 and along > -40 and math.abs(side) < 1.8 then lane = 2 end
     end
+    while row < 40 and not spawnFree(lane, row, skip) do row = row + 1 end
     ME.solo = true
-    callToLane(lane)
+    callToLane(lane, row)
   end
   if typing then return end
   if yes then if R.state == 'OPEN' then acceptOffer() else requestRace() end end
-  if no and R.state == 'OPEN' then R.dismissed = true end
+  if no then declineOffer() end
 end
 
 function script.update(dt)
@@ -1076,10 +1177,10 @@ function script.drawUI()
   local W = ui.windowSize().x
   if SETUP.open then guard('setup panel', drawSetupPanel) end
   if R.state == 'OPEN' and not R.dismissed then guard('offer', drawOffer, W)
-  elseif R.state == 'RACE' then
-    if ME.racing then guard('tree', drawTree, W) else guard('spectator', drawSpectator, W) end
-  elseif R.state == 'RESULTS' then guard('results', drawResults, W) end
-  if R.state == 'IDLE' or R.state == 'OPEN' then guard('staging text', drawStaging, W) end
+  elseif R.state == 'RACE' and ME.racing then guard('tree', drawTree, W)
+  elseif R.last and R.clock < R.last.untilClock then guard('results', drawResults, W, R.last)
+  elseif R.state == 'RACE' then guard('spectator', drawSpectator, W) end
+  if not ME.racing then guard('staging text', drawStaging, W) end
 end
 
 -- for the offline test harness only
