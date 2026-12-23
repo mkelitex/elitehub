@@ -17,7 +17,7 @@
 --   drive = 1           ; how strongly damage changes the driving: 0 off ... 1 normal ... 2 brutal
 --   ffb = 1             ; the steering wheel part of it: 0 off ... 1 normal ... 1.5
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-23.9'
+local BUILD = '2026-12-23.10'
 
 local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1 }
 pcall(function ()
@@ -1326,11 +1326,25 @@ do
       if node:size() > 0 then
         local meshes = node:findMeshes('?')
         meshes:setVisible(false)
-        B.inst[#B.inst + 1] = { k = k, p = p, node = node, meshes = meshes, h = { p[4], p[5], p[6] } }
+        -- The game leaves out what it thinks is off screen, and goes by where a mesh was loaded, not by where it has
+        -- flown since. So each part rides in a bubble of its own (like the cars do): only the bubble is checked, and
+        -- that is moved along with the part.
+        local bubble
+        pcall(function ()
+          local b = ac.findNodes('carsRoot:yes'):createBoundingSphereNode('mkelite_part', 1.5)
+          if not b then return end
+          node:setParent(b)
+          if node:getParent():name() == 'mkelite_part' then bubble = b; b:setVisible(false) end
+        end)
+        if bubble then B.bubbles = (B.bubbles or 0) + 1 end
+        B.inst[#B.inst + 1] = { k = k, p = p, node = node, meshes = meshes, bubble = bubble, h = { p[4], p[5], p[6] } }
       end
     end
     B.sets = (B.sets or 0) + 1
-    if B.sets >= COPIES then B.state = 'ready' end
+    if B.sets >= COPIES then
+      B.state = 'ready'
+      note(string.format('crash parts ready: %d, %d in a bubble of their own', #B.inst, B.bubbles or 0))
+    end
   end
 
   -- turning, as a quaternion
@@ -1358,12 +1372,14 @@ do
     m.row1.x, m.row1.y, m.row1.z = a * s, b * s, c * s
     m.row2.x, m.row2.y, m.row2.z = d * s, e * s, f * s
     m.row3.x, m.row3.y, m.row3.z = g * s, h * s, i * s
-    m.row4.x, m.row4.y, m.row4.z = o.x, o.y, o.z
+    if o.bubble then o.bubble:setPosition(vec3(o.x, o.y, o.z))      -- the part sits in the middle of it
+    else m.row4.x, m.row4.y, m.row4.z = o.x, o.y, o.z end
     o.node:getTransformationRaw():set(m)
   end
   local function free(o)
     o.on = false
     o.meshes:setVisible(false)
+    if o.bubble then o.bubble:setVisible(false) end
   end
 
   local from, dir, hp, hn = vec3(), vec3(), vec3(), vec3()
@@ -1703,7 +1719,7 @@ do
             fly(o, dt)
             if o.on then
               place(o)
-              if not o.shown then o.shown = true; o.meshes:setVisible(true) end
+              if not o.shown then o.shown = true; o.meshes:setVisible(true); if o.bubble then o.bubble:setVisible(true) end end
             end
           end
         end
