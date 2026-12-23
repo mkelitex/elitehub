@@ -17,7 +17,7 @@
 --   drive = 1           ; how strongly damage changes the driving: 0 off ... 1 normal ... 2 brutal
 --   ffb = 1             ; the steering wheel part of it: 0 off ... 1 normal ... 1.5
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-23.8'
+local BUILD = '2026-12-23.9'
 
 local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1 }
 pcall(function ()
@@ -211,6 +211,21 @@ function D.zonesFor(c, hits, upto)
         if not score or s > score then best, score = z, s end
       end
       if best then depth[best] = (depth[best] or 0) + h.D end
+    end
+  end
+  -- one crumpled front and one crumpled rear at a time: parts from two different ones don't fit over each other, and
+  -- what belongs under the bumper would come out through it. Both corners hit = the middle
+  for _, e in ipairs({ 'F', 'R' }) do
+    local most, sum, corners = nil, 0, 0
+    for _, z in ipairs(c.pack) do if z.id:sub(1, 1) == e and depth[z] then
+      sum = sum + depth[z]
+      if z.id ~= e .. '0' then corners = corners + 1 end
+      if not most or depth[z] > depth[most] then most = z end
+    end end
+    if most then
+      if corners == 2 then for _, z in ipairs(c.pack) do if z.id == e .. '0' then most = z end end end
+      for _, z in ipairs(c.pack) do if z.id:sub(1, 1) == e then depth[z] = nil end end
+      depth[most] = sum
     end
   end
   local level = {}
