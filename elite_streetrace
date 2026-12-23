@@ -55,7 +55,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-23.6'
+local BUILD = '2026-12-23.7'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -91,6 +91,7 @@ local CFG = {
   CROWD_FINISH = 1,          -- 1 = a second crowd at the finish line
   CROWD_AMOUNT = 1,          -- how many people: 1 = all, 0.5 = half
   CROWD_SHIFT_M = 0,         -- moves both sides away from the cars (+) or closer (-)
+  CROWD_REACT = 2,           -- 2 = people run from cars and are thrown when hit, 1 = they only run, 0 = neither
   CROWD_NIGHT_FROM = 17.5,   -- phone flashlights are on from this hour...
   CROWD_NIGHT_TO = 7,        -- ...to this hour
   CROWD_FLASH = 40,          -- how bright the phone flashlights are
@@ -236,7 +237,7 @@ buildScene()
 ---------------------------------------------------------------------------------------------------
 -- shared race state (every player runs the same logic on the same messages)
 ---------------------------------------------------------------------------------------------------
-local K_OPEN, K_ACCEPT, K_CALL, K_RESULT, K_HELLO, K_START, K_CANCEL, K_STAGED, K_DECLINE = 1, 2, 3, 4, 5, 6, 7, 8, 9
+local K_OPEN, K_ACCEPT, K_CALL, K_RESULT, K_HELLO, K_START, K_CANCEL, K_STAGED, K_DECLINE, K_HIT = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 local HELLO_EVERY_S, HELLO_LOST_S = 10, 25   -- players running this script say hello; AI cars and players without CSP never do
 local F_FOUL, F_DNF, F_LAUNCHED = 1, 2, 4
 
@@ -273,6 +274,8 @@ local send   -- set below
 -- Outgoing messages. A standard AC server drops anything sent within 200 ms of the previous message, so they
 -- leave one at a time with a gap, and the important ones are repeated (receivers ignore repeats).
 local OUT = { list = {}, last = -1e9, GAP_S = 0.3 }
+-- people who dodge cars or are hit by them: everything about it is further down
+local PED = { list = {}, by = {}, cars = {}, heat = {}, tell = {}, lastHit = {}, said = {}, awake = 0, hits = 0, t = 0, frameNo = 0, hit = vec3(), normal = vec3() }
 
 function OUT.post(m, repeats, gap)
   for i = 0, repeats or 0 do OUT.list[#OUT.list + 1] = { at = R.clock + i * (gap or 1.3), m = m } end
@@ -408,6 +411,7 @@ local function onMessage(sender, m)
   local k = m.kind
   R.seen[from] = R.clock
   if k == K_HELLO then return
+  elseif k == K_HIT then PED.onHit(from, m)
   elseif k == K_OPEN then
     if m.offer == R.closedOffer or U.now() > m.t then return end
     local asked = m.flags == 1                       -- a player's own request, not the automatic offer
@@ -1181,12 +1185,13 @@ function CW.update(dt)
       local dx, dz = cam.x - b.pos.x, cam.z - b.pos.z
       local d2 = dx * dx + dz * dz
       local near = b.row == 1 and 14 or b.row == 2 and 9 or 7      -- the rows behind are half hidden: simpler models
-      local lod = d2 < near * near and 1 or d2 < 40 * 40 and 2 or d2 < 300 * 300 and 3 or 4
+      local lod = d2 < near * near and 1 or d2 < 40 * 40 and 2 or d2 < 600 * 600 and 3 or 4
       if b.row > (CW.maxRow or 3) then lod = 4 end
       local fresh = lod ~= b.shown
       if fresh then
         b.shown = lod
         b.root:setVisible(lod < 4)
+        if b.big then b.big:setVisible(lod < 4) end
         for k = 1, 3 do b.lod[k]:setVisible(k == lod) end
         b.hair:setVisible(lod < 3)
       end
@@ -1215,7 +1220,7 @@ function CW.update(dt)
       b.look = U.clamp(b.look + U.clamp(step, -1.1 * dt, 1.1 * dt), 0, 1)
 
       -- far blocks don't need every frame
-      local every = lod == 4 and 0 or d2 < 35 * 35 and b.row == 1 and 1 or d2 < 80 * 80 and 2 or 4
+      local every = lod == 4 and 0 or d2 < 35 * 35 and b.row == 1 and 1 or d2 < 80 * 80 and 2 or d2 < 300 * 300 and 4 or 8
       if every > 0 and (fresh or (CW.frame + i) % every == 0) then
         if b.cheer then b.model:setAnimation(b.react[b.cheer], U.clamp((b.phase - (b.cheer - 1) * 0.5) * 2, 0, 1), true)
         else b.model:setAnimation(b.idle, b.phase, true) end
@@ -1553,6 +1558,7 @@ end
 
 -- who walks where. Pairs count as two people.
 function WK.assign()
+  for k = #PED.list, 1, -1 do if PED.list[k].q then PED.sleep(PED.list[k]) end end
   WK.list = {}
   local used, k = {}, 0                              -- k: everybody gets a turn before anyone appears twice
   for _, path in ipairs(WK.paths) do
@@ -1676,9 +1682,19 @@ function WK.update(dt)
         local a = stand * 0.9 * (q.pair == 1 and 1 or -1)
         fx, fz = fx * math.cos(a) + fz * math.sin(a), fz * math.cos(a) - fx * math.sin(a)
       end
+      local h = q.home or {}
+      h.x, h.y, h.z, h.fx, h.fz, h.v = x, y, z, fx, fz, q.v * q.rate * (1 - stand)
+      q.home = h
+      if q.act then x, y, z = q.act.x, q.act.y, q.act.z
+      elseif q.offX then                              -- back in line, the last bit fades out
+        x, z = x + q.offX, z + q.offZ
+        local k = math.exp(-2.5 * dt)
+        q.offX, q.offZ = q.offX * k, q.offZ * k
+        if q.offX * q.offX + q.offZ * q.offZ < 1e-5 then q.offX, q.offZ = nil, nil end
+      end
       local dx, dz = cam.x - x, cam.z - z
       local d2 = dx * dx + dz * dz
-      local lod = d2 < 12 * 12 and 1 or d2 < 35 * 35 and 2 or d2 < 220 * 220 and 3 or 4
+      local lod = d2 < 12 * 12 and 1 or d2 < 35 * 35 and 2 or d2 < 440 * 440 and 3 or 4
       local fresh = lod ~= w.shown
       if fresh then
         w.shown = lod
@@ -1686,8 +1702,8 @@ function WK.update(dt)
         for k = 1, 3 do w.lod[k]:setVisible(k == lod) end
         w.hair:setVisible(lod < 3)
       end
-      local every = lod == 4 and 0 or d2 < 45 * 45 and 1 or 2
-      if every > 0 and (fresh or (WK.frame + i) % every == 0) then
+      local every = lod == 4 and 0 or d2 < 45 * 45 and 1 or d2 < 220 * 220 and 2 or 4
+      if every > 0 and not q.act and (fresh or (WK.frame + i) % every == 0) then
         w.root:setPosition(vec3(x, y, z))
         w.root:setOrientation(vec3(fx, 0, fz), vec3(0, 1, 0))
         -- head: at the partner now and then, at a car driving by, else wandering a little
@@ -1835,6 +1851,890 @@ function WK.drawPaths()
       if n then LINE.draw(vec3(q.x, q.y + 0.08, q.z), vec3(n.x, n.y + 0.08, n.z), col) end
     end
   end
+end
+
+---------------------------------------------------------------------------------------------------
+-- people react to cars. Somebody in the way of a car runs clear of it and walks back afterwards. Somebody who
+-- is hit becomes a jointed body that the car throws; it lies there for a while, gets up and walks back.
+-- Dodging is worked out on every PC by itself. A hit is decided by the driver's own game and sent to the others.
+---------------------------------------------------------------------------------------------------
+PED.RUNS = {
+  a = '400,571,118,253 225,293,130,253 198,258,146,387 281,338,161,253 214,268,133,387 242,316,109,387 409,682,146,387 281,338,161,253 400,571,118,253 348,653,109,387 203,243,164,253 242,316,148,387',
+  b = '225,307,109,387 203,243,164,253 348,653,148,387 400,571,118,253 242,316,109,387 409,682,146,387 225,307,148,387 198,258,133,387 225,293,130,253 203,243,164,253 242,316,148,387 400,571,118,253',
+  c = '198,258,146,387 348,653,148,387 214,268,133,387 242,316,109,387 203,243,164,253 225,307,148,387 400,571,118,253 225,293,130,253 203,243,164,253 242,316,148,387 409,682,133,387 225,293,130,253',
+  d = '281,338,161,253 214,268,133,387 225,293,130,253 203,243,164,253 225,307,148,387 400,571,118,253 225,293,130,253 214,268,146,387 242,316,148,387 409,682,133,387 225,293,130,253 198,258,146,387',
+  e = '214,268,133,387 242,316,109,387 409,682,146,387 225,307,148,387 198,258,133,387 348,653,109,387 203,243,164,253 281,338,161,253 400,571,118,253 225,293,130,253 198,258,146,387 281,338,161,253',
+  f = '225,293,130,253 203,243,164,253 225,307,148,387 198,258,133,387 348,653,109,387 203,243,164,253 242,316,148,387 409,682,133,387 225,307,109,387 198,258,146,387 281,338,161,253 400,571,118,253',
+}
+PED.WRUNS = '242,316,387 400,571,253 225,307,387 198,258,387 348,653,387 214,268,387 225,293,253 203,243,253 225,307,387 400,571,253 225,293,253 214,268,387 242,316,387 409,682,387 225,293,253 198,258,387'
+-- skeleton: name, parent, which part of the body it moves with. TW? = the extra nodes that turn a person's head and trunk
+PED.NODES = {
+  { 'TWB', 0 }, { 'Pelvis', 1, 'P' }, { 'Spine', 2, 'S1' }, { 'TWS', 3, 'S1' }, { 'Spine1', 4, 'S2' }, { 'Spine2', 5, 'C' },
+  { 'TWN', 6, 'C' }, { 'Neck', 7, 'C' }, { 'TWH', 8, 'C' }, { 'Head', 9, 'H' },
+  { 'L Clavicle', 8, 'C' }, { 'L UpperArm', 11, 'LU' }, { 'L UTwist', 11, 'LU' }, { 'L Forearm', 12, 'LF' }, { 'L Hand', 14, 'LF' }, { 'L FTwist', 14, 'LF' },
+  { 'R Clavicle', 8, 'C' }, { 'R UpperArm', 17, 'RU' }, { 'R UTwist', 17, 'RU' }, { 'R Forearm', 18, 'RF' }, { 'R Hand', 20, 'RF' }, { 'R FTwist', 20, 'RF' },
+  { 'L Thigh', 3, 'LT' }, { 'L Calf', 23, 'LC' }, { 'L Foot', 24, 'LC' }, { 'R Thigh', 3, 'RT' }, { 'R Calf', 26, 'RC' }, { 'R Foot', 27, 'RC' },
+}
+-- mass points: node they start at, inverse mass, radius for touching the ground or a car
+-- 1 head 2 neck 3-4 shoulders 5-6 elbows 7-8 wrists 9-10 hips 11-12 knees 13-14 ankles (left, right)
+PED.PTS = { { 10, 1.0, 0.11 }, { 8, 0.5, 0.09 }, { 12, 0.5, 0.10 }, { 18, 0.5, 0.10 }, { 14, 1.6, 0.05 }, { 20, 1.6, 0.05 }, { 15, 2.2, 0.045 },
+  { 21, 2.2, 0.045 }, { 23, 0.35, 0.11 }, { 26, 0.35, 0.11 }, { 24, 0.8, 0.06 }, { 27, 0.8, 0.06 }, { 25, 1.4, 0.06 }, { 28, 1.4, 0.06 } }
+PED.STICKS = { 2,3, 2,4, 3,4, 9,10, 2,9, 2,10, 3,9, 4,10, 3,10, 4,9, 1,2, 3,5, 4,6, 5,7, 6,8, 9,11, 10,12, 11,13, 12,14 }
+-- pairs that may not come closer than this: share of their distance at the hit (< 0) or metres
+PED.APART = { 1,3,-0.85, 1,4,-0.85, 1,9,-0.88, 1,10,-0.88, 3,7,0.22, 4,8,0.22, 9,13,0.40, 10,14,0.40, 11,12,0.15, 13,14,0.11, 5,6,0.30,
+  3,11,0.34, 4,12,0.34, 5,9,0.17, 6,10,0.17, 7,9,0.14, 8,10,0.14, 7,2,0.18, 8,2,0.18, 7,10,0.14, 8,9,0.14, 5,2,0.2, 6,2,0.2 }
+PED.LIMBS = { { 'H', 'C', 2, 1 }, { 'LU', 'C', 3, 5 }, { 'LF', 'LU', 5, 7 }, { 'RU', 'C', 4, 6 }, { 'RF', 'RU', 6, 8 },
+  { 'LT', 'P', 9, 11 }, { 'LC', 'LT', 11, 13 }, { 'RT', 'P', 10, 12 }, { 'RC', 'RT', 12, 14 } }
+PED.STEP, PED.MAX_AWAKE, PED.MAX_ACTORS = 1 / 180, 16, 60
+PED.HIT_KMH = 12
+
+for v, text in pairs(PED.RUNS) do                    -- 'run step, run speed, walk step, seconds to stand up' of 12 people
+  local L, i = {}, 0
+  for a, b, c, d in text:gmatch('(%d+),(%d+),(%d+),(%d+)') do
+    L[i], i = { run = a / 100, speed = b / 100, walk = c / 100, up = d / 100 }, i + 1
+  end
+  PED.RUNS[v] = L
+end
+do
+  local L = {}
+  for a, b, d in PED.WRUNS:gmatch('(%d+),(%d+),(%d+)') do L[#L + 1] = { run = a / 100, speed = b / 100, up = d / 100 } end
+  PED.WRUNS = L
+end
+
+-- ---- small maths: rotations are 9 numbers, row by row; a direction v turned by M is v * M
+local M3 = {}
+function M3.mul(a, b)
+  return { a[1] * b[1] + a[2] * b[4] + a[3] * b[7], a[1] * b[2] + a[2] * b[5] + a[3] * b[8], a[1] * b[3] + a[2] * b[6] + a[3] * b[9],
+    a[4] * b[1] + a[5] * b[4] + a[6] * b[7], a[4] * b[2] + a[5] * b[5] + a[6] * b[8], a[4] * b[3] + a[5] * b[6] + a[6] * b[9],
+    a[7] * b[1] + a[8] * b[4] + a[9] * b[7], a[7] * b[2] + a[8] * b[5] + a[9] * b[8], a[7] * b[3] + a[8] * b[6] + a[9] * b[9] }
+end
+function M3.t(a) return { a[1], a[4], a[7], a[2], a[5], a[8], a[3], a[6], a[9] } end
+function M3.inv(a)                                   -- of a rotation with one size for all directions
+  local s = 1 / math.max(a[1] * a[1] + a[2] * a[2] + a[3] * a[3], 1e-9)
+  return { a[1] * s, a[4] * s, a[7] * s, a[2] * s, a[5] * s, a[8] * s, a[3] * s, a[6] * s, a[9] * s }
+end
+function M3.v(x, y, z, a) return x * a[1] + y * a[4] + z * a[7], x * a[2] + y * a[5] + z * a[8], x * a[3] + y * a[6] + z * a[9] end
+function M3.unit(x, y, z)
+  local l = math.sqrt(x * x + y * y + z * z)
+  if l < 1e-9 then return 0, 1, 0 end
+  return x / l, y / l, z / l
+end
+function M3.cross(ax, ay, az, bx, by, bz) return ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx end
+-- the shortest turn that takes direction a to direction b
+function M3.arc(ax, ay, az, bx, by, bz)
+  local c = ax * bx + ay * by + az * bz
+  local x, y, z = M3.cross(ax, ay, az, bx, by, bz)
+  if c < -0.9999 then                                -- opposite: half a turn about anything square to it
+    if math.abs(ax) < 0.8 then x, y, z = M3.unit(M3.cross(ax, ay, az, 1, 0, 0)) else x, y, z = M3.unit(M3.cross(ax, ay, az, 0, 1, 0)) end
+    return { 2 * x * x - 1, 2 * x * y, 2 * x * z, 2 * x * y, 2 * y * y - 1, 2 * y * z, 2 * x * z, 2 * y * z, 2 * z * z - 1 }
+  end
+  local k = 1 / (1 + c)
+  return { c + k * x * x, k * x * y + z, k * x * z - y, k * x * y - z, c + k * y * y, k * y * z + x, k * x * z + y, k * y * z - x, c + k * z * z }
+end
+function M3.quat(m)                                  -- of a rotation without size
+  local a, b, c, d = 1 + m[1] - m[5] - m[9], 1 - m[1] + m[5] - m[9], 1 - m[1] - m[5] + m[9], 1 + m[1] + m[5] + m[9]
+  local x, y, z, w
+  if d >= a and d >= b and d >= c then x, y, z, w = m[6] - m[8], m[7] - m[3], m[2] - m[4], d
+  elseif a >= b and a >= c then x, y, z, w = a, m[2] + m[4], m[3] + m[7], m[6] - m[8]
+  elseif b >= c then x, y, z, w = m[2] + m[4], b, m[6] + m[8], m[7] - m[3]
+  else x, y, z, w = m[3] + m[7], m[6] + m[8], c, m[2] - m[4] end
+  local l = 1 / math.sqrt(x * x + y * y + z * z + w * w)
+  return x * l, y * l, z * l, w * l
+end
+function M3.mix(a, b, t)                             -- from rotation a to rotation b
+  local ax, ay, az, aw = M3.quat(a)
+  local x, y, z, w = M3.quat(b)
+  local s = ax * x + ay * y + az * z + aw * w < 0 and -t or t
+  local k = 1 - t
+  x, y, z, w = ax * k + x * s, ay * k + y * s, az * k + z * s, aw * k + w * s
+  local l = 1 / math.sqrt(math.max(x * x + y * y + z * z + w * w, 1e-12))
+  x, y, z, w = x * l, y * l, z * l, w * l
+  return { 1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w), 2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+    2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y) }
+end
+function M3.axes(lx, ly, lz, ux, uy, uz)             -- rows: left, up (as given, made square to left), front
+  lx, ly, lz = M3.unit(lx, ly, lz)
+  local fx, fy, fz = M3.unit(M3.cross(lx, ly, lz, ux, uy, uz))
+  ux, uy, uz = M3.cross(fx, fy, fz, lx, ly, lz)
+  return { lx, ly, lz, ux, uy, uz, fx, fy, fz }
+end
+
+-- ---- reading and moving the joints
+function PED.bones(a)
+  if a.raw then return true end
+  if a.noBones then return false end
+  local raw = {}
+  for i, n in ipairs(PED.NODES) do
+    local ref = a.model:findNodes(a.pre .. n[1])
+    local m = ref and not ref:empty() and ref:getTransformationRaw()
+    if not m then
+      a.noBones = true
+      PED.say('joint ' .. a.pre .. n[1] .. ' not found: no thrown bodies')
+      return false
+    end
+    raw[i] = m
+  end
+  a.raw = raw
+  return true
+end
+function PED.read(a)                                 -- the pose as it is now: turn and place of each joint in its parent
+  local L = {}
+  for i, m in ipairs(a.raw) do
+    local p, q, r, o = m.row1, m.row2, m.row3, m.row4
+    L[i] = { p.x, p.y, p.z, q.x, q.y, q.z, r.x, r.y, r.z, o.x, o.y, o.z }
+  end
+  return L
+end
+function PED.put(m, r, x, y, z)
+  local a = m.row1 a.x, a.y, a.z = r[1], r[2], r[3]
+  a = m.row2 a.x, a.y, a.z = r[4], r[5], r[6]
+  a = m.row3 a.x, a.y, a.z = r[7], r[8], r[9]
+  if x then a = m.row4 a.x, a.y, a.z = x, y, z end
+end
+function PED.frame(a)                                -- the person's own space: left, up, front
+  local s = a.size
+  return { a.fz * s, 0, -a.fx * s, 0, s, 0, a.fx * s, 0, a.fz * s }
+end
+function PED.setFrame(a)
+  if a.q then
+    a.w.root:setPosition(vec3(a.x, a.y, a.z))
+    a.w.root:setOrientation(vec3(a.fx, 0, a.fz), vec3(0, 1, 0))
+  else
+    local b, F = a.b, PED.frame(a)
+    local dx, dz = a.x - b.pos.x, a.z - b.pos.z
+    PED.put(a.place, { F[1] * b.sx + F[3] * b.sz, 0, F[1] * b.lx + F[3] * b.lz, 0, a.size, 0, F[7] * b.sx + F[9] * b.sz, 0, F[7] * b.lx + F[9] * b.lz },
+      dx * b.sx + dz * b.sz, a.y - b.pos.y, dx * b.lx + dz * b.lz)
+  end
+end
+-- after a change of animation the old pose fades into the new one
+function PED.fadeFrom(a, time)
+  if PED.bones(a) then a.from, a.fade, a.fadeT = PED.read(a), 0, time end
+end
+function PED.fadeStep(a, dt)
+  if not a.from then return end
+  a.fade = a.fade + dt / a.fadeT
+  if a.fade >= 1 then a.from = nil return end
+  local t = a.fade * a.fade * (3 - 2 * a.fade)
+  for i, m in ipairs(PED.read(a)) do
+    local f = a.from[i]
+    PED.put(a.raw[i], M3.mix(f, m, t), f[10] + (m[10] - f[10]) * t, f[11] + (m[11] - f[11]) * t, f[12] + (m[12] - f[12]) * t)
+  end
+end
+
+-- between lying and crouching nothing may go through the ground: the body is lifted as far as needed
+PED.LOW = { [24] = 0.06, [25] = 0.08, [27] = 0.06, [28] = 0.08, [15] = 0.05, [21] = 0.05, [10] = 0.10 }
+function PED.lift(a)
+  local W, X, F = {}, {}, PED.frame(a)
+  local L, low = PED.read(a), 0
+  for i, n in ipairs(PED.NODES) do
+    local l = L[i]
+    local P, p = W[n[2]] or F, X[n[2]]
+    local x, y, z = M3.v(l[10], l[11], l[12], P)
+    if p then x, y, z = x + p[1], y + p[2], z + p[3] end
+    W[i], X[i] = M3.mul(l, P), { x, y, z }
+    if PED.LOW[i] then low = math.max(low, PED.LOW[i] - y) end
+  end
+  if low > 0 then local o = a.raw[2].row4 o.y = o.y + low / a.size end
+end
+
+function PED.say(text)
+  if PED.said[text] then return end
+  PED.said[text] = true
+  ac.log('MkElite crowd: ' .. text)
+end
+
+-- ---- the thrown body
+function PED.knock(a, vx, vz, thrown)                -- thrown: the car isn't there to do it (hit seen by another player's game)
+  if a.state == 'down' or not PED.bones(a) then return false end
+  if PED.awake >= PED.MAX_AWAKE then return false end
+  local L, W, X = PED.read(a), {}, {}
+  local F = PED.frame(a)
+  for i, n in ipairs(PED.NODES) do                   -- where every joint is in the world
+    local l = L[i]
+    local PR, px, py, pz = F, a.x, a.y, a.z
+    if n[2] > 0 then PR = W[n[2]] local p = X[n[2]] px, py, pz = p[1], p[2], p[3] end
+    local x, y, z = M3.v(l[10], l[11], l[12], PR)
+    W[i], X[i] = M3.mul(l, PR), { px + x, py + y, pz + z }
+  end
+  local B = { L = L, W = W, p = {}, rest = {}, apart = {}, D = {}, dir = {}, t = 0, still = 0, left = 0, ground = a.y }
+  local seed = (a.id * 0.618) % 1
+  for i, d in ipairs(PED.PTS) do
+    local x, y, z = X[d[1]][1], X[d[1]][2], X[d[1]][3]
+    if i == 1 then                                   -- the middle of the head, not the joint below it
+      local ux, uy, uz = M3.unit(x - X[8][1], y - X[8][2], z - X[8][3])
+      x, y, z = x + ux * 0.09, y + uy * 0.09, z + uz * 0.09
+    end
+    local ux, uy, uz = a.fx * (a.v or 0), 0, a.fz * (a.v or 0)
+    if thrown then
+      local h = U.clamp((y - a.y) / 1.7, 0, 1)       -- legs are taken along first, the head last
+      local k = 1.0 - 0.55 * h
+      ux, uz = vx * k + (seed - 0.5) * vz * 0.12, vz * k - (seed - 0.5) * vx * 0.12
+      uy = math.sqrt(vx * vx + vz * vz) * (0.10 + 0.12 * seed)
+    end
+    B.p[i] = { x, y, z, x - ux * PED.STEP, y - uy * PED.STEP, z - uz * PED.STEP, d[2], d[3] }
+  end
+  local function len(i, j) local p, q = B.p[i], B.p[j] return math.sqrt((p[1] - q[1]) ^ 2 + (p[2] - q[2]) ^ 2 + (p[3] - q[3]) ^ 2) end
+  for k = 1, #PED.STICKS, 2 do B.rest[k] = len(PED.STICKS[k], PED.STICKS[k + 1]) end
+  for k = 1, #PED.APART, 3 do
+    local m = PED.APART[k + 2]
+    B.apart[k] = m < 0 and -m * len(PED.APART[k], PED.APART[k + 1]) or math.min(m, len(PED.APART[k], PED.APART[k + 1]))
+  end
+  local P0, C0 = PED.trunk(B)
+  B.P0, B.C0 = M3.t(P0), M3.t(C0)
+  local mx, my, mz = (B.p[9][1] + B.p[10][1]) / 2, (B.p[9][2] + B.p[10][2]) / 2, (B.p[9][3] + B.p[10][3]) / 2
+  B.off = { M3.v(X[2][1] - mx, X[2][2] - my, X[2][3] - mz, B.P0) }   -- pelvis joint seen from the middle of the hips
+  local I = { 1, 0, 0, 0, 1, 0, 0, 0, 1 }
+  B.D = { P = I, C = I }
+  for _, l in ipairs(PED.LIMBS) do
+    B.D[l[1]] = I
+    local p, q = B.p[l[3]], B.p[l[4]]
+    B.dir[l[1]] = { M3.unit(q[1] - p[1], q[2] - p[2], q[3] - p[3]) }
+  end
+  a.body, a.state, a.from, a.clip, a.lie = B, 'down', nil, nil, 4 + 4 * seed
+  PED.awake = PED.awake + 1
+  PED.hits = PED.hits + 1
+  return true
+end
+
+function PED.trunk(B)                                -- axes of the hips and of the chest
+  local p = B.p
+  local n, sl, sr, hl, hr = p[2], p[3], p[4], p[9], p[10]
+  local ux, uy, uz = n[1] - (hl[1] + hr[1]) / 2, n[2] - (hl[2] + hr[2]) / 2, n[3] - (hl[3] + hr[3]) / 2
+  return M3.axes(hl[1] - hr[1], hl[2] - hr[2], hl[3] - hr[3], ux, uy, uz), M3.axes(sl[1] - sr[1], sl[2] - sr[2], sl[3] - sr[3], ux, uy, uz)
+end
+
+-- a point inside a car is pushed out through the side it came in by, and takes over the car's speed there
+function PED.touchCar(p, c, back)
+  local r = p[8]
+  local cx, cy, cz = c.x - c.vx * back, c.y - c.vy * back, c.z - c.vz * back
+  local x, y, z = p[1] - cx, p[2] - cy, p[3] - cz
+  local s, f = x * c.sx + y * c.sy + z * c.sz, x * c.lx + y * c.ly + z * c.lz
+  if math.abs(s) > c.hw + r or math.abs(f) > c.hl + r then return end
+  local h = x * c.ux + y * c.uy + z * c.uz
+  -- outline from the side: nose and bonnet, windscreen, roof, tail; the wheels lift the floor off the road
+  local k = f / c.hl
+  local top = c.h * (k > 0.92 and 0.50 or k > 0.35 and 0.50 + (0.92 - k) * 0.28 or k > 0.02 and 0.66 + (0.35 - k) * 1.03 or k > -0.55 and 1 or 1 + (k + 0.55) * 0.6)
+  if h > top + r or h < 0.10 - r then return end
+  -- where it was a moment ago, seen from the car
+  local ox, oy, oz = p[4] - cx + c.vx * PED.STEP, p[5] - cy + c.vy * PED.STEP, p[6] - cz + c.vz * PED.STEP
+  local os, of = ox * c.sx + oy * c.sy + oz * c.sz, ox * c.lx + oy * c.ly + oz * c.lz
+  local oh = ox * c.ux + oy * c.uy + oz * c.uz
+  local nx, ny, nz, depth
+  if of >= c.hl and h < top then nx, ny, nz, depth = c.lx, c.ly, c.lz, c.hl + r - f
+  elseif of <= -c.hl and h < top then nx, ny, nz, depth = -c.lx, -c.ly, -c.lz, c.hl + r + f
+  elseif math.abs(os) >= c.hw then
+    local d = os > 0 and 1 or -1
+    nx, ny, nz, depth = c.sx * d, c.sy * d, c.sz * d, c.hw + r - s * d
+  else                                               -- the shortest way out; the slope of bonnet and windscreen throws up and forward
+    local up, side, front = top + r - h, c.hw + r - math.abs(s), c.hl + r - f
+    if up <= side and up <= front * 1.5 or oh >= top - 0.05 then
+      local lean = k > 0.35 and 0.14 or k > 0.02 and 0.55 or 0
+      nx, ny, nz = M3.unit(c.ux + c.lx * lean, c.uy + c.ly * lean, c.uz + c.lz * lean)
+      depth = up / math.sqrt(1 + lean * lean)
+    elseif front <= side then nx, ny, nz, depth = c.lx, c.ly, c.lz, front
+    else
+      local d = s > 0 and 1 or -1
+      nx, ny, nz, depth = c.sx * d, c.sy * d, c.sz * d, side
+    end
+  end
+  if depth <= 0 then return end
+  local S = PED.STEP
+  local vx, vy, vz = (p[1] - p[4]) / S - c.vx, (p[2] - p[5]) / S - c.vy, (p[3] - p[6]) / S - c.vz
+  local vn = vx * nx + vy * ny + vz * nz
+  p[1], p[2], p[3] = p[1] + nx * depth, p[2] + ny * depth, p[3] + nz * depth
+  if vn < 0 then                                     -- a body hardly bounces; paint is slippery
+    local tx, ty, tz = vx - vn * nx, vy - vn * ny, vz - vn * nz
+    local k2 = 0.985
+    vx, vy, vz = tx * k2 - vn * nx * 0.12, ty * k2 - vn * ny * 0.12, tz * k2 - vn * nz * 0.12
+  end
+  vx, vy, vz = vx + c.vx, vy + c.vy, vz + c.vz
+  p[4], p[5], p[6] = p[1] - vx * S, p[2] - vy * S, p[3] - vz * S
+  return true
+end
+
+function PED.simulate(a, dt)
+  local B = a.body
+  local p, S = B.p, PED.STEP
+  local mx, my, mz = (p[9][1] + p[10][1]) / 2, (p[9][2] + p[10][2]) / 2, (p[9][3] + p[10][3]) / 2
+  -- the road under the body, and walls in its way
+  if not B.asked or (mx - B.asked[1]) ^ 2 + (mz - B.asked[2]) ^ 2 > 0.3 then
+    B.ground = PED.floor(mx, my, mz) or B.ground
+    B.asked = { mx, mz }
+  end
+  local vx, vz = (p[2][1] - p[2][4]) / S, (p[2][3] - p[2][6]) / S
+  local v = math.sqrt(vx * vx + vz * vz)
+  if v > 2 then
+    local ok, d = pcall(physics.raycastTrack, vec3(mx, my + 0.15, mz), vec3(vx / v, 0, vz / v), v * dt + 0.7, PED.hit, PED.normal)
+    if ok and d and d >= 0 and math.abs(PED.normal.y) < 0.5 then
+      local n, h = PED.normal, PED.hit
+      local s = n.x * vx + n.z * vz > 0 and -1 or 1
+      local l = math.max(math.sqrt(n.x * n.x + n.z * n.z), 1e-6) * s
+      B.wall = { h.x, h.z, n.x / l, n.z / l }
+    end
+  end
+  B.left = math.min(B.left + dt, 0.06)
+  local cars = {}
+  for _, c in ipairs(PED.cars) do
+    if (c.x - mx) ^ 2 + (c.z - mz) ^ 2 < (c.hl + 2 + c.v * 0.06) ^ 2 and math.abs(c.y - my) < 3 then cars[#cars + 1] = c end
+  end
+  local mu, touched, G = 0.62, false, B.ground
+  while B.left >= S do
+    B.left = B.left - S
+    for i = 1, 14 do
+      local q = p[i]
+      local x, y, z = q[1] - q[4], q[2] - q[5], q[3] - q[6]
+      local l = math.sqrt(x * x + y * y + z * z)
+      local k = l > 45 * S and 45 * S / l or 0.9992
+      q[4], q[5], q[6] = q[1], q[2], q[3]
+      q[1], q[2], q[3] = q[1] + x * k, q[2] + y * k - 9.81 * S * S, q[3] + z * k
+    end
+    for _, c in ipairs(cars) do
+      for i = 1, 14 do if PED.touchCar(p[i], c, B.left) then touched = true end end
+    end
+    for _ = 1, 5 do
+      for k = 1, #PED.STICKS, 2 do
+        local q, r = p[PED.STICKS[k]], p[PED.STICKS[k + 1]]
+        local x, y, z = r[1] - q[1], r[2] - q[2], r[3] - q[3]
+        local l = math.sqrt(x * x + y * y + z * z) + 1e-9
+        local e = (l - B.rest[k]) / l / (q[7] + r[7])
+        local m, n = e * q[7], e * r[7]
+        q[1], q[2], q[3], r[1], r[2], r[3] = q[1] + x * m, q[2] + y * m, q[3] + z * m, r[1] - x * n, r[2] - y * n, r[3] - z * n
+      end
+      for k = 1, #PED.APART, 3 do
+        local q, r = p[PED.APART[k]], p[PED.APART[k + 1]]
+        local x, y, z = r[1] - q[1], r[2] - q[2], r[3] - q[3]
+        local l = x * x + y * y + z * z
+        if l < B.apart[k] * B.apart[k] then
+          l = math.sqrt(l) + 1e-9
+          local e = 0.5 * (l - B.apart[k]) / l / (q[7] + r[7])
+          local m, n = e * q[7], e * r[7]
+          q[1], q[2], q[3], r[1], r[2], r[3] = q[1] + x * m, q[2] + y * m, q[3] + z * m, r[1] - x * n, r[2] - y * n, r[3] - z * n
+        end
+      end
+      -- knees bend one way only, thighs and arms don't go far behind the back
+      local P, C = PED.trunk(B)
+      for s = 0, 1 do
+        local h, n, f = p[9 + s], p[11 + s], p[13 + s]
+        local d = (n[1] - (h[1] + f[1]) / 2) * P[7] + (n[2] - (h[2] + f[2]) / 2) * P[8] + (n[3] - (h[3] + f[3]) / 2) * P[9]
+        if d < 0.012 then
+          d = (0.012 - d) * 0.35
+          n[1], n[2], n[3] = n[1] + P[7] * d, n[2] + P[8] * d, n[3] + P[9] * d
+          d = d * 0.7
+          h[1], h[2], h[3], f[1], f[2], f[3] = h[1] - P[7] * d * 0.5, h[2] - P[8] * d * 0.5, h[3] - P[9] * d * 0.5, f[1] - P[7] * d, f[2] - P[8] * d, f[3] - P[9] * d
+        end
+        for w = 1, 2 do
+          local o, q, A, lim = h, n, P, -0.12
+          if w == 2 then o, q, A, lim = p[3 + s], p[5 + s], C, -0.17 end
+          d = (q[1] - o[1]) * A[7] + (q[2] - o[2]) * A[8] + (q[3] - o[3]) * A[9]
+          if d < lim then
+            d = (lim - d) * 0.3
+            q[1], q[2], q[3] = q[1] + A[7] * d, q[2] + A[8] * d, q[3] + A[9] * d
+          end
+        end
+      end
+      for i = 1, 14 do
+        local q = p[i]
+        local d = G + q[8] - q[2]
+        if d > 0 then
+          q[2] = q[2] + d
+          local x, z = q[1] - q[4], q[3] - q[6]
+          local l = math.sqrt(x * x + z * z)
+          local k = l > 1e-9 and math.min(1, mu * d / l) or 1
+          q[1], q[3] = q[1] - x * k, q[3] - z * k
+        end
+        local w = B.wall
+        if w then
+          d = (q[1] - w[1]) * w[3] + (q[3] - w[2]) * w[4] - q[8]
+          if d < 0 and d > -1.2 then q[1], q[3] = q[1] - w[3] * d, q[3] - w[4] * d end
+        end
+      end
+    end
+    -- muscles and clothes: parts of one body don't rattle against each other for long
+    local ax, ay, az, m = 0, 0, 0, 0
+    for i = 1, 14 do local q = p[i] local w = 1 / q[7] ax, ay, az, m = ax + (q[1] - q[4]) * w, ay + (q[2] - q[5]) * w, az + (q[3] - q[6]) * w, m + w end
+    ax, ay, az = ax / m, ay / m, az / m
+    local k = my - G < 0.35 and 0.022 or 0.004
+    for i = 1, 14 do
+      local q = p[i]
+      q[4], q[5], q[6] = q[4] + (q[1] - q[4] - ax) * k, q[5] + (q[2] - q[5] - ay) * k, q[6] + (q[3] - q[6] - az) * k
+    end
+  end
+  B.t = B.t + dt
+  local fast = 0
+  for i = 1, 14 do
+    local q = p[i]
+    fast = math.max(fast, (q[1] - q[4]) ^ 2 + (q[2] - q[5]) ^ 2 + (q[3] - q[6]) ^ 2)
+  end
+  if touched or math.sqrt(fast) / S > 0.35 then B.still = 0 else B.still = B.still + dt end
+  if B.wall and (mx - B.wall[1]) ^ 2 + (mz - B.wall[2]) ^ 2 > 16 then B.wall = nil end
+end
+
+-- turns the mass points back into joint angles
+function PED.shape(a)
+  local B = a.body
+  local p, D, Dn = B.p, B.D, {}
+  local P, C = PED.trunk(B)
+  Dn.P, Dn.C = M3.mul(B.P0, P), M3.mul(B.C0, C)
+  Dn.S1, Dn.S2 = M3.mix(Dn.P, Dn.C, 0.33), M3.mix(Dn.P, Dn.C, 0.67)
+  for _, l in ipairs(PED.LIMBS) do
+    local q, r = p[l[3]], p[l[4]]
+    local x, y, z = M3.unit(r[1] - q[1], r[2] - q[2], r[3] - q[3])
+    -- moves along with the part it hangs on, then turns the shortest way: no sudden flips
+    local along = M3.mul(M3.t(D[l[2]]), Dn[l[2]])
+    local o = B.dir[l[1]]
+    local ox, oy, oz = M3.v(o[1], o[2], o[3], along)
+    Dn[l[1]] = M3.mul(M3.mul(D[l[1]], along), M3.arc(ox, oy, oz, x, y, z))
+    B.dir[l[1]] = { x, y, z }
+  end
+  B.D = Dn
+  local mx, my, mz = (p[9][1] + p[10][1]) / 2, (p[9][2] + p[10][2]) / 2, (p[9][3] + p[10][3]) / 2
+  local ox, oy, oz = M3.v(B.off[1], B.off[2], B.off[3], P)
+  a.x, a.y, a.z = mx + ox, B.ground, mz + oz
+  local py = my + oy
+  PED.setFrame(a)
+  local L, W, F = B.L, {}, PED.frame(a)
+  for i, n in ipairs(PED.NODES) do
+    if i == 1 then
+      W[1] = M3.mul(L[1], F)                         -- stays as it was at the hit
+      PED.put(a.raw[1], L[1], L[1][10], L[1][11], L[1][12])
+      B.base = { M3.v(L[1][10], L[1][11], L[1][12], F) }
+    else
+      W[i] = M3.mul(B.W[i], Dn[n[3]])
+      local I = M3.inv(W[n[2]])
+      local r = M3.mul(W[i], I)
+      if i == 2 then PED.put(a.raw[2], r, M3.v(-B.base[1], py - a.y - B.base[2], -B.base[3], I))
+      else PED.put(a.raw[i], r, L[i][10], L[i][11], L[i][12]) end
+    end
+  end
+end
+
+function PED.floor(x, y, z)
+  local ok, d = pcall(physics.raycastTrack, vec3(x, y + 0.8, z), vec3(0, -1, 0), 25, PED.hit)
+  if ok and d and d >= 0 then return PED.hit.y end
+end
+
+-- lying -> crouching -> standing
+function PED.getUp(a)
+  local B = a.body
+  local P = PED.trunk(B)
+  local dx, dz = P[4], P[6]                          -- from the hips to the head
+  if P[8] > 0 then dx, dz = -dx, -dz end             -- on the back: sits up, facing the feet
+  local l = math.sqrt(dx * dx + dz * dz)
+  if l < 0.05 then dx, dz, l = a.fx, a.fz, 1 end
+  local fx, fz = dx / l, dz / l
+  -- the pose on the ground, seen from the new direction
+  local L = PED.read(a)
+  local F0, y0 = PED.frame(a), a.y
+  local base = M3.mul(L[1], F0)
+  local bx, by, bz = M3.v(L[1][10], L[1][11], L[1][12], F0)
+  local px, py, pz = M3.v(L[2][10], L[2][11], L[2][12], base)
+  local W2 = M3.mul(L[2], base)
+  a.fx, a.fz, a.v = fx, fz, 0
+  local I = M3.inv(PED.frame(a))
+  local x, y, z = M3.v(px + bx, py + by, pz + bz, I)
+  local r = M3.mul(W2, I)
+  L[1] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 }
+  L[2] = { r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], x, y, z }
+  a.from, a.fade, a.fadeT = L, 0, 1.5
+  a.state, a.clip, a.clipT, a.body = 'up', 'up', 0, nil
+end
+
+-- ---- who is in the way
+function PED.scan()
+  local L, n = {}, 0
+  for i = 0, U.carCount() - 1 do
+    local c = ac.getCar(i)
+    if c and c.isConnected and c.isActive ~= false then
+      local p, l, s, u, v = c.position, c.look, c.side, c.up, c.velocity
+      local kmh = c.speedKmh or 0
+      local vx, vy, vz = l.x * kmh / 3.6, 0, l.z * kmh / 3.6
+      if v then vx, vy, vz = v.x, v.y, v.z end
+      local size, mid = c.aabbSize, c.aabbCenter
+      local w, h, len = 1.85, 1.3, 4.5
+      if size and size.x > 1 and size.x < 3.5 and size.z > 2 and size.z < 14 then w, h, len = math.min(size.x, 2.6), U.clamp(size.y, 0.9, 4), size.z end
+      local o = mid and math.abs(mid.z) < 2 and mid.z or 0
+      local speed = math.sqrt(vx * vx + vz * vz)
+      local e = { car = c, sid = c.sessionID, x = p.x + l.x * o, y = p.y, z = p.z + l.z * o, vx = vx, vy = vy, vz = vz, v = speed,
+        lx = l.x, ly = l.y, lz = l.z, sx = s and s.x or l.z, sy = s and s.y or 0, sz = s and s.z or -l.x, ux = u and u.x or 0, uy = u and u.y or 1, uz = u and u.z or 0,
+        hw = w / 2, hl = len / 2, h = h }
+      -- direction it goes in: a drifting car doesn't go where it points
+      e.dx, e.dz = l.x, l.z
+      if speed > 1.5 then e.dx, e.dz = vx / speed, vz / speed end
+      local k = math.sqrt(e.dx * e.dx + e.dz * e.dz)
+      e.dx, e.dz = e.dx / k, e.dz / k
+      local turn = math.abs(e.dx * e.lz - e.dz * e.lx)
+      e.wide, e.long = e.hw * (1 - turn) + e.hl * turn, e.hl * (1 - turn) + e.hw * turn
+      -- hits by a player who runs this script are reported by his own game, which knows best where he is
+      e.mine = i == 0
+      e.told = i > 0 and R.seen[c.sessionID] ~= nil and R.clock - R.seen[c.sessionID] < HELLO_LOST_S
+      n = n + 1
+      L[n] = e
+    end
+  end
+  PED.cars = L
+end
+-- how far ahead of its middle and to the side of its course somebody is
+function PED.seen(c, x, z)
+  local dx, dz = x - c.x, z - c.z
+  return dx * c.dx + dz * c.dz, dx * c.dz - dz * c.dx
+end
+
+function PED.person(b, i)                            -- a person of a standing block: place, direction, size
+  b.per = b.per or {}
+  local s = b.per[i]
+  if not s then
+    local raw = b.root:findNodes(b.v .. i .. '_P'):getTransformationRaw()
+    local r, o = raw.row3, raw.row4
+    local size = math.sqrt(r.x * r.x + r.z * r.z)
+    s = { raw = raw, size = size, x = b.pos.x + o.x * b.sx + o.z * b.lx, z = b.pos.z + o.x * b.sz + o.z * b.lz, y = b.pos.y + o.y,
+      fx = (r.x * b.sx + r.z * b.lx) / size, fz = (r.x * b.sz + r.z * b.lz) / size, off = false }
+    for _, g in ipairs(b.gone) do if g == i then s.off = true end end
+    b.per[i] = s
+  end
+  return s
+end
+
+function PED.wake(id)                                -- somebody stops following the standard programme
+  local a = PED.by[id]
+  if a then return a end
+  if #PED.list >= PED.MAX_ACTORS then return nil end
+  if id >= 20000 then
+    local q = WK.list[id - 20000]
+    local w = q and WK.pool[q.m] and WK.pool[q.m][q.n]
+    if not (w and w.root and q.home) then return nil end
+    local h = q.home
+    a = { q = q, w = w, model = w.model, pre = 'w' .. (q.m - 1) .. '_', size = 1, x = h.x + (q.offX or 0), y = h.y, z = h.z + (q.offZ or 0), fx = h.fx, fz = h.fz,
+      v = h.v or 1.3, home = h, data = PED.WRUNS[q.m], file = 'walker_' .. q.m .. '_', side = q }
+    q.act, q.offX, q.offZ = a, nil, nil
+  else
+    local b, i = CW.blocks[math.floor(id / 12) + 1], id % 12
+    if not (b and b.root) then return nil end
+    local h = PED.person(b, i)
+    if h.off then return nil end
+    a = { b = b, i = i, model = b.model, pre = b.v .. i .. '_', size = h.size, x = h.x, y = h.y, z = h.z, fx = h.fx, fz = h.fz, v = 0, home = h, place = h.raw,
+      data = PED.RUNS[b.v][i], file = 'crowd_' .. b.v .. i .. '_' }
+    b.acts = (b.acts or 0) + 1
+  end
+  a.id, a.state, a.born = id, 'move', PED.t
+  local r = (id * 0.7548 + PED.t * 0.37) % 1         -- some are quick, some freeze for a moment
+  a.late = 0.15 + 0.45 * r + (r > 0.88 and 0.7 or 0)
+  a.top = U.clamp(a.data.speed, 3.3, 5.2)
+  PED.list[#PED.list + 1], PED.by[id] = a, a
+  return a
+end
+
+function PED.sleep(a)
+  PED.by[a.id] = nil
+  for i, o in ipairs(PED.list) do if o == a then table.remove(PED.list, i) break end end
+  if a.body and a.body.awake ~= false then PED.awake = PED.awake - 1 end
+  if a.q then
+    a.q.act = nil
+    a.q.offX, a.q.offZ = a.x - a.home.x, a.z - a.home.z
+    a.w.shown = nil
+  else
+    local h = a.home
+    a.x, a.y, a.z, a.fx, a.fz = h.x, h.y, h.z, h.fx, h.fz
+    PED.setFrame(a)
+    a.b.acts = a.b.acts - 1
+    if a.b.acts == 0 and a.b.big then PED.bigger(a.b, false) end
+  end
+end
+
+-- a block is only drawn while the 5 m around it are in view: with somebody thrown far off it moves to a node with more room
+function PED.bigger(b, on)
+  pcall(function ()
+    if on and not b.big then
+      local n = ac.findNodes('carsRoot:yes'):createBoundingSphereNode('mkelite_crowd_far', 70)
+      n:setPosition(b.pos)
+      n:setOrientation(vec3(b.lx, 0, b.lz), vec3(0, 1, 0))
+      n:setVisible((b.shown or 1) < 4)
+      b.model:setParent(n)
+      b.big = n
+    elseif not on and b.big then
+      b.model:setParent(b.root)
+      b.big:dispose()
+      b.big = nil
+    end
+  end)
+end
+
+-- Everybody is asked where they want to be: at home, or beside the course of a car. In a dense crowd all of them
+-- move over a little, in the same order, so nobody has to run through anybody else.
+function PED.wish(a)
+  local h = a.home
+  local x, z, scared = h.x, h.z, false
+  for _, c in ipairs(PED.cars) do
+    local ahead, side = PED.seen(c, h.x, h.z)
+    local crowd = a.b ~= nil
+    local reach = c.long + (c.v > 1.5 and math.max(1.2, c.v * (crowd and 1.4 or 2.2)) or 1.3)
+    local hot = not crowd or (c.hot and c.hot > PED.t and ahead > c.hotFrom - 2 and ahead < c.hotTo + 2)
+    if hot and ahead > -c.long - 0.8 and ahead < reach then
+      local need = c.wide + (crowd and 0.6 or 0.75) + math.min(c.v, 20) * 0.02
+      local o = math.abs(side)
+      local L = crowd and need + 2.6 or need
+      if o < L then
+        a.go = a.go or {}
+        local g = a.go[c.sid]                        -- keeps to the side it chose
+        if not g or PED.t - g.t > 2 then
+          local s = side < 0 and -1 or 1
+          if o < 0.35 then                           -- right in front of it: away from the road or simply on
+            local mx = crowd and -(h.fx * c.dz - h.fz * c.dx) or (a.x - c.x) * c.dz - (a.z - c.z) * c.dx
+            if math.abs(mx) > 0.1 then s = mx < 0 and -1 or 1 end
+          end
+          g = { s = s }
+          a.go[c.sid] = g
+        end
+        g.t = PED.t
+        local to = crowd and need + o * (1 - need / L) or need + 0.15
+        if side * g.s < 0 then to = need + 0.15 end
+        x, z = x + c.dz * (g.s * to - side), z - c.dx * (g.s * to - side)
+        scared = true
+        if c.v > 4 then a.run = PED.t + 0.5 end
+      end
+    end
+  end
+  return x, z, scared
+end
+
+function PED.watch()
+  -- walkers
+  for i, q in ipairs(WK.list) do
+    local h = q.home
+    if h and not q.act then
+      for _, c in ipairs(PED.cars) do
+        local ahead, side = PED.seen(c, h.x, h.z)
+        if math.abs(side) < c.wide + 0.75 + math.min(c.v, 20) * 0.02 and ahead > -c.long - 0.6 and ahead < c.long + (c.v > 1.5 and math.max(1.2, c.v * 2.2) or 1.3) and math.abs(c.y - h.y) < 2.5 then
+          PED.wake(20000 + i)
+          break
+        end
+      end
+    end
+  end
+  -- standing crowd: only when a car really comes into it, not when it goes past
+  for _, c in ipairs(PED.cars) do
+    local reach = c.long + (c.v > 1.5 and math.max(0.8, c.v * 1.4) or 0.3)
+    local old = PED.heat[c.sid]
+    local from, to = 1e9, -1e9
+    local near = {}
+    for k, b in ipairs(CW.blocks) do
+      if b.root and (b.shown or 4) < 4 and math.abs(b.pos.y - c.y) < 3 then
+        local ahead, side = PED.seen(c, b.pos.x, b.pos.z)
+        if ahead > -c.long - 3 and ahead < reach + 3 and math.abs(side) < c.wide + 6 then
+          near[#near + 1] = k
+          for i = 0, 11 do
+            local h = PED.person(b, i)
+            if not h.off then
+              local f, s = PED.seen(c, h.x, h.z)
+              if f > -c.long - 0.3 and f < reach and math.abs(s) < c.wide + 0.3 then from, to = math.min(from, f), math.max(to, f) end
+            end
+          end
+        end
+      end
+    end
+    if to > -1e8 then old = { t = PED.t + 0.35, from = from, to = to } PED.heat[c.sid] = old end
+    if old and old.t > PED.t then
+      c.hot, c.hotFrom, c.hotTo = old.t, old.from, old.to
+      local L = c.wide + 3.2 + math.min(c.v, 20) * 0.02
+      local who = {}
+      for _, k in ipairs(near) do
+        for i = 0, 11 do
+          local h = PED.person(CW.blocks[k], i)
+          local id = (k - 1) * 12 + i
+          if not h.off and not PED.by[id] then
+            local f, s = PED.seen(c, h.x, h.z)
+            if f > c.hotFrom - 2 and f < c.hotTo + 2 and math.abs(s) < L then who[#who + 1] = { id, math.abs(s) + math.max(f, 0) * 0.1 } end
+          end
+        end
+      end
+      table.sort(who, function (p, q) return p[2] < q[2] end)
+      for n = 1, math.min(#who, 12) do PED.wake(who[n][1]) end    -- a dozen per frame, the closest first
+    end
+  end
+end
+
+-- does a car touch somebody right now?
+function PED.collide(dt)
+  for _, c in ipairs(PED.cars) do
+    if c.v * 3.6 > PED.HIT_KMH and not c.told then
+      local function test(id, x, y, z)
+        local dx, dz = x - c.x, z - c.z
+        local f, s = dx * c.lx + dz * c.lz, dx * c.sx + dz * c.sz
+        local m = c.v * dt * 1.2
+        local vf, vs = c.vx * c.lx + c.vz * c.lz, c.vx * c.sx + c.vz * c.sz
+        if f < c.hl + 0.16 + math.max(vf, 0) * dt * 1.2 and f > -c.hl - 0.16 + math.min(vf, 0) * dt * 1.2
+          and s < c.hw + 0.16 + math.max(vs, 0) * dt * 1.2 and s > -c.hw - 0.16 + math.min(vs, 0) * dt * 1.2 and math.abs(c.y - y) < 1.6 then
+          local a = PED.wake(id)
+          if a and a.state ~= 'down' and PED.knock(a, c.vx, c.vz, false) and c.mine then
+            PED.tell[#PED.tell + 1] = { id, c.vx, c.vz }
+          end
+        end
+        return m
+      end
+      local R2 = (c.hl + 2.5) ^ 2
+      for i, q in ipairs(WK.list) do
+        local h = q.act or q.home
+        if h and (h.x - c.x) ^ 2 + (h.z - c.z) ^ 2 < R2 then test(20000 + i, h.x, h.y, h.z) end
+      end
+      for k, b in ipairs(CW.blocks) do
+        if b.root and (b.shown or 4) < 4 and (b.pos.x - c.x) ^ 2 + (b.pos.z - c.z) ^ 2 < (c.hl + 4) ^ 2 then
+          for i = 0, 11 do
+            local id = (k - 1) * 12 + i
+            local h = PED.person(b, i)
+            if not h.off and not PED.by[id] then test(id, h.x, h.y, h.z) end
+          end
+        end
+      end
+      for _, a in ipairs(PED.list) do
+        if a.b and a.state ~= 'down' and (a.x - c.x) ^ 2 + (a.z - c.z) ^ 2 < R2 then test(a.id, a.x, a.y, a.z) end
+      end
+    end
+  end
+end
+
+-- hits go out in groups of six, and only while no race message is waiting
+function PED.report()
+  if #PED.tell == 0 or #OUT.list > 0 or PED.t - (PED.told or -1) < 0.3 then return end
+  PED.told = PED.t
+  local ids, vx, vz = {}, 0, 0
+  while #PED.tell > 0 and #ids < 6 do
+    local e = table.remove(PED.tell, 1)
+    ids[#ids + 1], vx, vz = e[1], vx + e[2], vz + e[3]
+  end
+  local n = #ids
+  local function two(i) return (ids[i] or 0) + (ids[i + 1] or 0) * 32768 end
+  OUT.post({ kind = K_HIT, flags = n, offer = two(1), a = two(3), b = two(5), t = U.now(), rt = vx / n, et = vz / n }, 1, 0.7)
+end
+function PED.onHit(from, m)
+  if from == U.mySid() or not PED.on() or CFG.CROWD_REACT < 2 or math.abs(U.now() - m.t) > 4000 then return end
+  if m.t == PED.lastHit[from] then return end        -- the same message again
+  PED.lastHit[from] = m.t
+  local ids = {}
+  for _, w in ipairs({ m.offer, m.a, m.b }) do ids[#ids + 1] = w % 32768 ids[#ids + 1] = math.floor(w / 32768) end
+  local v = math.sqrt(m.rt * m.rt + m.et * m.et)
+  local k = v > 70 and 70 / v or 1
+  for i = 1, math.min(m.flags, 6) do
+    local a = PED.wake(ids[i])
+    if a then PED.knock(a, m.rt * k, m.et * k, true) end
+  end
+end
+
+function PED.on() return CFG.CROWD_REACT > 0 and PED.folder ~= nil and not PED.broken end
+
+function PED.play(a, clip, pos)                      -- run, up: from the extra download; walk of a walker: his own
+  if a.clip ~= clip then
+    if a.clip ~= nil or clip ~= 'stand' then PED.fadeFrom(a, 0.22) end
+    a.clip = clip
+  end
+  if clip == 'stand' then
+    if a.q then a.model:setAnimation(a.w.stop, 0.12 + 0.70 * (0.5 - 0.5 * math.cos(PED.t * 0.35 + a.id)), true) end
+  elseif clip == 'walk' and a.q then a.model:setAnimation(a.w.walk, pos, true)
+  else a.model:setAnimation(PED.folder .. '/' .. a.file .. clip .. '.ksanim', pos, true) end
+  if a.q then a.model:setAnimation(a.w.lookFile, 0.5, true) end
+end
+
+function PED.move(a, dt)
+  local h = a.home
+  local tx, tz, scared = PED.wish(a)
+  if scared then a.calm = PED.t + 1.0 + (a.id * 0.33 % 1) * 1.6
+  elseif PED.t < (a.calm or 0) then tx, tz = a.tx or a.x, a.tz or a.z end      -- waits a moment before walking back
+  local waiting = PED.t - a.born < a.late and scared
+  a.tx, a.tz = tx, tz
+  local dx, dz = tx - a.x, tz - a.z
+  local d = math.sqrt(dx * dx + dz * dz)
+  local back = not scared and PED.t >= (a.calm or 0)
+  local want
+  if PED.t < (a.run or 0) then want = math.min(a.top, d * 5)
+  elseif back and a.q then want = d > 1.2 and 1.35 + math.min(d * 0.4, 2.2) or (h.v or 1.3) + d * 0.6    -- catches up with his place in the line
+  else want = math.min(scared and 2.6 or 1.4, d * 3) end
+  if waiting then
+    want = a.q and a.v or 0                          -- hasn't noticed yet: goes on as before
+    if a.q then dx, dz, d = h.fx, h.fz, 1 end
+  end
+  if d < 0.06 and not (back and a.q) then want = 0 end
+  a.v = a.v + U.clamp(want - a.v, -12 * dt, 8 * dt)
+  if d > 1e-4 and a.v > 0 then
+    local s = waiting and a.v * dt or math.min(a.v * dt, d)
+    a.x, a.z = a.x + dx / d * s, a.z + dz / d * s
+    a.walked = (a.walked or 0) + s
+  end
+  -- turns towards where it goes, standing: back to the road, or to the car that scared it
+  local fx, fz = h.fx, h.fz
+  if a.v > 0.3 and d > 0.03 then fx, fz = dx / d, dz / d end
+  local turn = math.atan2(fx * a.fz - fz * a.fx, fx * a.fx + fz * a.fz)
+  local s = U.clamp(turn, -(a.v > 2 and 11 or 5) * dt, (a.v > 2 and 11 or 5) * dt)
+  local c, n = math.cos(s), math.sin(s)
+  a.fx, a.fz = a.fx * c + a.fz * n, a.fz * c - a.fx * n
+  -- height of the ground while moving
+  if a.v > 0.2 and (PED.frameNo + a.id) % 6 == 0 then a.gy = PED.floor(a.x, a.y, a.z) or a.gy end
+  local ty = d < 0.5 and back and h.y or a.gy
+  if ty then a.y = a.y + (ty - a.y) * math.min(1, dt * 8) end
+
+  if back and (a.q and d < 0.3 and math.abs(turn) < 0.5 or a.b and d < 0.06 and math.abs(turn) < 0.05) and not a.from then
+    if a.clip and a.clip ~= 'stand' and a.b then PED.play(a, 'stand') PED.setFrame(a) PED.fadeStep(a, dt) return end
+    PED.sleep(a)
+    return
+  end
+  local clip = a.v > (a.clip == 'run' and 1.8 or 2.2) and 'run' or a.v > (a.clip == 'walk' and 0.15 or 0.3) and 'walk' or 'stand'
+  if clip == a.clip or not a.since or PED.t - a.since > 0.15 then if clip ~= a.clip then a.since = PED.t end else clip = a.clip end
+  a.phase = a.phase or (a.id * 0.618) % 1
+  local step = clip == 'run' and a.data.run or a.q and a.q.v * a.q.clip or a.data.walk or 1
+  a.phase = (a.phase + a.v * dt / step) % 1
+  PED.play(a, clip, a.phase)
+  PED.setFrame(a)
+  PED.fadeStep(a, dt)
+end
+
+function PED.update(dt)
+  if not PED.asked and CFG.CROWD_REACT > 0 and #CW.blocks + #WK.list > 0 then PED.start() end
+  if not PED.on() then return end
+  PED.t, PED.frameNo = PED.t + dt, PED.frameNo + 1
+  PED.scan()
+  PED.watch()
+  if CFG.CROWD_REACT >= 2 then PED.collide(dt) end
+  PED.report()
+  for k = #PED.list, 1, -1 do
+    local a = PED.list[k]
+    if a.state == 'down' then
+      local B = a.body
+      if B.awake ~= false then
+        PED.simulate(a, dt)
+        if B.still > 0.5 or B.t > 14 then B.awake = false PED.awake = PED.awake - 1 end
+      else
+        a.lie = a.lie - dt
+        for _, c in ipairs(PED.cars) do              -- run over again, or somebody parked on top
+          local dx, dz = a.x - c.x, a.z - c.z
+          if math.abs(dx * c.lx + dz * c.lz) < c.hl + 1.2 and math.abs(dx * c.sx + dz * c.sz) < c.hw + 1.1 then
+            a.lie = math.max(a.lie, 1.5)
+            if c.v > 0.6 and PED.awake < PED.MAX_AWAKE then B.awake, B.still, B.t = nil, 0, 0 PED.awake = PED.awake + 1 break end
+          end
+        end
+      end
+      PED.shape(a)
+      if a.b and not a.b.big and (a.x - a.b.pos.x) ^ 2 + (a.z - a.b.pos.z) ^ 2 > 9 then PED.bigger(a.b, true) end
+      if a.lie <= 0 then PED.getUp(a) end
+    elseif a.state == 'up' then
+      a.clipT = a.clipT + (a.fade and a.from and a.fade < 0.75 and 0 or dt)       -- first gets off the ground, then stands up
+      PED.play(a, 'up', math.min(a.clipT / a.data.up, 1))
+      PED.setFrame(a)
+      if a.from then PED.fadeStep(a, dt) PED.lift(a) end
+      if a.clipT >= a.data.up then a.state, a.v, a.born, a.calm, a.gy = 'move', 0, PED.t, PED.t + 0.4, a.y a.tx, a.tz = nil, nil end
+    else PED.move(a, dt) end
+  end
+end
+
+-- an error here must not stop the race: everybody goes back to the standard programme
+function PED.stop(err)
+  PED.broken = true
+  ac.log('MkElite crowd: reactions switched off: ' .. err)
+  for k = #PED.list, 1, -1 do pcall(PED.sleep, PED.list[k]) end
+end
+
+function PED.start()
+  PED.asked = true
+  web.loadRemoteAssets(CFG.CROWD_URL .. 'moves_v1.zip', function (err, folder)
+    if not folder or folder == '' then PED.say('running and getting up: download failed: ' .. tostring(err)) return end
+    PED.folder = folder
+  end)
 end
 
 -- shown to a driver who rolls up to the race spot
@@ -1997,6 +2897,10 @@ function script.update(dt)
   guard('starter', updateStarter)
   guard('crowd', CW.update, dt or 0)
   guard('walkers', WK.update, dt or 0)
+  if not PED.broken then
+    local ok, err = pcall(PED.update, dt or 0)
+    if not ok then PED.stop(tostring(err)) end
+  end
   guard('messages', OUT.update)
 end
 
@@ -2021,4 +2925,4 @@ function script.drawUI()
 end
 
 -- for the offline test harness only
-STREETRACE_TEST = { R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ, STG = STG, OUT = OUT, CW = CW, WK = WK }
+STREETRACE_TEST = { R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ, STG = STG, OUT = OUT, CW = CW, WK = WK, PED = PED }
