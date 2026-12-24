@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-24.1'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-24.2'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -289,6 +289,9 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   dp_on = true, dp_tempF = true, dp_tireWin = 12, dp_slipSec = 15, dp_dial = 0,    -- Drag Plus (temperature window in °C)
   hud3d = false, hud3dCurve = 1.0,                 -- HUD floats in 3D at the car; how much it wraps around you
   hud3dZ = 0, hud3dX = 0, hud3dY = 0,              -- moved forward / right / up, in parts of its distance from you
+  el_col = 'red', el_r = 0.16, el_g = 0.62, el_b = 1.0,         -- ELITE color: one of the ten, or 'own' (the wheel)
+  el_two = false, el_col2 = 'blue', el_r2 = 1.0, el_g2 = 0.45, el_b2 = 0.10,   -- a second color for the right ring
+  el_glow = 1.0, el_glass = 1.0,                   -- ELITE: strength of the glow, darkness of the glass
   el_page = 0,                                     -- ELITE right ring: 0 = by itself, 1 = map, 2 = drag timer
   sc_enabled = true,      -- showcase cameras after 10 s parked with no input
   fl_enabled = true,      -- KERS exhaust pops
@@ -3487,10 +3490,75 @@ DK.EL = (function ()
     return all
   end
 
+  -- The ring colors. INK = the ring being drawn: c main, hot / deep = the light band's end and start, good = perfect
+  -- shift (nearly white on a green ring, or it wouldn't stand out), rival = other players.
+  local function hsv(h, sa, v)
+    h = (h % 360) / 60
+    local f, q = h % 1, v * (1 - sa)
+    local up, dn = v * (1 - sa * (1 - f)), v * (1 - sa * f)
+    local i = math.floor(h)
+    if i == 0 then return rgbm(v, up, q, 1) elseif i == 1 then return rgbm(dn, v, q, 1) elseif i == 2 then return rgbm(q, v, up, 1)
+    elseif i == 3 then return rgbm(q, dn, v, 1) elseif i == 4 then return rgbm(up, q, v, 1) end
+    return rgbm(v, q, dn, 1)
+  end
+  local function toHsv(r, g, b)
+    local hi, lo = math.max(r, g, b), math.min(r, g, b)
+    local d, h = hi - lo, 0
+    if d > 1e-4 then
+      if hi == r then h = 60 * (((g - b) / d) % 6) elseif hi == g then h = 60 * ((b - r) / d + 2) else h = 60 * ((r - g) / d + 4) end
+    end
+    return h, hi > 1e-4 and d / hi or 0, hi
+  end
+  local AMBER, ICE = rgbm(1, 0.66, 0.16, 1), rgbm(0.55, 0.85, 1, 1)
+  E.colors = { { 'red', 'Red', RED }, { 'orange', 'Orange', rgbm(1, 0.42, 0.05, 1) }, { 'gold', 'Gold', rgbm(1, 0.74, 0.16, 1) },
+    { 'green', 'Green', rgbm(0.18, 0.95, 0.32, 1) }, { 'teal', 'Teal', rgbm(0.05, 0.92, 0.78, 1) }, { 'cyan', 'Cyan', rgbm(0.10, 0.78, 1, 1) },
+    { 'blue', 'Blue', rgbm(0.14, 0.40, 1, 1) }, { 'purple', 'Purple', rgbm(0.60, 0.24, 1, 1) }, { 'pink', 'Pink', rgbm(1, 0.20, 0.66, 1) },
+    { 'white', 'White', rgbm(0.90, 0.94, 1, 1) } }
+  local function palette(id, r, g, b)
+    if id == 'red' then return { c = RED, hot = HOT, deep = DEEP, good = GREEN, rival = AMBER } end
+    for _, q in ipairs(E.colors) do if q[1] == id then r, g, b = q[3].r, q[3].g, q[3].b end end
+    local h, sa, v = toHsv(clamp(r or 1, 0, 1), clamp(g or 0, 0, 1), clamp(b or 0, 0, 1))
+    v = math.max(v, 0.55)                                -- never so dark that the ring is gone
+    local to = (h >= 340 or h < 90) and 60 or (h < 240 and 180 or 300)     -- the hot end leans to the brighter neighbour
+    local d = (to - h + 540) % 360 - 180
+    return { c = hsv(h, sa, v), hot = hsv(h + clamp(d, -16, 16), sa * 0.74, 1), deep = hsv(h, math.min(1, sa * 1.1), v * 0.70),
+      good = (sa > 0.3 and h > 85 and h < 165) and rgbm(0.88, 1, 0.92, 1) or GREEN,
+      rival = (sa > 0.3 and h > 15 and h < 65) and ICE or AMBER }
+  end
+  local INK = palette('red')
+  local INKS, was = { INK, INK }, {}
+  local KEYS = { 'el_col', 'el_r', 'el_g', 'el_b', 'el_two', 'el_col2', 'el_r2', 'el_g2', 'el_b2' }
+  local own = THEME_BY_ID.elite
+  local first = {}
+  for k, v in pairs(own) do first[k] = v end
+  -- follows the settings; the rest of the theme (buttons, panels, lists) takes the left ring's color
+  function E.recolor()
+    local same = true
+    for _, k in ipairs(KEYS) do if was[k] ~= S[k] then was[k] = S[k]; same = false end end
+    if same then return end
+    INKS[1] = palette(S.el_col, S.el_r, S.el_g, S.el_b)
+    INKS[2] = S.el_two and palette(S.el_col2, S.el_r2, S.el_g2, S.el_b2) or INKS[1]
+    for k, v in pairs(first) do own[k] = v end
+    if S.el_col == 'red' then return end
+    local c = INKS[1].c
+    local function tone(w, k, a) return rgbm(lerp(c.r, 1, w) * k, lerp(c.g, 1, w) * k, lerp(c.b, 1, w) * k, a) end
+    own.accent, own.unit, own.tick, own.label = tone(0.12, 1, 1), tone(0.56, 1, 1), tone(0.83, 1, 0.95), tone(0.91, 1, 1)
+    own.edgeIn, own.glow, own.band = tone(0.77, 1, 0.60), tone(0, 1, 0.55), tone(0, 0.10, 0.60)
+    own.plate, own.panel, own.panelHead = tone(0.3, 0.05, 0.62), tone(0.3, 0.05, 0.88), tone(0.05, 0.16, 0.95)
+  end
+  -- the ring's color, w towards white, a = opacity
+  local function ink(w, a) local c = INK.c; return rgbm(lerp(c.r, 1, w), lerp(c.g, 1, w), lerp(c.b, 1, w), a) end
+  local SHINE = { rimglow = true, bandglow = true, flare = true, digitsglow = true }
+  local function lit(name, c)                            -- everything that only glows follows the glow setting
+    if SHINE[name] and S.el_glow < 0.995 then return fade(c, math.max(0, S.el_glow)) end
+    return c
+  end
+
   local function mix(a, b, t) return rgbm(lerp(a.r, b.r, t), lerp(a.g, b.g, t), lerp(a.b, b.b, t), lerp(a.mult, b.mult, t)) end
   local U1, U2, U3, U4 = vec2(0, 0), vec2(1, 0), vec2(1, 1), vec2(0, 1)
   -- a square image around a point, turned by rot
   local function img(name, x, y, half, tint, rot)
+    tint = lit(name, tint)
     if not rot then
       ui.drawImageQuad(E.path(name), vec2(x - half, y - half), vec2(x + half, y - half), vec2(x + half, y + half), vec2(x - half, y + half), A(tint), U1, U2, U3, U4)
       return
@@ -3516,7 +3584,7 @@ DK.EL = (function ()
       local p1, u1 = at(m, out)
       local p2, u2 = at(m + h, 206)
       local c = type(tint) == 'function' and tint((i + 0.5) / n) or tint
-      ui.drawImageQuad(path, vec2(x, y), p0, p1, p2, A(c), vec2(0.5, 0.5), u0, u1, u2)
+      ui.drawImageQuad(path, vec2(x, y), p0, p1, p2, A(lit(name, c)), vec2(0.5, 0.5), u0, u1, u2)
     end
   end
   -- numbers from the sheet, centred; h = height of a digit
@@ -3526,7 +3594,7 @@ DK.EL = (function ()
     local w, cw, ch = 104 * q, 64 * q, 80 * q
     local x0 = x - w * (#str - 1) * 0.5
     for pass = 1, 2 do
-      local path, c = E.path(pass == 1 and 'digitsglow' or 'digits'), pass == 1 and glow or col
+      local path, c = E.path(pass == 1 and 'digitsglow' or 'digits'), pass == 1 and lit('digitsglow', glow) or col
       for i = 1, #str do
         local ix = (('0123456789RN'):find(str:sub(i, i), 1, true) or 1) - 1
         local cx = x0 + (i - 1) * w
@@ -3556,6 +3624,7 @@ DK.EL = (function ()
     local small = h < 17
     local path, r = E.path(small and 'fontsmall' or 'font'), h * (small and 38 / 15 or 86 / 34) * 0.5
     if glow then
+      glow = lit('flare', glow)
       local n = math.max(1, math.floor(w * h / (h * 2.2)))
       for i = 0, n - 1 do ui.drawImageQuad(E.path('flare'), vec2(x0 + w * h * (i + 0.5) / n - h * 2.6, y - h * 2), vec2(x0 + w * h * (i + 0.5) / n + h * 2.6, y - h * 2),
         vec2(x0 + w * h * (i + 0.5) / n + h * 2.6, y + h * 2), vec2(x0 + w * h * (i + 0.5) / n - h * 2.6, y + h * 2), A(fade(glow, 0.45)), U1, U2, U3, U4) end
@@ -3573,6 +3642,7 @@ DK.EL = (function ()
 
   local function easeOut(t) t = 1 - clamp(t, 0, 1); return 1 - t * t * t end
   function E.update(car, dt)
+    E.recolor()
     if not DK.isEL() then E.boot = 0 return end
     E.boot = math.min(1.2, E.boot + dt)                  -- rings sweep in when the skin comes on
     E.rpmV = E.rpmV + ((car.rpm or 0) - E.rpmV) * math.min(1, dt * 22)
@@ -3612,8 +3682,12 @@ DK.EL = (function ()
   -- glass, rim and ticks: shared by both rings
   local function dial(x, y, k, tint, turn, on)
     local half = 210 * k
-    img('glass', x, y, half, fade(WHITE, on))
-    img('sheen', x, y, half, fade(WHITE, on))
+    local g = clamp(S.el_glass or 1, 0, 2)
+    if g > 0 then
+      img('glass', x, y, half, fade(WHITE, on * math.min(1, g)))
+      if g > 1 then img('glass', x, y, half, fade(WHITE, on * (g - 1))) end
+      img('sheen', x, y, half, fade(WHITE, on * math.min(1, g)))
+    end
     local a1 = math.rad(-128) + math.pi * 2 * easeOut(on)
     if on >= 1 then
       img('rimglow', x, y, half, tint)
@@ -3629,19 +3703,19 @@ DK.EL = (function ()
   local function band(x, y, k, v, dir, state, on)
     local a = dir > 0 and A0 or math.pi - A0
     local full = SWEEP * dir
-    slice('track', x, y, k, a, a + full * on, fade(mix(RED, WHITE, 0.25), 0.75))
+    slice('track', x, y, k, a, a + full * on, ink(0.25, 0.75))
     v = clamp(v, 0, 1) * on
     if v <= 0.002 then return a, 0 end
     local flash = state == 'red' and (math.sin((E.t or 0) * 42) > 0 and 1 or 0.45) or 1
     local function col(t)
       t = t * v
-      if state == 'green' then return mix(rgbm(0.05, 0.55, 0.22, 1), GREEN, t) end
+      if state == 'green' then return mix(rgbm(INK.good.r * 0.5, INK.good.g * 0.55, INK.good.b * 0.52, 1), INK.good, t) end
       if state == 'red' then return fade(mix(RED, WHITE, 0.55), flash) end
-      return t < 0.6 and mix(DEEP, RED, t / 0.6) or mix(RED, HOT, (t - 0.6) / 0.4)
+      return t < 0.6 and mix(INK.deep, INK.c, t / 0.6) or mix(INK.c, INK.hot, (t - 0.6) / 0.4)
     end
     slice('bandglow', x, y, k, a, a + full * v, function (t) return fade(col(t), 0.95) end)
     slice('band', x, y, k, a, a + full * v, col)
-    slice('bandcore', x, y, k, a, a + full * v, function (t) return rgbm(1, 0.94, 0.92, (0.25 + 0.75 * t) * flash) end)
+    slice('bandcore', x, y, k, a, a + full * v, function (t) return ink(0.92, (0.25 + 0.75 * t) * flash) end)
     local h = a + full * v                               -- the hot end
     local hx, hy = x + math.cos(h) * 125 * k, y + math.sin(h) * 125 * k
     img('flare', hx, hy, 46 * k, fade(col(1), 0.85))
@@ -3655,14 +3729,14 @@ DK.EL = (function ()
   -- plain rings while the artwork isn't there
   local function plain(x, y, k, v, dir, col)
     D.circleF(vec2(x, y), 150 * k, rgbm(0.03, 0.02, 0.03, 0.55), 64)
-    D.circle(vec2(x, y), 150 * k, rgbm(1, 0.15, 0.17, 0.35), 64, 7 * k)
-    D.circle(vec2(x, y), 150 * k, rgbm(1, 0.9, 0.9, 0.95), 64, 2 * k)
+    D.circle(vec2(x, y), 150 * k, ink(0.02, 0.35), 64, 7 * k)
+    D.circle(vec2(x, y), 150 * k, ink(0.88, 0.95), 64, 2 * k)
     local a = dir > 0 and A0 or math.pi - A0
     local function part(to, c, w)
       local b = a + SWEEP * dir * to
       arc(vec2(x, y), 125 * k, math.min(a, b), math.max(a, b), c, w * k)
     end
-    part(1, rgbm(0.5, 0.05, 0.07, 0.35), 38)
+    part(1, rgbm(INK.c.r * 0.5, INK.c.g * 0.45, INK.c.b * 0.45, 0.35), 38)
     if v > 0.002 then part(v, col, 38) end
   end
 
@@ -3703,6 +3777,7 @@ DK.EL = (function ()
   end
 
   function E.rpm(o, k, car, editing)
+    INK = INKS[1]
     local x, y = o.x + 210 * k, o.y + 210 * k
     local lim = shift.limiter
     local v = clamp(E.rpmV / (lim * 1.03), 0, 1)
@@ -3712,7 +3787,7 @@ DK.EL = (function ()
     local gs = g < 0 and 'R' or (g == 0 and 'N' or tostring(g))
     local art = E.ready()
     local on = art and easeOut(E.boot / 0.9) or 1
-    local tint = state == 'green' and GREEN or RED
+    local tint = state == 'green' and INK.good or (state == 'red' and RED or INK.c)
     if art then
       dial(x, y, k, tint, E.spin, on)
       -- where to shift: the perfect zone and the limiter, marked on the unlit band
@@ -3721,10 +3796,10 @@ DK.EL = (function ()
       end
       band(x, y, k, v, 1, state, on)
       if on >= 1 then
-        if v < S.perfect / 1.03 then mark(S.perfect, OVERREV_RATIO, rgbm(0.25, 1, 0.45, 0.9)) end
+        if v < S.perfect / 1.03 then mark(S.perfect, OVERREV_RATIO, INK.good == GREEN and rgbm(0.25, 1, 0.45, 0.9) or fade(INK.good, 0.9)) end
         if v < OVERREV_RATIO / 1.03 then mark(OVERREV_RATIO, 1.03, rgbm(1, 0.05, 0.08, 1)) end
       end
-    else plain(x, y, k, v, 1, state == 'green' and COL.green or RED) end
+    else plain(x, y, k, v, 1, state == 'green' and COL.green or tint) end
     pcall(tires, x, y, k, on)
 
     -- shift light: chevrons over the speed
@@ -3741,9 +3816,9 @@ DK.EL = (function ()
     local str = tostring(math.max(0, spd))
     local msg, mcol, ma, sub = message()
     if editing and not msg then msg, mcol, ma, sub = 'PERFECT SHIFT', GREEN, 0.7, 'STREAK X3' end
-    local glow = state == 'green' and rgbm(0.15, 1, 0.4, 0.75) or rgbm(1, 0.10, 0.14, 0.75)
+    local glow = state == 'green' and rgbm(0.15, 1, 0.4, 0.75) or (state == 'red' and rgbm(1, 0.10, 0.14, 0.75) or ink(0, 0.75))
     number(str, x, y - 8 * k, (#str >= 3 and 47 or 58) * k, fade(WHITE, on), fade(glow, on))
-    put(S.speedKmh and 'KM/H' or 'MPH', x, y + 39 * k, 12 * k, rgbm(1, 0.86, 0.86, 0.95 * on), 0.5)
+    put(S.speedKmh and 'KM/H' or 'MPH', x, y + 39 * k, 12 * k, ink(0.84, 0.95 * on), 0.5)
     if msg and ma > 0.01 then
       put(msg, x, y + 62 * k, 10.5 * k, fade(mix(mcol, WHITE, 0.25), ma * on), 0.5, fade(mcol, ma * on), 142 * k)
       if sub then put(sub, x, y + 80 * k, 8 * k, fade(WHITE, ma * on), 0.5, nil, 104 * k) end
@@ -3791,7 +3866,7 @@ DK.EL = (function ()
       for pass = 1, 3 do
         local w = pass == 1 and 15 or (pass == 2 and 8 or 2.4)
         for _, g in ipairs(segs) do
-          local c = pass == 1 and rgbm(1, 0.10, 0.13, 0.13 * g[5]) or (pass == 2 and rgbm(1, 0.14, 0.17, 0.55 * g[5]) or rgbm(1, 0.92, 0.90, 0.95 * g[5]))
+          local c = pass == 1 and ink(0, 0.13 * g[5]) or (pass == 2 and ink(0.02, 0.55 * g[5]) or ink(0.9, 0.95 * g[5]))
           D.line(vec2(x + g[1] * k, cy + g[2] * k), vec2(x + g[3] * k, cy + g[4] * k), fade(c, on), w * k)
           if pass == 2 then D.circleF(vec2(x + g[3] * k, cy + g[4] * k), 3.6 * k, fade(c, on), 10) end
         end
@@ -3806,13 +3881,13 @@ DK.EL = (function ()
         if r < 0.97 then
           local p = vec2(x + a * k, cy + b * k)
           local al = clamp((1 - r) / 0.15, 0, 1) * on
-          if art then img('flare', p.x, p.y, 15 * k, rgbm(1, 0.75, 0.25, 0.9 * al)) end
-          D.circleF(p, 3.2 * k, rgbm(1, 0.93, 0.80, al), 14)
+          if art then img('flare', p.x, p.y, 15 * k, fade(INK.rival, 0.9 * al)) end
+          D.circleF(p, 3.2 * k, fade(mix(INK.rival, WHITE, 0.78), al), 14)
         end
       end
     end
     if art then
-      img('flare', x, cy, 44 * k, rgbm(1, 0.15, 0.18, 0.55 * on))
+      img('flare', x, cy, 44 * k, ink(0.02, 0.55 * on))
       img('arrow', x, cy, 29 * k, fade(WHITE, on))
     else
       D.quad(vec2(x, cy - 16 * k), vec2(x + 12 * k, cy + 14 * k), vec2(x, cy + 7 * k), vec2(x - 12 * k, cy + 14 * k), WHITE)
@@ -3840,13 +3915,13 @@ DK.EL = (function ()
     if T.state == 'running' and T.run then
       big, bc = string.format('%.2f', T.clock - (T.run.tZero or T.clock)), DK.runHit(T.run) and COL.invalid or WHITE
       head, hc = DK.runHit(T.run) and 'CONTACT' or (me and #P > 1 and string.format('PLACE %d / %d', me.place, #P) or 'RUN'), DK.runHit(T.run) and COL.invalid or rgbm(1, 0.72, 0.20, 1)
-    elseif T.state == 'ready' then big, bc, head, hc = 'READY', GREEN, 'DRAG TIMER', rgbm(1, 0.62, 0.62, 1)
+    elseif T.state == 'ready' then big, bc, head, hc = 'READY', GREEN, 'DRAG TIMER', ink(0.56, 1)
     elseif last then
       big, bc = string.format('%.2f', last.time), last.valid and WHITE or COL.invalid
       head, hc = last.newPB and 'NEW PB' or (last.valid and 'VALID' or (last.hit and 'CONTACT' or 'INVALID')), last.valid and GREEN or COL.invalid
-    else big, bc, head, hc = 'STOP TO ARM', rgbm(1, 1, 1, 0.55), 'DRAG TIMER', rgbm(1, 0.62, 0.62, 1) end
+    else big, bc, head, hc = 'STOP TO ARM', rgbm(1, 1, 1, 0.55), 'DRAG TIMER', ink(0.56, 1) end
     put(head, x, y - 73 * k, 8 * k, fade(hc, on), 0.5, nil, 100 * k)
-    put(big, x, y - 47 * k, (big == 'STOP TO ARM' and 11 or 24) * k, fade(bc, on), 0.5, big ~= 'STOP TO ARM' and rgbm(1, 0.10, 0.14, 0.8 * on) or nil, 140 * k)
+    put(big, x, y - 47 * k, (big == 'STOP TO ARM' and 11 or 24) * k, fade(bc, on), 0.5, big ~= 'STOP TO ARM' and ink(0, 0.8 * on) or nil, 140 * k)
 
     local rows = {}
     for _, row in ipairs(ROWS) do if S['dts_' .. row.key] then rows[#rows + 1] = row end end
@@ -3868,8 +3943,8 @@ DK.EL = (function ()
       if res and res.newPB and row.id == '1/4' and pbFx.quarter > 0 then sub = 'NEW PB'
       elseif res and res.trap then sub = string.format('%.0f %s', TRAP_UNIT == 'kmh' and res.trap or res.trap / MPH_KMH, TRAP_UNIT == 'kmh' and 'KMH' or 'MPH')
       else local best = pbTime(row); if best then sub = string.format('PB %.2f', best) end end
-      if i > 1 then D.line(vec2(x - hw * 0.86 * k, y + (dy - gap * 0.5) * k), vec2(x + hw * 0.86 * k, y + (dy - gap * 0.5) * k), rgbm(1, 0.3, 0.32, 0.22 * on), 1 * k) end
-      put(row.tag, x - 38 * k, y + dy * k, 7.2 * k, rgbm(1, 0.70, 0.70, 0.95 * on), 1, nil, (hw - 40) * k)
+      if i > 1 then D.line(vec2(x - hw * 0.86 * k, y + (dy - gap * 0.5) * k), vec2(x + hw * 0.86 * k, y + (dy - gap * 0.5) * k), ink(0.2, 0.22 * on), 1 * k) end
+      put(row.tag, x - 38 * k, y + dy * k, 7.2 * k, ink(0.65, 0.95 * on), 1, nil, (hw - 40) * k)
       put(val, x + 18 * k, y + dy * k, (gap < 20 and 10.5 or 12.5) * k, fade(col, on), 1, nil, 52 * k)
       if sub then put(sub, x + 25 * k, y + dy * k, 6.6 * k, sub == 'NEW PB' and fade(GREEN, on) or rgbm(1, 1, 1, 0.78 * on), 0, nil, (hw - 27) * k) end
     end
@@ -3885,10 +3960,10 @@ DK.EL = (function ()
         if lit then
           if E.ok then img('flare', p.x, p.y, r * 3.4 * k, fade(c, 0.9 * on)) end
           D.circleF(p, r * k, fade(c, on), 24)
-        else D.circleF(p, r * k, rgbm(0.20, 0.10, 0.11, 0.85 * on), 24) end
-        D.circle(p, r * k, rgbm(1, 0.6, 0.6, 0.35 * on), 24, 1 * k)
+        else D.circleF(p, r * k, rgbm(0.10 + 0.10 * INK.c.r, 0.09 + 0.10 * INK.c.g, 0.09 + 0.10 * INK.c.b, 0.85 * on), 24) end
+        D.circle(p, r * k, ink(0.54, 0.35 * on), 24, 1 * k)
       end
-      put('LANE ' .. (RACE_LANE_NO[race.lane] or '-'), x, y - 72 * k, 8 * k, rgbm(1, 0.7, 0.7, on), 0.5)
+      put('LANE ' .. (RACE_LANE_NO[race.lane] or '-'), x, y - 72 * k, 8 * k, ink(0.65, on), 0.5)
       bulb(-14, -50, 6, race.occupied, white); bulb(14, -50, 6, race.staged, white)
       bulb(-34, -20, 11, race.tree == 3, amber); bulb(0, -20, 11, race.tree == 4, amber); bulb(34, -20, 11, race.tree == 5, amber)
       local big, col = 'STAGED', fade(WHITE, 0.8)
@@ -3904,7 +3979,7 @@ DK.EL = (function ()
     if sub then put(sub, x, y - 14 * k, 9 * k, fade(WHITE, 0.85 * a), 0.5) end
     local et = DK.raceEtText(res)
     put(res.rt and string.format('RT %.3f', res.rt) or 'RT -.---', x, y + 12 * k, 11 * k, fade(WHITE, a), 0.5)
-    put(et or 'ET -.---', x, y + 36 * k, 14 * k, fade(WHITE, a), 0.5, rgbm(1, 0.1, 0.14, 0.7 * a), 150 * k)
+    put(et or 'ET -.---', x, y + 36 * k, 14 * k, fade(WHITE, a), 0.5, ink(0, 0.7 * a), 150 * k)
     if res.kind == 'win' and (res.streak or 0) >= 2 then put('WIN STREAK X' .. res.streak, x, y + 62 * k, 7.5 * k, fade(GREEN, a), 0.5, nil, 120 * k) end
   end
 
@@ -3922,7 +3997,7 @@ DK.EL = (function ()
       -- angle: a light arc along the inside of the ring, full at 90 degrees
       local f = clamp((drift.angle or 0) / 90, 0, 1)
       arc(vec2(x, y), 95 * k, math.rad(-150), math.rad(-30), rgbm(1, 1, 1, 0.12 * on), 3 * k)
-      if f > 0.01 then arc(vec2(x, y), 95 * k, math.rad(-150), math.rad(-150 + 120 * f), rgbm(1, 0.75, 0.70, on), 4 * k) end
+      if f > 0.01 then arc(vec2(x, y), 95 * k, math.rad(-150), math.rad(-150 + 120 * f), ink(0.68, on), 4 * k) end
     else
       local cu = DK.cu
       pts, mult = cu.score, cu.mult
@@ -3938,13 +4013,13 @@ DK.EL = (function ()
       put((tostring(pop):gsub('\194\183', ' ')), x, y - 62 * k, 10 * k, fade(mix(popCol, WHITE, 0.2), a), 0.5, fade(popCol, a), 118 * k)
       if popSub then put((tostring(popSub):gsub('\194\183', ' ')), x, y - 45 * k, 7 * k, fade(WHITE, 0.9 * a), 0.5, nil, 135 * k) end
     elseif top then put(top, x, y - 56 * k, 9 * k, fade(topCol, (0.75 + 0.25 * math.sin((E.t or 0) * 6)) * on), 0.5, fade(topCol, 0.8 * on), 124 * k) end
-    put(fmtInt(pts), x, y - 16 * k, 23 * k, fade(WHITE, on), 0.5, rgbm(1, 0.10, 0.14, 0.85 * on), 164 * k)
+    put(fmtInt(pts), x, y - 16 * k, 23 * k, fade(WHITE, on), 0.5, ink(0, 0.85 * on), 164 * k)
     local hot = mult > 1 and rgbm(1, 0.72, 0.20, 1) or rgbm(1, 1, 1, 0.55)
     put('X' .. mult, x, y + 18 * k, 16 * k, fade(hot, on), 0.5, mult > 1 and fade(hot, 0.8 * on) or nil)
     D.line(vec2(x - 45 * k, y + 36 * k), vec2(x + 45 * k, y + 36 * k), rgbm(1, 1, 1, 0.14 * on), 3 * k)
     local p = clamp(prog or 0, 0, 1)
     if p > 0.01 then D.line(vec2(x - 45 * k, y + 36 * k), vec2(x + (-45 + 90 * p) * k, y + 36 * k), fade(hot, on), 3 * k) end
-    put(l1, x, y + 52 * k, 7 * k, rgbm(1, 0.72, 0.72, on), 0.5, nil, 136 * k)
+    put(l1, x, y + 52 * k, 7 * k, ink(0.68, on), 0.5, nil, 136 * k)
     if (fx or 0) > 0 then put('NEW PB', x, y + 68 * k, 8.5 * k, fade(GREEN, on), 0.5, fade(GREEN, on))
     else put(l2, x, y + 68 * k, 7 * k, rgbm(1, 1, 1, 0.72 * on), 0.5, nil, 108 * k) end
   end
@@ -3970,6 +4045,7 @@ DK.EL = (function ()
 
   -- right ring: boost as the band; inside the map around you (ahead is up), the drag timer, results or your score
   function E.nav(o, k, car, editing)
+    INK = INKS[2]
     local x, y = o.x + 210 * k, o.y + 210 * k
     local full = math.max(24, E.psiPeak)
     local v = clamp(E.boostV / full, 0, 1)
@@ -3982,9 +4058,9 @@ DK.EL = (function ()
     local head = math.atan2(fx, -fz)                     -- 0 = north
     pcall(function () local c = car.compass; if c == c then head = math.rad(c) end end)
     if art then
-      dial(x, y, k, RED, -head, on)
+      dial(x, y, k, INK.c, -head, on)
       band(x, y, k, v, -1, v > 0.97 and E.psiPeak > 5 and 'hot' or 'idle', on)
-    else plain(x, y, k, v, -1, RED) end
+    else plain(x, y, k, v, -1, INK.c) end
 
     -- race progress: outside the ring, start lower right, finish lower left; you white, the others amber
     local P = S.on_progress and race.prog and race.prog.on and race.prog.list or nil
@@ -3992,11 +4068,11 @@ DK.EL = (function ()
       local a = math.pi - A0
       local c = vec2(x, y)
       arc(c, 193 * k, a - SWEEP, a, rgbm(0, 0, 0, 0.5 * on), 7 * k)
-      arc(c, 193 * k, a - SWEEP, a, rgbm(1, 0.35, 0.37, 0.45 * on), 1.6 * k)
+      arc(c, 193 * k, a - SWEEP, a, ink(0.25, 0.45 * on), 1.6 * k)
       for pass = 1, 2 do for _, e in ipairs(P) do if (pass == 2) == (e.me == true) then
         local g = a - SWEEP * clamp(e.p, 0, 1)
-        local col = e.me and WHITE or rgbm(1, 0.66, 0.16, 1)
-        if e.me then arc(c, 193 * k, g, a, rgbm(1, 0.85, 0.83, 0.9 * on), 3.5 * k) end
+        local col = e.me and WHITE or INK.rival
+        if e.me then arc(c, 193 * k, g, a, ink(0.82, 0.9 * on), 3.5 * k) end
         local q = polar(c, 193 * k, g)
         if art then img('flare', q.x, q.y, 20 * k, fade(col, 0.8 * on)) end
         D.circleF(q, (e.me and 5.5 or 4.5) * k, fade(col, on), 18)
@@ -4007,7 +4083,7 @@ DK.EL = (function ()
       -- compass letters ride on the tick ring
       for i, n in ipairs({ 'N', 'E', 'S', 'W' }) do
         local a = (i - 1) * math.pi / 2 - head - math.pi / 2
-        put(n, x + math.cos(a) * 187 * k, y + math.sin(a) * 187 * k, (i == 1 and 12 or 9) * k, i == 1 and fade(WHITE, on) or rgbm(1, 0.55, 0.56, 0.85 * on), 0.5)
+        put(n, x + math.cos(a) * 187 * k, y + math.sin(a) * 187 * k, (i == 1 and 12 or 9) * k, i == 1 and fade(WHITE, on) or ink(0.48, 0.85 * on), 0.5)
       end
     end
     local pg, sw = E.page, on * E.swap
@@ -4019,10 +4095,61 @@ DK.EL = (function ()
     if E.psiPeak > 1 then
       local str = tostring(math.floor(math.max(0, E.boostV) + 0.5))
       if art then
-        number(str, x, y + 119 * k, 25 * k, fade(WHITE, on), rgbm(1, 0.10, 0.14, 0.7 * on))
-        put('PSI', x, y + 142 * k, 7 * k, rgbm(1, 0.80, 0.80, 0.9 * on), 0.5)
+        number(str, x, y + 119 * k, 25 * k, fade(WHITE, on), ink(0, 0.7 * on))
+        put('PSI', x, y + 142 * k, 7 * k, ink(0.77, 0.9 * on), 0.5)
       else text(str .. ' PSI', 26 * k, vec2(x, y + 124 * k), WHITE, 0.5) end
     end
+  end
+
+  -- ELITE's own options, under the theme buttons
+  local wheel = {}
+  local function choose(suffix)                          -- ten colors and the wheel; suffix '' = main, '2' = right ring
+    local key = 'el_col' .. suffix
+    for i, q in ipairs(E.colors) do
+      if i ~= 1 and i ~= 6 then ui.sameLine() end
+      local n = DK.pushButton(q[3])
+      if ui.button((S[key] == q[1] and '> ' or '') .. q[2] .. '##' .. key .. q[1]) then S[key] = q[1] end
+      if n > 0 then ui.popStyleColor(n) end
+    end
+    local kr, kg, kb = 'el_r' .. suffix, 'el_g' .. suffix, 'el_b' .. suffix
+    if ui.checkbox('My own color (color wheel)##' .. key, S[key] == 'own') then S[key] = S[key] == 'own' and (suffix == '' and 'red' or 'blue') or 'own' end
+    if S[key] ~= 'own' then return end
+    local c = wheel[key]
+    if not c then c = rgbm(1, 1, 1, 1); wheel[key] = c end
+    c.r, c.g, c.b, c.mult = S[kr], S[kg], S[kb], 1
+    pcall(function () ui.setNextItemWidth(220) end)
+    local F = ui.ColorPickerFlags
+    local ok, changed = pcall(function ()
+      return ui.colorPicker('##wheel' .. key, c, F.NoAlpha + F.NoSidePreview + F.NoLabel + F.NoOptions + F.NoInputs + F.PickerHueWheel)
+    end)
+    if ok then
+      if changed then S[kr], S[kg], S[kb] = clamp(c.r, 0, 1), clamp(c.g, 0, 1), clamp(c.b, 0, 1) end
+    else                                                 -- a CSP without the wheel
+      for _, q in ipairs({ { kr, 'Red' }, { kg, 'Green' }, { kb, 'Blue' } }) do
+        local v, ch = ui.slider('##' .. q[1], S[q[1]] * 100, 0, 100, q[2] .. ': %.0f%%')
+        if ch then S[q[1]] = v / 100 end
+      end
+    end
+  end
+  function E.settingsUI()
+    ui.text(S.el_two and 'Color, left ring:' or 'Color:')
+    choose('')
+    if ui.checkbox('Another color for the right ring', S.el_two) then S.el_two = not S.el_two end
+    if S.el_two then choose('2') end
+    local g, cg = ui.slider('##elglow', S.el_glow * 100, 0, 100, 'Glow: %.0f%%')
+    if cg then S.el_glow = g / 100 end
+    local d, cd = ui.slider('##elglass', S.el_glass * 100, 0, 200, 'Glass darkness: %.0f%%')
+    if cd then S.el_glass = d / 100 end
+    ui.text('Right ring shows:')
+    for i, n in ipairs({ 'By itself', 'Always map', 'Always drag timer' }) do
+      ui.sameLine(i == 1 and 130 or (i == 2 and 230 or 345))
+      if ui.checkbox(n .. '##elpage', (S.el_page or 0) == i - 1) then S.el_page = i - 1 end
+    end
+    if ui.button('Reset ELITE options') then
+      for _, k in ipairs(KEYS) do S[k] = defaults[k] end
+      S.el_glow, S.el_glass, S.el_page = defaults.el_glow, defaults.el_glass, defaults.el_page
+    end
+    E.recolor()
   end
   return E
 end)()
@@ -6460,12 +6587,13 @@ function DK.themeUI()
     if ui.button(label) then DK.setTheme(t.id) end
     if n > 0 then ui.popStyleColor(n) end
   end
+  -- what only the picked theme has
   if DK.isEL() then
-    ui.text('ELITE right ring:')
-    for i, n in ipairs({ 'By itself', 'Always map', 'Always drag timer' }) do
-      ui.sameLine(i == 1 and 130 or (i == 2 and 230 or 345))
-      if ui.checkbox(n .. '##elpage', (S.el_page or 0) == i - 1) then S.el_page = i - 1 end
-    end
+    part('ELITE OPTIONS')
+    DK.EL.settingsUI()
+  elseif not DK.isPS() then
+    part(theme().name:upper() .. ' OPTIONS')
+    if ui.checkbox('Boost gauge shake + flames near max boost', S.boostFx) then S.boostFx = not S.boostFx end
   end
 
   part('POSITION AND SIZE')
@@ -6516,10 +6644,9 @@ function DK.themeUI()
     if ui.checkbox(row.label .. '##dts', S[key]) then S[key] = not S[key] end
   end
 
-  part('UNITS AND EFFECTS')
+  part('UNITS')
   if ui.checkbox('Show speed in km/h (default MPH)', S.speedKmh) then S.speedKmh = not S.speedKmh end
   if DK.DP and ui.checkbox('Temperatures in °F', S.dp_tempF) then S.dp_tempF = not S.dp_tempF end
-  if ui.checkbox('Boost gauge shake + flames near max boost', S.boostFx) then S.boostFx = not S.boostFx end
 end
 
 local resetArmedUntil = nil
@@ -6653,7 +6780,7 @@ local function settingsUI()
   if LB.url == '' then
     ui.text('Not set up on this server.')
   else
-    if ui.checkbox('Send my best 1/4 mile and drift chains', S.lb_send) then S.lb_send = not S.lb_send end
+    if ui.checkbox('Send my best 1/4 mile, drift chains and cut up scores', S.lb_send) then S.lb_send = not S.lb_send end
     if ui.checkbox('Reminder every 5 minutes (Press L to see leaderboards!)', S.lb_remind) then S.lb_remind = not S.lb_remind end
     if LB.status ~= '' then ui.text('Status: ' .. DK.hideUrls(LB.status)) end
   end
