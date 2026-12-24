@@ -1,0 +1,254 @@
+-- MkElite members (TEST): log in with Discord or Patreon, see your tier and what it unlocks.
+--
+-- Not used by any other script yet and changes nothing in the game. Loaded only by a server that lists it:
+--   [SCRIPT_...]
+--   SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_members'
+--   MEMBERS_URL = 'http://YOUR.SERVER.IP:8096'
+-- Even there it stays completely invisible (no text, no keys) unless the login service (members/ folder of the repo)
+-- says this player is a tester. Ctrl+Shift+U opens and closes the panel.
+--
+-- Everything that matters is decided by the service: this script only shows what it answers. The Discord and Patreon
+-- keys are never in here; a player only keeps a random login token.
+
+local BUILD = '2026-12-23.1'
+local URL = ''
+pcall(function ()
+  local u = tostring(ac.configValues({ MEMBERS_URL = '' }).MEMBERS_URL or '')
+  u = u:gsub('^%s*[\'"]?', ''):gsub('[\'"]?%s*$', ''):gsub('/+$', '')
+  if u:match('^https?://') then URL = u end
+end)
+if URL == '' then return end
+
+pcall(function () ac.storageSetPath('mkelite_members') end)          -- one login for all servers (newer CSP versions)
+local S = ac.storage({ token = '', winX = -1, winY = -1 })
+
+local M = { show = false, tester = false, me = nil, providers = {}, status = '', open = false, hint = 0, login = nil, t = 0, nextHello = 3, note = '', noteT = 0 }
+local HELLO_EVERY, RETRY, POLL_EVERY, TIMEOUT = 300, 30, 2, 40
+
+local id
+local function who()
+  if id then return id end
+  local name, sid = '', ''
+  pcall(function () name = tostring(ac.getDriverName(0) or '') end)
+  pcall(function () sid = tostring(ac.getUserSteamID() or '') end)
+  if sid == '' or name == '' then return { player = sid, name = name } end
+  id = { player = sid, name = name }
+  return id
+end
+
+-- one question at a time per kind; a lost answer frees the way after TIMEOUT
+local waiting = {}
+local function ask(path, extra, cb)
+  if waiting[path] and M.t - waiting[path].t < TIMEOUT then return false end
+  local ticket = { t = M.t }
+  waiting[path] = ticket
+  local w = who()
+  local body = { player = w.player, name = w.name, token = S.token ~= '' and S.token or nil }
+  for k, v in pairs(extra or {}) do body[k] = v end
+  local ok = pcall(function ()
+    web.post(URL .. path, { ['Content-Type'] = 'application/json' }, JSON.stringify(body), function (err, resp)
+      if waiting[path] ~= ticket then return end                      -- too late, another one is on its way
+      waiting[path] = nil
+      local d
+      if resp and resp.body then pcall(function () d = JSON.parse(resp.body) end) end
+      if type(d) ~= 'table' then d = nil end
+      local fine, e = pcall(cb, d, d and d.error or (err and err ~= '' and tostring(err)) or ('HTTP ' .. tostring(resp and resp.status)))
+      if not fine then ac.log('MkElite members: ' .. tostring(e)) end
+    end)
+  end)
+  if not ok then waiting[path] = nil end
+  return ok
+end
+
+local function note(s) M.note, M.noteT = s, 8 end
+
+-- the one question everything else will ask later: is this feature unlocked?
+local function unlocked(feature)
+  if not M.show or not M.me then return false end
+  for _, f in ipairs(M.me.features or {}) do if f.id == feature then return f.on == true end end
+  return false
+end
+
+local function hello(force)
+  return ask('/hello', force and { force = true } or nil, function (d)
+    if not d or not d.ok then
+      M.nextHello, M.status = M.t + RETRY, 'The login service is not answering. Trying again...'
+      return
+    end
+    M.nextHello, M.status = M.t + HELLO_EVERY, ''
+    if not d.show then                                                -- not for this player: as if it wasn't there
+      M.show, M.open, M.me, M.login, M.hint = false, false, nil, nil, 0
+      return
+    end
+    if not M.show then M.hint = 12 end
+    M.show, M.tester, M.providers = true, d.tester == true, d.providers or {}
+    if d.forget then S.token = '' end
+    M.me = d.me or d.guest
+    if force then note('Checked again: ' .. tostring(M.me.tierName)) end
+  end)
+end
+
+local function openLink()
+  local l = M.login
+  if not l then return end
+  local ok = type(os.openURL) == 'function' and pcall(os.openURL, l.url, true)
+  pcall(function () ui.setClipboardText(l.url) end)                   -- copied too, in case no browser comes up
+  l.opened = ok
+end
+
+local function login(provider, sim)
+  ask('/start', { provider = provider, sim = sim or nil }, function (d, err)
+    if not d or not d.ok then return note(err) end
+    M.login = { attempt = d.attempt, url = d.url, code = d.code, left = d.seconds or 600, poll = POLL_EVERY, provider = provider == 'patreon' and 'Patreon' or 'Discord' }
+    openLink()
+  end)
+end
+
+local function poll()
+  local l = M.login
+  ask('/poll', { attempt = l.attempt }, function (d)
+    if M.login ~= l or not d then return end                          -- cancelled meanwhile, or no answer: next time
+    if d.state == 'done' then
+      if d.token then S.token = d.token end
+      M.me, M.login = d.me, nil
+      note('Logged in: ' .. tostring(d.me and d.me.tierName))
+    elseif d.state == 'failed' then M.login = nil; note(d.error or 'Login failed')
+    elseif d.state == 'expired' then M.login = nil; note('That login has expired. Start it again.') end
+  end)
+end
+
+local function logout()
+  ask('/logout', nil, function (d, err)
+    if not d or not d.ok then return note(err) end
+    S.token = ''
+    note('Logged out')
+    hello()
+  end)
+end
+
+local function preview(tier)
+  ask('/preview', { tier = tier }, function (d, err)
+    if not d or not d.ok then return note(err) end
+    if d.token then S.token = d.token end
+    M.me = d.me
+  end)
+end
+
+---------------------------------------------------------------------------------------------------
+local keyWas = true
+function script.update(dt)
+  M.t = M.t + dt
+  if M.t >= M.nextHello then
+    M.nextHello = M.t + RETRY
+    hello()
+  end
+  if not M.show then return end
+  M.hint, M.noteT = math.max(0, M.hint - dt), math.max(0, M.noteT - dt)
+  local down = ac.isKeyDown(0x11) and ac.isKeyDown(0x10) and ac.isKeyDown(0x55)      -- Ctrl + Shift + U
+  if down and not keyWas then M.open, M.hint = not M.open, 0 end
+  keyWas = down
+  local l = M.login
+  if l then
+    l.left, l.poll = l.left - dt, l.poll - dt
+    if l.poll <= 0 then l.poll = POLL_EVERY; poll() end
+    if l.left <= 0 and M.login == l then M.login = nil; note('That login has expired. Start it again.') end
+  end
+end
+
+local TIER_COLOR = { free = rgbm(0.62, 0.66, 0.73, 1), basic = rgbm(0.30, 0.76, 1, 1), elite = rgbm(1, 0.30, 0.36, 1) }
+local GREY, GREEN, WHITE = rgbm(0.62, 0.66, 0.73, 1), rgbm(0.35, 0.88, 0.50, 1), rgbm(1, 1, 1, 1)
+local TIERS = { free = 'Free', basic = 'Basic', elite = 'Elite' }
+
+local function buttons(list, width)                                   -- a row of equal buttons
+  local w = (width - 6 * (#list - 1)) / #list
+  for i, b in ipairs(list) do
+    if i > 1 then ui.sameLine(0, 6) end
+    if ui.button(b[1], vec2(w, 30)) then b[2]() end
+  end
+end
+
+local function content(width)
+  ui.text('MkElite members · TEST, only you see this · drag here')
+  ui.separator()
+  ui.offsetCursorY(6)
+  local l, me = M.login, M.me
+  if l then
+    ui.text('Finish in your browser. The page has to show this number:')
+    ui.offsetCursorY(4)
+    ui.textColored(l.code, WHITE)
+    ui.offsetCursorY(4)
+    ui.textColored(string.format('Waiting for %s... %d:%02d left', l.provider, math.floor(l.left / 60), math.floor(l.left % 60)), GREY)
+    ui.textColored(l.opened and 'No page? Press Alt+Tab, or paste the link: it is copied.' or 'The link is copied. Paste it in your browser.', GREY)
+    ui.offsetCursorY(8)
+    buttons({ { 'Open the page again', openLink }, { 'Cancel', function () M.login = nil end } }, width)
+    return
+  end
+  ui.text('Your tier: ')
+  ui.sameLine(0, 0)
+  ui.textColored(me.tierName .. (me.preview ~= '' and '  (pretending, really ' .. TIERS[me.realTier] .. ')' or ''), TIER_COLOR[me.tier])
+  for _, k in ipairs(me.links) do
+    ui.textColored(string.format('%s%s: %s, %s', k.provider == 'patreon' and 'Patreon' or 'Discord', k.sim and ' (test)' or '', k.name, k.note), GREY)
+  end
+  if #me.links == 0 then ui.textColored('Not logged in', GREY) end
+  ui.offsetCursorY(8)
+  ui.text('Features')
+  for _, f in ipairs(me.features) do
+    ui.textColored(f.on and 'ON' or 'LOCKED', f.on and GREEN or GREY)
+    ui.sameLine(76)
+    ui.textColored(f.name .. (f.on and '' or '  ·  needs ' .. (TIERS[f.needs] or f.needs)), f.on and WHITE or GREY)
+  end
+  ui.offsetCursorY(8)
+  local real, off = {}, {}
+  for _, p in ipairs(M.providers) do
+    if p.ready then real[#real + 1] = { 'Log in with ' .. p.name, function () login(p.id) end } else off[#off + 1] = p.name end
+  end
+  if #real > 0 then buttons(real, width) end
+  if #off > 0 then ui.textColored('Real login not set up yet: ' .. table.concat(off, ', '), GREY) end
+  if M.tester then
+    ui.offsetCursorY(6)
+    ui.text('Test login (pretend account)')
+    buttons({ { 'Test Discord', function () login('discord', true) end }, { 'Test Patreon', function () login('patreon', true) end } }, width)
+    ui.offsetCursorY(6)
+    ui.text('Pretend to have')
+    buttons({ { 'Free', function () preview('free') end }, { 'Basic', function () preview('basic') end }, { 'Elite', function () preview('elite') end },
+      { 'My real tier', function () preview('') end } }, width)
+  end
+  if #me.links > 0 or S.token ~= '' then
+    ui.offsetCursorY(10)
+    buttons({ { 'Check again', function () hello(true) end }, { 'Log out', logout } }, width)
+  end
+end
+
+local drag
+function script.drawUI()
+  if not M.show then return end
+  local screen = ui.windowSize()
+  if not M.open then
+    if M.hint > 0 then ui.drawText('MkElite members test (only you see this): Ctrl+Shift+U', vec2(24, screen.y * 0.22), rgbm(1, 1, 1, math.min(1, M.hint))) end
+    return
+  end
+  local size = vec2(430, math.min(620, screen.y - 20))
+  local pos = S.winX >= 0 and vec2(S.winX * screen.x, S.winY * screen.y) or vec2((screen.x - size.x) / 2, (screen.y - size.y) * 0.4)
+  local m = ui.mousePos()
+  if drag then
+    if ui.mouseDown(ui.MouseButton.Left) then pos = vec2(m.x - drag.x, m.y - drag.y) else drag = nil end
+  elseif m.x >= pos.x and m.x <= pos.x + size.x and m.y >= pos.y and m.y <= pos.y + 28 and ui.mouseClicked(ui.MouseButton.Left) then
+    drag = vec2(m.x - pos.x, m.y - pos.y)
+  end
+  pos = vec2(math.floor(math.max(0, math.min(screen.x - size.x, pos.x))), math.floor(math.max(0, math.min(screen.y - size.y, pos.y))))
+  if drag then S.winX, S.winY = pos.x / screen.x, pos.y / screen.y end
+  ui.toolWindow('mkeliteMembers', pos, size, false, true, function ()
+    local ok, err = pcall(function ()
+      content(size.x - 40)
+      ui.offsetCursorY(6)
+      if M.noteT > 0 then ui.textColored(M.note, WHITE) end
+      if M.status ~= '' then ui.textColored(M.status, rgbm(1, 0.75, 0.3, 1)) end
+      ui.textColored('Ctrl+Shift+U closes · build ' .. BUILD, rgbm(1, 1, 1, 0.35))
+    end)
+    if not ok and not M.logged then M.logged = true; ac.log('MkElite members: panel failed: ' .. tostring(err)) end
+  end)
+end
+
+if type(__MKMEMBERS_TEST) == 'table' then
+  __MKMEMBERS_TEST.M, __MKMEMBERS_TEST.S, __MKMEMBERS_TEST.unlocked, __MKMEMBERS_TEST.content = M, S, unlocked, content
+end
