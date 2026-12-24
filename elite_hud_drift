@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'drift'
-local HUD_BUILD = '2026-12-23.3'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-24.1'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -6436,17 +6436,98 @@ function DK.title(t)
   if okF then pcall(ui.popFont) end
 end
 
-local resetArmedUntil = nil
-local function settingsUI()
-  if DK.DP then DK.DP.settingsUI(); ui.separator() end
-  DK.title('Modules')
+-- colors the next button: black or white letters, whichever reads better on it; returns how many colors to take back
+function DK.pushButton(c)
+  local n = 0
+  local function push(id, r, g, b) if pcall(ui.pushStyleColor, id, rgbm(r, g, b, 1)) then n = n + 1 end end
+  local light = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+  local dark = light > 0.42
+  push(21, c.r * 0.88, c.g * 0.88, c.b * 0.88)                                             -- Button
+  push(22, math.min(1, c.r + 0.12), math.min(1, c.g + 0.12), math.min(1, c.b + 0.12))      -- ButtonHovered
+  push(23, c.r * 0.70, c.g * 0.70, c.b * 0.70)                                             -- ButtonActive
+  push(0, dark and 0 or 1, dark and 0 or 1, dark and 0 or 1)                               -- Text
+  return n
+end
+
+-- everything about how the HUD looks, where it sits and what is on it, in one place at the top of J
+function DK.themeUI()
+  local function part(t) pcall(function () ui.offsetCursorY(8) end); ui.text(t) end
+  DK.title('Theme: ' .. theme().name)
+  for i, t in ipairs(THEMES) do
+    if (i - 1) % 4 ~= 0 then ui.sameLine() end
+    local label = (t.id == theme().id and '> ' or '') .. t.name .. '##theme_' .. t.id
+    local n = DK.pushButton(t.accent)                    -- each button in its theme's own color
+    if ui.button(label) then DK.setTheme(t.id) end
+    if n > 0 then ui.popStyleColor(n) end
+  end
+  if DK.isEL() then
+    ui.text('ELITE right ring:')
+    for i, n in ipairs({ 'By itself', 'Always map', 'Always drag timer' }) do
+      ui.sameLine(i == 1 and 130 or (i == 2 and 230 or 345))
+      if ui.checkbox(n .. '##elpage', (S.el_page or 0) == i - 1) then S.el_page = i - 1 end
+    end
+  end
+
+  part('POSITION AND SIZE')
+  if ui.checkbox('Hide HUD', S.hidden) then S.hidden = not S.hidden end
+  if ui.checkbox('Edit layout (drag to move, corner/mouse wheel to resize)', editMode) then editMode = not editMode end
+  if ui.button('Reset layout') then
+    for _, m in ipairs(MODULES) do
+      local d = DK.spot(m)
+      S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = d.x, d.y, d.s
+    end
+  end
+  if ui.checkbox('Attach HUD to the car (3D, works with every theme)', S.hud3d) then S.hud3d = not S.hud3d; DK.H3.broken = nil end
+  if S.hud3d then
+    local v3, c3 = ui.slider('##hud3dCurve', (S.hud3dCurve or 1) * 100, 0, 160, '3D curve: %.0f%%')
+    if c3 then S.hud3dCurve = v3 / 100 end
+    for _, q in ipairs({ { 'hud3dZ', -60, 200, 'Back / forward: %.0f' }, { 'hud3dX', -100, 100, 'Left / right: %.0f' }, { 'hud3dY', -100, 100, 'Down / up: %.0f' } }) do
+      local v, ch = ui.slider('##' .. q[1], (S[q[1]] or 0) * 100, q[2], q[3], q[4])
+      if ch then S[q[1]] = v / 100 end
+    end
+    if ui.button('Reset 3D placement') then S.hud3dZ, S.hud3dX, S.hud3dY = 0, 0, 0 end
+    if DK.H3.why then ui.text('Now flat: ' .. DK.H3.why) end
+  end
+
+  part('OPACITY')
+  if ui.checkbox('Fade with throttle', S.throttleFade) then S.throttleFade = not S.throttleFade end
+  if S.throttleFade then
+    local v1, c1 = ui.slider('##fadeMin', S.fadeMin * 100, 0, 100, 'No throttle: %.0f%%')
+    if c1 then S.fadeMin = v1 / 100 end
+    local v2, c2 = ui.slider('##fadeMax', S.fadeMax * 100, 0, 100, 'Full throttle: %.0f%%')
+    if c2 then S.fadeMax = v2 / 100 end
+  else
+    local v0, c0 = ui.slider('##opacity', S.opacity * 100, 5, 100, 'HUD opacity: %.0f%%')
+    if c0 then S.opacity = v0 / 100 end
+  end
+
+  part('SHOWN ON THE HUD')
   for i, m in ipairs(MODULES) do
-    if DK.DP and DK.DP.ids[m.id] then break end          -- those have their own list above
+    if DK.DP and DK.DP.ids[m.id] then break end          -- (listed below)
     if i % 2 == 0 then ui.sameLine(210) end
     if ui.checkbox(m.name, S['on_' .. m.id]) then S['on_' .. m.id] = not S['on_' .. m.id] end
   end
+  if DK.DP then DK.DP.panelsUI() end
+
+  part('DRAG TIMER ROWS')
+  for i, row in ipairs(ROWS) do
+    if i % 2 == 0 then ui.sameLine(210) end
+    local key = 'dts_' .. row.key
+    if ui.checkbox(row.label .. '##dts', S[key]) then S[key] = not S[key] end
+  end
+
+  part('UNITS AND EFFECTS')
+  if ui.checkbox('Show speed in km/h (default MPH)', S.speedKmh) then S.speedKmh = not S.speedKmh end
+  if DK.DP and ui.checkbox('Temperatures in °F', S.dp_tempF) then S.dp_tempF = not S.dp_tempF end
+  if ui.checkbox('Boost gauge shake + flames near max boost', S.boostFx) then S.boostFx = not S.boostFx end
+end
+
+local resetArmedUntil = nil
+local function settingsUI()
+  DK.themeUI()
   ui.separator()
 
+  if DK.DP then DK.DP.settingsUI(); ui.separator() end
   DK.title('Drift mode')
   if FORCE_DRIFT then
     ui.text('Drift server: drift mode is always on here.')
@@ -6552,15 +6633,6 @@ local function settingsUI()
   end
   ui.separator()
 
-  DK.title('Theme: ' .. theme().name)
-  for i, t in ipairs(THEMES) do
-    if (i - 1) % 4 ~= 0 then ui.sameLine() end
-    local label = (t.id == theme().id and '> ' or '') .. t.name .. '##theme_' .. t.id
-    if ui.button(label) then DK.setTheme(t.id) end
-  end
-  ui.separator()
-
-  if ui.checkbox('Hide HUD', S.hidden) then S.hidden = not S.hidden end
   if ui.checkbox('Showcase cameras when parked (10 s with no input)', S.sc_enabled) then S.sc_enabled = not S.sc_enabled end
   DK.title('Keys: click a box, then press a key, wheel or gamepad button')
   local function keyRow(label, b)
@@ -6585,9 +6657,6 @@ local function settingsUI()
     if ui.checkbox('Reminder every 5 minutes (Press L to see leaderboards!)', S.lb_remind) then S.lb_remind = not S.lb_remind end
     if LB.status ~= '' then ui.text('Status: ' .. DK.hideUrls(LB.status)) end
   end
-  ui.separator()
-
-  if ui.checkbox('Show speed in km/h (default MPH)', S.speedKmh) then S.speedKmh = not S.speedKmh end
   ui.separator()
 
   DK.title('Perfect-shift streak sounds')
@@ -6666,30 +6735,12 @@ local function settingsUI()
   DUST.settingsUI()
   ui.separator()
 
-  DK.title('Opacity')
-  if ui.checkbox('Fade with throttle', S.throttleFade) then S.throttleFade = not S.throttleFade end
-  if S.throttleFade then
-    local v1, c1 = ui.slider('##fadeMin', S.fadeMin * 100, 0, 100, 'No throttle: %.0f%%')
-    if c1 then S.fadeMin = v1 / 100 end
-    local v2, c2 = ui.slider('##fadeMax', S.fadeMax * 100, 0, 100, 'Full throttle: %.0f%%')
-    if c2 then S.fadeMax = v2 / 100 end
-  else
-    local v0, c0 = ui.slider('##opacity', S.opacity * 100, 5, 100, 'HUD opacity: %.0f%%')
-    if c0 then S.opacity = v0 / 100 end
-  end
-  ui.separator()
-
   DK.title('Perfect-shift zone starts at')
   local v, changed = ui.slider('##perfect', S.perfect * 100, 70, 99, '%.0f%% of limiter')
   if changed then S.perfect = v / 100 end
   ui.separator()
 
-  DK.title('Drag timer rows')
-  for i, row in ipairs(ROWS) do
-    if i % 2 == 0 then ui.sameLine(210) end
-    local key = 'dts_' .. row.key
-    if ui.checkbox(row.label .. '##dts', S[key]) then S[key] = not S[key] end
-  end
+  DK.title('Drag timer')
   if ui.checkbox('PB sound + NEW PB when you beat your 1/4 mile best', S.pbSound) then S.pbSound = not S.pbSound end
   if ui.button('Reset personal bests') then
     for _, row in ipairs(ROWS) do
@@ -6700,33 +6751,6 @@ local function settingsUI()
   end
   ui.separator()
 
-  if ui.checkbox('Edit layout (drag to move, corner/mouse wheel to resize)', editMode) then editMode = not editMode end
-  if DK.isEL() then
-    ui.text('ELITE right ring:')
-    for i, n in ipairs({ 'By itself', 'Always map', 'Always drag timer' }) do
-      ui.sameLine(i == 1 and 130 or (i == 2 and 230 or 345))
-      if ui.checkbox(n .. '##elpage', (S.el_page or 0) == i - 1) then S.el_page = i - 1 end
-    end
-  end
-  if ui.checkbox('Attach HUD to the car (3D, works with every theme)', S.hud3d) then S.hud3d = not S.hud3d; DK.H3.broken = nil end
-  if S.hud3d then
-    local v3, c3 = ui.slider('##hud3dCurve', (S.hud3dCurve or 1) * 100, 0, 160, '3D curve: %.0f%%')
-    if c3 then S.hud3dCurve = v3 / 100 end
-    for _, q in ipairs({ { 'hud3dZ', -60, 200, 'Back / forward: %.0f' }, { 'hud3dX', -100, 100, 'Left / right: %.0f' }, { 'hud3dY', -100, 100, 'Down / up: %.0f' } }) do
-      local v, ch = ui.slider('##' .. q[1], (S[q[1]] or 0) * 100, q[2], q[3], q[4])
-      if ch then S[q[1]] = v / 100 end
-    end
-    if ui.button('Reset 3D placement') then S.hud3dZ, S.hud3dX, S.hud3dY = 0, 0, 0 end
-    if DK.H3.why then ui.text('Now flat: ' .. DK.H3.why) end
-  end
-  if ui.checkbox('Boost gauge shake + flames near max boost', S.boostFx) then S.boostFx = not S.boostFx end
-  if ui.button('Reset layout') then
-    for _, m in ipairs(MODULES) do
-      local d = DK.spot(m)
-      S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = d.x, d.y, d.s
-    end
-  end
-  ui.sameLine()
   local armed = resetArmedUntil and resetArmedUntil > boostFx.t
   if ui.button(armed and 'Click again to reset EVERYTHING##resetall' or 'Reset ALL settings##resetall') then
     if armed then
@@ -7998,14 +8022,15 @@ DK.DP = (function ()
   local ROW = { { 'dp_tires', 'Tire temps' }, { 'dp_burn', 'Burnout coach' }, { 'dp_trac', 'Traction meter' }, { 'dp_launch', 'Launch report' },
                 { 'dp_delta', 'Live delta' }, { 'dp_slip', 'Time slip' }, { 'dp_gap', 'Rival gap' }, { 'dp_g', 'G-force + wheelie' },
                 { 'dp_cond', 'Track conditions' }, { 'dp_log', 'Run log + dial-in' } }
-  function M.settingsUI()
-    DK.title('Drag Plus')
+  function M.panelsUI()
     if ui.checkbox('Drag Plus: show the features ticked below', S.dp_on) then S.dp_on = not S.dp_on end
     for i, r in ipairs(ROW) do
       if i % 2 == 0 then ui.sameLine(210) end
       if ui.checkbox(r[2] .. '##dpx', S['on_' .. r[1]]) then S['on_' .. r[1]] = not S['on_' .. r[1]] end
     end
-    if ui.checkbox('Temperatures in °F', S.dp_tempF) then S.dp_tempF = not S.dp_tempF end
+  end
+  function M.settingsUI()
+    DK.title('Drag Plus')
     local v1, c1 = ui.slider('##dpWin', S.dp_tireWin, 4, 25, 'Tires ready within %.0f °C of target')
     if c1 then S.dp_tireWin = v1 end
     local v2, c2 = ui.slider('##dpSlip', S.dp_slipSec, 5, 40, 'Time slip stays up: %.0f s')
@@ -8038,7 +8063,7 @@ if rawget(_G, '__MKHUD_TEST') then
   H.shift, H.draft, H.S, H.rating, H.T = shift, draft, S, rating, T
   H.detectDraft = detectDraft
   H.setEdit = function (v) editMode = v end
-  H.settingsUI = settingsUI
+  H.settingsUI, H.THEMES = settingsUI, THEMES
   H.buttons = BTN
   H.settingsOpen = function () return settingsOpen end
   H.imgPath = imgPath
