@@ -14,20 +14,22 @@
 --   SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_damage'
 --   testKeys = 1        ; Ctrl+Shift+1 test hit, Ctrl+Shift+2 repair, Ctrl+Shift+3 status text (default 1 for now)
 --   debris = 1          ; parts and bits thrown in a crash: 0 off ... 1 normal ... 2 twice as many
+--   sparks = 1          ; sparks when a car scrapes the ground or lands on it: 0 off ... 1 normal ... 3 a lot more
 --   drive = 1           ; how strongly damage changes the driving: 0 off ... 1 normal ... 2 brutal
 --   ffb = 1             ; the steering wheel part of it: 0 off ... 1 normal ... 1.5
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-24.1'
+local BUILD = '2026-12-24.2'
 
-local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1 }
+local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1, sparks = 1 }
 pcall(function ()
-  local c = ac.configValues({ testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1 })
+  local c = ac.configValues({ testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1, sparks = 1 })
   CFG.testKeys, CFG.intensity = tonumber(c.testKeys) or 1, tonumber(c.intensity) or 1.25
   CFG.drive, CFG.ffb = tonumber(c.drive) or 1, tonumber(c.ffb) or 1
-  CFG.debris = tonumber(c.debris) or 1
+  CFG.debris, CFG.sparks = tonumber(c.debris) or 1, tonumber(c.sparks) or 1
 end)
 CFG.intensity = math.max(0.3, math.min(2, CFG.intensity))
 CFG.debris = math.max(0, math.min(2, CFG.debris))
+CFG.sparks = math.max(0, math.min(3, CFG.sparks))
 CFG.drive, CFG.ffb = math.max(0, math.min(2, CFG.drive)), math.max(0, math.min(1.5, CFG.ffb))
 
 local SLOW_HIT, FAST_HIT = 20 * 0.44704, 60 * 0.44704      -- m/s lost in a crash: half the damage below, all of it above
@@ -790,21 +792,21 @@ local function runJobs()
       if not job then return end
       local j = job
       j.co = j.co or coroutine.create(function ()
-        if j.kind == 'hits' then applyHits(j.i) elseif j.kind == 'warm' then D.warm(j.i) else readModel(j.i) end
+        if j.kind == 'hits' then applyHits(j.i) elseif j.kind == 'warm' then D.warm(j.i) elseif j.kind == 'under' then D.underside(j.i) else readModel(j.i) end
       end)
     end
     local ok, err = coroutine.resume(job.co)
     if not ok then
       note('car ' .. job.i .. ' failed: ' .. tostring(err))
       local c = state(job.i)
-      if job.kind ~= 'warm' then c.applied, c.failed, c.reading = #c.hits, true, nil end
+      if job.kind ~= 'warm' and job.kind ~= 'under' then c.applied, c.failed, c.reading = #c.hits, true, nil end
       job = nil
     elseif coroutine.status(job.co) == 'dead' then
       local c = state(job.i)
       local again = job.kind == 'hits' and c.applied < #c.hits
       local i, kind = job.i, job.kind
       job = nil
-      if i == 0 and kind ~= 'warm' and c.meshes and not c.warm then queue('warm', 0) end
+      if i == 0 and kind ~= 'warm' and kind ~= 'under' and c.meshes and not c.warm then queue('warm', 0) end
       if again then queue('hits', i, true) end
     end
   end
@@ -1908,6 +1910,230 @@ do
 end
 
 ---------------------------------------------------------------------------------------------------
+-- Sparks from the ground: under every car near the camera a handful of points along the lowest edges (lip, sills,
+-- rear bumper, and the roof for a car on its back) is held against the road. A point that touches it while moving
+-- throws sparks along; one that comes down on it throws a shower. So does an axle that was in the air and lands.
+-- Every PC works this out for itself; nothing is sent.
+---------------------------------------------------------------------------------------------------
+do
+  local RANGE, CARS = 140, 8                             -- m from the camera; at most this many cars, the nearest
+  local TOUCH = 0.012                                    -- m above the road that still counts as touching
+  local FRAME_MAX = 260                                  -- sparks a frame, all cars together
+  local G = { cars = {}, total = 0, left = 0 }
+  D.ground = G
+
+  -- the lowest edges of a car, from the boxes of its parts
+  function D.underside(i)
+    local c, car = state(i), ac.getCar(i)
+    local g = G.cars[i]
+    if not c.meshes or not car or not g then return end
+    local C, S = dims(car)
+    local hx, front, rear, len = S.x / 2, C.z + S.z / 2, C.z - S.z / 2, S.z
+    local list = {}
+    for _, mesh in ipairs(c.meshes) do
+      if not mesh.rest then boxOf(mesh); breathe() end
+      local lo, hi = mesh.lo, mesh.hi
+      -- (not the flat plate some cars carry for their shadow, and nothing hidden)
+      if not mesh.hidden and hi[2] - lo[2] > 0.02 and lo[2] > 0.02 and lo[2] < 0.6 then list[#list + 1] = { lo = lo, hi = hi, big = hi[3] - lo[3] > len * 0.6 } end
+    end
+    local P, lowest = {}, nil
+    for _, b in ipairs(list) do if not lowest or b.lo[2] < lowest then lowest = b.lo[2] end end
+    local function add(kind, x, z)
+      local y
+      for _, b in ipairs(list) do
+        if x > b.lo[1] - 0.18 and x < b.hi[1] + 0.18 and z > b.lo[3] - 0.06 and z < b.hi[3] + 0.06 then
+          local h = b.lo[2] + (b.big and kind == 'sill' and 0.05 or 0)       -- (one part from nose to tail: its lowest spot is the lip)
+          if not y or h < y then y = h end
+        end
+      end
+      if not y or y > 0.40 then y = clamp(lowest and lowest + 0.02 or 0.16, 0.05, 0.30) end      -- (nothing found there: as low as the rest)
+      P[#P + 1] = { kind = kind, x = x, y = y, z = z, lift = 0, out = 1 }
+    end
+    for _, x in ipairs({ -0.62, 0, 0.62 }) do add('front', x * hx, front - (x == 0 and 0.10 or 0.22)) end
+    for _, x in ipairs({ -0.45, 0.45 }) do add('front', x * hx, front - len * 0.27) end
+    for _, x in ipairs({ -0.88, 0.88 }) do add('sill', x * hx, C.z + len * 0.12); add('sill', x * hx, C.z - len * 0.10) end
+    for _, x in ipairs({ -0.6, 0, 0.6 }) do add('rear', x * hx, rear + (x == 0 and 0.08 or 0.16)) end
+    for _, x in ipairs({ -0.55, 0.55 }) do for _, z in ipairs({ 0.05, -0.2 }) do
+      P[#P + 1] = { kind = 'roof', x = x * hx, y = C.y + S.y / 2 - 0.02, z = C.z + z * len, lift = 0, out = 1 }
+    end end
+    for _, z in ipairs({ -0.15, 0.15 }) do for _, x in ipairs({ -0.97, 0.97 }) do
+      P[#P + 1] = { kind = 'side', x = x * hx, y = 0.65, z = C.z + z * len, lift = 0, out = 1 }
+    end end
+    g.P, g.from, g.bent = P, c.meshes, nil
+  end
+
+  local from, down, at, nrm = vec3(), vec3(0, -1, 0), vec3(), vec3()
+  local function road(x, y, z)                           -- height of the ground below, nil = none / a wall
+    from.x, from.y, from.z = x, y + 0.7, z
+    local d = physics.raycastTrack(from, down, 2.2, at, nrm)
+    if not d or d < 0 or nrm.y < 0.6 then return nil end
+    return y + 0.7 - d
+  end
+
+  local hot, long
+  local pos, vel = vec3(), vec3()
+  local function emit(x, y, z, vx, vy, vz, n, strong)
+    n = min(floor(n * CFG.sparks + 0.5), G.left)
+    if n < 1 then return end
+    if not hot then
+      -- two kinds: a dense bright bunch close to the metal, and fewer long ones that fly and bounce along
+      hot = ac.Particles.Sparks({ color = rgbm(3.2, 1.9, 0.75, 1), life = 0.9, size = 0.24, directionSpread = 1.1, positionSpread = 0.10 })
+      long = ac.Particles.Sparks({ color = rgbm(2.6, 1.15, 0.32, 1), life = 2.8, size = 0.30, directionSpread = 0.7, positionSpread = 0.14 })
+    end
+    G.left, G.total = G.left - n, G.total + n
+    pos.x, pos.y, pos.z = x, y, z
+    local few = floor(n * (strong and 0.45 or 0.3))
+    if n - few > 0 then vel.x, vel.y, vel.z = vx, vy, vz; hot:emit(pos, vel, n - few) end
+    if few > 0 then vel.x, vel.y, vel.z = vx * 1.25, vy * 1.6 + 0.6, vz * 1.25; long:emit(pos, vel, few) end
+  end
+
+  local soft = { [0] = true, [1] = true, [2] = true }    -- grass, dirt, snow: nothing to strike sparks from
+  local function softBelow(car, x, z)
+    local w = car.wheels and car.wheels[(z >= 0 and 0 or 2) + (x >= 0 and 0 or 1)]
+    return w and w.surfaceType ~= nil and soft[w.surfaceType] == true or false
+  end
+
+  local function slam(x, y, z, vx, vz, hard)             -- hard: m/s it came down with
+    local n = 14 + 26 * min(6, hard)
+    for a = 1, 3 do
+      local t = (a + (G.total % 7) / 7) * 2.094
+      local out = 1.2 + 0.7 * min(6, hard)
+      emit(x, y + 0.03, z, vx * 0.55 + math.cos(t) * out, 1.4 + 0.55 * min(6, hard), vz * 0.55 + math.sin(t) * out, n / 3, true)
+    end
+  end
+
+  local function one(i, car, dt)
+    local c, g = state(i), G.cars[i]
+    local T, up = car.bodyTransform, car.up
+    local px, py, pz = car.position.x, car.position.y, car.position.z
+    local jump = g.px and (px - g.px) ^ 2 + (py - g.py) ^ 2 + (pz - g.pz) ^ 2 > (car.speedKmh / 3.6 * dt * 3 + 2) ^ 2
+    g.px, g.py, g.pz = px, py, pz
+    if jump or not g.px then g.fresh = true end
+    local upright, over = up.y > 0.5, up.y < 0.35
+    local still = car.speedKmh < 2 and upright
+    g.still = still and (g.still or 0) + dt or 0
+    if g.still > 1.5 then g.fresh = true return end        -- parked: nothing to look for
+    local v = car.velocity
+    -- dents push the edges back too
+    if g.bent ~= c.applied then
+      g.bent = c.applied
+      for _, p in ipairs(g.P) do
+        local x, y, z = p.x, p.y, p.z
+        for k = 1, c.applied do local h = c.hits[k]; if h and not h.low then local f = h.fold; h.fold = 0; x, y, z = D.bend(h, x, y, z); h.fold = f end end
+        p.bx, p.by, p.bz, p.wx = x, min(y, p.y + 0.05), z, nil
+      end
+    end
+    -- axles in the air
+    for a = 1, 2 do
+      local w0, w1 = car.wheels and car.wheels[a * 2 - 2], car.wheels and car.wheels[a * 2 - 1]
+      if w0 and w1 and w0.position and w1.position and upright then
+        local x, y, z = (w0.position.x + w1.position.x) / 2, (w0.position.y + w1.position.y) / 2, (w0.position.z + w1.position.z) / 2
+        local r, q = w0.tyreRadius or 0.33, g[a] or { air = 0, fall = 0 }
+        g[a] = q
+        local y0 = road(x, y, z)
+        local vy = q.y and not g.fresh and (y - q.y) / dt or 0
+        q.y = y
+        if y0 then
+          local h = y - r - y0
+          if h > 0.07 then q.air, q.fall, q.top = q.air + dt, max(q.fall * (1 - 4 * dt), -vy), max(q.top or 0, h)
+          elseif h < 0.03 and q.air > 0 then             -- down again
+            local hard = max(q.fall, -vy)
+            if q.air > 0.12 and hard > 0.7 and (q.top or 0) > 0.09 and not g.fresh then
+              for _, p in ipairs(g.P) do
+                if p.kind == (a == 1 and 'front' or 'rear') and not softBelow(car, p.x, p.z) then
+                  local m = T:transformPoint(vec3(p.bx, p.by, p.bz))
+                  local gy = road(m.x, m.y, m.z)
+                  if gy then slam(m.x, gy, m.z, v.x, v.z, hard * 0.55); p.out = 0 end
+                end
+              end
+              G.lands = (G.lands or 0) + 1
+            end
+            q.air, q.fall, q.top = 0, 0, 0
+          end
+        end
+      end
+    end
+    -- the game itself says that the floor of the car hits the ground (its floor and the lowest metal you see aren't the same)
+    local told, cp = 0, nil
+    pcall(function () if (car.collidedWith or 0) <= 0 then told, cp = car.collisionDepth or 0, car.collisionPosition end end)
+    g.told = max(0, (g.told or 0) - dt)
+    if told > 0 and cp and not still and abs(cp.x) + abs(cp.y) + abs(cp.z) > 0.05 then
+      local m = T:transformPoint(vec3(cp.x, cp.y, cp.z))
+      local gy = road(m.x, m.y, m.z)
+      if gy and abs(m.y - gy) < 0.12 and not softBelow(car, cp.x, cp.z) then
+        local along, fall = sqrt(v.x * v.x + v.z * v.z), max(0, -(g.vy or 0))
+        if g.told <= 0 and fall > 0.6 then slam(m.x, gy, m.z, v.x, v.z, fall) end
+        if along > 1.5 then emit(m.x, gy + 0.02, m.z, v.x * 0.45, 0.9 + 0.045 * min(along, 50), v.z * 0.45, (60 + 24 * min(along, 55)) * dt) end
+        g.told = 0.15
+      end
+    end
+    g.vy = v.y
+    -- the edges
+    for _, p in ipairs(g.P) do
+      local use = (p.kind == 'roof' and over) or (p.kind == 'side' and not upright) or (p.kind ~= 'roof' and p.kind ~= 'side' and up.y > 0.2)
+      if use then
+        local m = T:transformPoint(vec3(p.bx, p.by + p.lift, p.bz))
+        local gy = road(m.x, m.y, m.z)
+        local vx, vy, vz = v.x, v.y, v.z
+        if p.wx and not g.fresh then vx, vy, vz = (m.x - p.wx) / dt, (m.y - p.wy) / dt, (m.z - p.wz) / dt end
+        local h = gy and m.y - gy
+        if h and g.still > 0.7 and not p.set then        -- standing: a car doesn't rest on its lip, so there is some air below
+          p.set = true
+          if h < 0.03 then p.lift = p.lift + 0.03 - h end
+        end
+        local touch = (p.kind == 'roof' or p.kind == 'side') and 0.08 or TOUCH      -- (lying on it: it does touch, whatever the model says)
+        if h and h < touch and h > -0.45 and not g.fresh and not still then
+          if not softBelow(car, p.x, p.z) then
+            local along = sqrt(vx * vx + vz * vz)
+            local hard = -vy - (p.gy and p.wx and (p.gy - gy) / dt or 0)     -- (a rising road counts as coming down on it)
+            if p.out > 0.10 and hard > 0.6 then slam(m.x, gy, m.z, vx, vz, hard) end
+            if along > 1.5 then                          -- scraping: a steady stream, longer and denser with speed
+              p.owe = min((p.owe or 0) + (50 + 24 * min(along, 55)) * dt, 60)
+              local n = floor(p.owe)
+              if n >= 2 then
+                p.owe = p.owe - n
+                local steps = clamp(floor(along * dt / 0.35) + 1, 1, 3)
+                for k = 1, steps do                      -- spread over the way since the last frame, no gaps at speed
+                  local f = (k - 1) / steps
+                  local kick = ((k * 5 + G.total) % 9) / 9 - 0.5
+                  emit(m.x - vx * dt * f, gy + 0.02, m.z - vz * dt * f, vx * 0.45 - vz * 0.10 * kick, 0.9 + 0.045 * min(along, 50), vz * 0.45 + vx * 0.10 * kick, n / steps)
+                end
+              end
+            end
+          end
+          p.out = 0
+        else p.out = min(1, p.out + dt) end
+        p.wx, p.wy, p.wz, p.gy = m.x, m.y, m.z, gy
+      else p.wx, p.out = nil, 1 end
+    end
+    g.fresh = nil
+  end
+
+  function G.update(dt)
+    if CFG.sparks == 0 or not (physics and physics.raycastTrack) then return end
+    G.left = FRAME_MAX
+    local cam, near = ac.getSim().cameraPosition, {}
+    for i = 0, (ac.getSim().carsCount or 1) - 1 do
+      local car = ac.getCar(i)
+      if car and (i == 0 or car.isConnected) then
+        local d = cam and (car.position.x - cam.x) ^ 2 + (car.position.y - cam.y) ^ 2 + (car.position.z - cam.z) ^ 2 or 0
+        if d < RANGE * RANGE then near[#near + 1] = { i = i, car = car, d = d } else G.cars[i] = nil end
+      else G.cars[i] = nil end
+    end
+    table.sort(near, function (a, b) return a.d < b.d end)
+    for n, q in ipairs(near) do
+      if n > CARS then G.cars[q.i] = nil
+      else
+        local c, g = state(q.i), G.cars[q.i] or {}
+        G.cars[q.i] = g
+        if g.P and g.from == c.meshes then one(q.i, q.car, dt)
+        elseif c.meshes and not c.reading then queue('under', q.i) end
+      end
+    end
+  end
+end
+
+---------------------------------------------------------------------------------------------------
 -- Every frame
 ---------------------------------------------------------------------------------------------------
 local started, connected, smokeT, keyWas, showStatus = 0, {}, 0, {}, CFG.testKeys ~= 0
@@ -1992,6 +2218,8 @@ function script.update(dt)
   if not (sim.isPaused or sim.isReplayActive) then
     local okB, errB = pcall(D.debris.update, dt, started)
     if not okB and not D.debrisErr then D.debrisErr = true; note('crash parts failed: ' .. tostring(errB)) end
+    local okS, errS = pcall(D.ground.update, dt)
+    if not okS and not D.sparkErr then D.sparkErr = true; note('ground sparks failed: ' .. tostring(errS)) end
   end
 
   if CFG.testKeys ~= 0 then
