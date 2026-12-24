@@ -15,21 +15,24 @@
 --   testKeys = 1        ; Ctrl+Shift+1 test hit, Ctrl+Shift+2 repair, Ctrl+Shift+3 status text (default 1 for now)
 --   debris = 1          ; parts and bits thrown in a crash: 0 off ... 1 normal ... 2 twice as many
 --   sparks = 1          ; sparks when a car scrapes the ground or lands on it: 0 off ... 1 normal ... 3 a lot more
+--   sparkOffset = 2     ; cm the car's edge has to be pressed into the road before it sparks (higher = later)
 --   drive = 1           ; how strongly damage changes the driving: 0 off ... 1 normal ... 2 brutal
 --   ffb = 1             ; the steering wheel part of it: 0 off ... 1 normal ... 1.5
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-24.3'
+local BUILD = '2026-12-24.4'
 
-local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1, sparks = 1 }
+local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1, sparks = 1, sparkOffset = 2 }
 pcall(function ()
-  local c = ac.configValues({ testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1, sparks = 1 })
+  local c = ac.configValues({ testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1, sparks = 1, sparkOffset = 2 })
   CFG.testKeys, CFG.intensity = tonumber(c.testKeys) or 1, tonumber(c.intensity) or 1.25
   CFG.drive, CFG.ffb = tonumber(c.drive) or 1, tonumber(c.ffb) or 1
   CFG.debris, CFG.sparks = tonumber(c.debris) or 1, tonumber(c.sparks) or 1
+  CFG.sparkOffset = tonumber(c.sparkOffset) or 2
 end)
 CFG.intensity = math.max(0.3, math.min(2, CFG.intensity))
 CFG.debris = math.max(0, math.min(2, CFG.debris))
 CFG.sparks = math.max(0, math.min(3, CFG.sparks))
+CFG.sparkOffset = math.max(-5, math.min(20, CFG.sparkOffset))
 CFG.drive, CFG.ffb = math.max(0, math.min(2, CFG.drive)), math.max(0, math.min(1.5, CFG.ffb))
 
 local SLOW_HIT, FAST_HIT = 20 * 0.44704, 60 * 0.44704      -- m/s lost in a crash: half the damage below, all of it above
@@ -1917,7 +1920,10 @@ end
 ---------------------------------------------------------------------------------------------------
 do
   local RANGE, CARS = 140, 8                             -- m from the camera; at most this many cars, the nearest
-  local TOUCH = 0.012                                    -- m above the road that still counts as touching
+  -- Where an edge really is isn't known exactly: only the box around each part is, and a box can hang lower than the
+  -- metal. So an edge has to go visibly into the road, and a parked car always has PARKED m of air below it.
+  local TOUCH = -CFG.sparkOffset / 100
+  local PARKED = 0.06
   local FRAME_MAX = 260                                  -- sparks a frame, all cars together
   local G = { cars = {}, total = 0, left = 0 }
   D.ground = G
@@ -1939,13 +1945,15 @@ do
     local P, lowest = {}, nil
     for _, b in ipairs(list) do if not lowest or b.lo[2] < lowest then lowest = b.lo[2] end end
     local function add(kind, x, z)
-      local y
+      local y, far
       for _, b in ipairs(list) do
         if x > b.lo[1] - 0.18 and x < b.hi[1] + 0.18 and z > b.lo[3] - 0.06 and z < b.hi[3] + 0.06 then
-          local h = b.lo[2] + (b.big and kind == 'sill' and 0.05 or 0)       -- (one part from nose to tail: its lowest spot is the lip)
-          if not y or h < y then y = h end
+          -- (one part from nose to tail: its lowest spot is the lip, so elsewhere it only counts if there is nothing else)
+          if b.big and kind ~= 'front' then if not far or b.lo[2] < far then far = b.lo[2] end
+          elseif not y or b.lo[2] < y then y = b.lo[2] end
         end
       end
+      if (not y or y > 0.40) and far then y = far + 0.06 end
       if not y or y > 0.40 then y = clamp(lowest and lowest + 0.02 or 0.16, 0.05, 0.30) end      -- (nothing found there: as low as the rest)
       P[#P + 1] = { kind = kind, x = x, y = y, z = z, lift = 0, out = 1 }
     end
@@ -2047,7 +2055,7 @@ do
                   if gy then slam(m.x, gy, m.z, v.x, v.z, hard * 0.55); p.out = 0 end
                 end
               end
-              G.lands = (G.lands or 0) + 1
+              G.lands, G.why = (G.lands or 0) + 1, i == 0 and 'landing' or G.why
             end
             q.air, q.fall, q.top = 0, 0, 0
           end
@@ -2063,13 +2071,15 @@ do
       local gy = road(m.x, m.y, m.z)
       if gy and abs(m.y - gy) < 0.12 and not softBelow(car, cp.x, cp.z) then
         local along, fall = sqrt(v.x * v.x + v.z * v.z), max(0, -(g.vy or 0))
-        if g.told <= 0 and fall > 0.6 then slam(m.x, gy, m.z, v.x, v.z, fall) end
-        if along > 1.5 then emit(m.x, gy + 0.07, m.z, v.x * 0.45, 1.3 + 0.06 * min(along, 50), v.z * 0.45, (60 + 24 * min(along, 55)) * dt) end
+        local seen = not g.low or g.low < TOUCH + 0.02 or not upright
+        if g.told <= 0 and fall > (seen and 0.6 or 1.2) then slam(m.x, gy, m.z, v.x, v.z, fall); G.why = i == 0 and 'hard landing' or G.why end
+        if along > 1.5 and seen then emit(m.x, gy + 0.07, m.z, v.x * 0.45, 1.3 + 0.06 * min(along, 50), v.z * 0.45, (60 + 24 * min(along, 55)) * dt) end
         g.told = 0.15
       end
     end
     g.vy = v.y
     -- the edges
+    local lowest, lowP
     for _, p in ipairs(g.P) do
       local use = (p.kind == 'roof' and over) or (p.kind == 'side' and not upright) or (p.kind ~= 'roof' and p.kind ~= 'side' and up.y > 0.2)
       if use then
@@ -2080,9 +2090,10 @@ do
         local h = gy and m.y - gy
         if h and g.still > 0.7 and not p.set then        -- standing: a car doesn't rest on its lip, so there is some air below
           p.set = true
-          if h < 0.03 then p.lift = p.lift + 0.03 - h end
+          if h < PARKED then p.lift = p.lift + PARKED - h end
         end
         local touch = (p.kind == 'roof' or p.kind == 'side') and 0.08 or TOUCH      -- (lying on it: it does touch, whatever the model says)
+        if h and upright and (not lowest or h < lowest) then lowest, lowP = h, p.kind end
         if h and h < touch and h > -0.45 and not g.fresh and not still then
           if not softBelow(car, p.x, p.z) then
             local along = sqrt(vx * vx + vz * vz)
@@ -2102,11 +2113,12 @@ do
               end
             end
           end
-          p.out = 0
+          p.out, G.why = 0, i == 0 and p.kind .. ' edge' or G.why
         else p.out = min(1, p.out + dt) end
         p.wx, p.wy, p.wz, p.gy = m.x, m.y, m.z, gy
       else p.wx, p.out = nil, 1 end
     end
+    g.low, g.lowP = lowest, lowP
     g.fresh = nil
   end
 
@@ -2240,6 +2252,8 @@ function script.drawUI()
   local m = c.meshes and (#c.meshes .. ' parts') or (c.failed and 'could not read this car' or 'reading the car...')
   if D.stats.noVerts > 0 then m = m .. string.format(', encrypted: %s', c.pack and c.pack.n .. ' crumpled panels packed' or 'moved as whole pieces (no damage pack in this car)') end
   ui.text(string.format('Your car: %s   hits: %d   last dent took %.0f ms', m, #c.hits, D.stats.ms or 0))
+  local g = D.ground and D.ground.cars[0]
+  if g and g.low then ui.text(string.format('Ground: lowest is the %s edge, %.1f cm above the road   last sparks from: %s', g.lowP, g.low * 100, D.ground.why or 'nothing yet')) end
   local w = c.wheels
   if w and w.any then
     ui.setCursor(vec2(40, 158))
