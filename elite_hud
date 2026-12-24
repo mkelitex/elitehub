@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-24.2'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-24.3'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -287,8 +287,8 @@ local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer =
   cu_tick = true,         -- cut up: tick sound while driving oncoming
   cu_best = 0,            -- best cut up run
   dp_on = true, dp_tempF = true, dp_tireWin = 12, dp_slipSec = 15, dp_dial = 0,    -- Drag Plus (temperature window in °C)
-  hud3d = false, hud3dCurve = 1.0,                 -- HUD floats in 3D at the car; how much it wraps around you
-  hud3dZ = 0, hud3dX = 0, hud3dY = 0,              -- moved forward / right / up, in parts of its distance from you
+  hud3d = false, hud3dCurve = 1.6,                 -- HUD floats in 3D at the car; how much it wraps around you
+  hud3dZ = 0.38, hud3dX = 0, hud3dY = -0.06,              -- moved forward / right / up, in parts of its distance from you
   el_col = 'red', el_r = 0.16, el_g = 0.62, el_b = 1.0,         -- ELITE color: one of the ten, or 'own' (the wheel)
   el_two = false, el_col2 = 'blue', el_r2 = 1.0, el_g2 = 0.45, el_b2 = 0.10,   -- a second color for the right ring
   el_glow = 1.0, el_glass = 1.0,                   -- ELITE: strength of the glow, darkness of the glass
@@ -6613,7 +6613,9 @@ function DK.themeUI()
       local v, ch = ui.slider('##' .. q[1], (S[q[1]] or 0) * 100, q[2], q[3], q[4])
       if ch then S[q[1]] = v / 100 end
     end
-    if ui.button('Reset 3D placement') then S.hud3dZ, S.hud3dX, S.hud3dY = 0, 0, 0 end
+    if ui.button('Reset 3D placement') then
+      for _, k in ipairs({ 'hud3dCurve', 'hud3dZ', 'hud3dX', 'hud3dY' }) do S[k] = defaults[k] end
+    end
     if DK.H3.why then ui.text('Now flat: ' .. DK.H3.why) end
   end
 
