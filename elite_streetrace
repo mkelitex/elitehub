@@ -55,7 +55,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-23.10'
+local BUILD = '2026-12-24.1'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -2830,7 +2830,7 @@ end
 RUSH = { FILM = { a = 'F-----F-FFF-', b = '-F-----F-FFF', c = 'F-F-----F-FF', d = 'FF-F-----F-F', e = 'FFF-F-----F-', f = '-FFF-F-----F' },
   FROM_M = 4.7, TO_M = 15.0, WIDE_M = 3.1,           -- where they stand: ahead of the race spot, to each side of the middle
   PEOPLE = 76, OTHERS = 14,                          -- how many, and how many of them without a phone
-  GIRL_M = 0.95, MOVED_M = 0.7 }                     -- room around the starter; both cars have rolled this far = launched
+  GIRL_M = 0.95, OUT_M = 0.5 }                       -- room around the starter; launched = this far out of the front of the staging box
 RUSH.SIDE_M = 3.9                                    -- further out than this they may be beside the boxes
 
 function RUSH.place(x, z)                            -- ahead of the race spot, to the side (lane 1 / lane 2)
@@ -2839,14 +2839,15 @@ function RUSH.place(x, z)                            -- ahead of the race spot, 
 end
 function RUSH.world(ahead, side) return SC.cx + SC.fx * ahead + SC.sx * side, SC.cz + SC.fz * ahead + SC.sz * side end
 
-function RUSH.cars()                                 -- the cars of this race, and whether all of them have launched
+function RUSH.left(ahead) return ahead >= CFG.STAGE_AHEAD_M + CFG.BOX_LENGTH_M * 0.5 + RUSH.OUT_M end
+function RUSH.cars()                                 -- the cars of this race, and how many of them have left the staging box forwards
   local n, past, mx, mz = 0, 0, 0, 0
   for _, sid in ipairs({ R.a, R.b }) do
     local c = sid >= 0 and U.carBySid(sid)
     if c then
       local ahead, side = RUSH.place(c.position.x, c.position.z)
       n, mx, mz = n + 1, mx + c.position.x, mz + c.position.z
-      if ahead >= CFG.STAGE_AHEAD_M + RUSH.MOVED_M and math.abs(side) < 12 then past = past + 1 end
+      if RUSH.left(ahead) and math.abs(side) < 12 then past = past + 1 end
     end
   end
   return n, past, n > 0 and mx / n, n > 0 and mz / n
@@ -2856,15 +2857,15 @@ function RUSH.update()
   if R.state ~= 'RACE' or RUSH.done == R.go or CFG.CROWD_RUSH_S <= 0 or not SC.ok then return end
   local now = U.now()
   if now < R.go then return end
-  local n, past = RUSH.cars()
-  local test = CFG.TEST_MODE ~= 0
-  if n > 0 and past == n and (test or n == 2) or test and now > R.go + 1900 then
+  local _, past = RUSH.cars()
+  -- both cars have to be on their way; in test mode one is enough. A car that stays in its box never sets this off
+  if past >= (CFG.TEST_MODE ~= 0 and 1 or 2) then
     RUSH.done = R.go
-    if now < R.go + 15000 then RUSH.go(math.floor(R.go / 100) % 100000, past < n) end
+    if now < R.go + 15000 then RUSH.go(math.floor(R.go / 100) % 100000) end
   elseif now > R.go + 15000 then RUSH.done = R.go end  -- somebody never got going
 end
 
-function RUSH.go(seed, anyway)
+function RUSH.go(seed)
   -- the same people on every PC: chosen by numbers, not by chance
   local function dice(id, k) return ((id * 0.61803 + seed * 0.7548 + k * 0.5698) * 7.13) % 1 end
   local sides, spots = { {}, {} }, { { CFG.STARTER_AHEAD_M, 0 } }
@@ -2923,7 +2924,7 @@ function RUSH.go(seed, anyway)
             a.base, a.rush, a.tw = a.home, 'go', 1
             a.home = { x = x, z = z, y = PED.floor(x, a.y, z) or a.y, fx = SC.fx, fz = SC.fz }
             a.wait, a.top, a.late = PED.t + 0.12 * dice(p.id, 4), 5.0 + 1.1 * dice(p.id, 5), 0.1
-            a.held, a.spot = not anyway, ahead
+            a.held, a.spot = true, ahead
           end
         end
       end
@@ -2953,7 +2954,8 @@ function RUSH.clear(a)
       if c.sid == sid then
         local ahead = RUSH.place(c.x, c.z)
         local v = c.vx * SC.fx + c.vz * SC.fz
-        if ahead - c.hl + v * time + (v > 1 and 1.5 * time * time or 0) < a.spot + 0.1 then return false end
+        -- test mode: the second car may still stand in its box, that is behind everybody's spot
+        if (CFG.TEST_MODE == 0 or RUSH.left(ahead)) and ahead - c.hl + v * time + (v > 1 and 1.5 * time * time or 0) < a.spot + 0.1 then return false end
       end
     end
   end
