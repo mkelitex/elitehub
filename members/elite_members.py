@@ -22,6 +22,14 @@ completely invisible.
   sudo elite-members feature drift_smoke elite "Drift smoke"      add or change one
   sudo elite-members feature drift_smoke remove
   sudo elite-members mode test | live | off     who sees it: testers only, everybody, nobody
+  sudo elite-members protect                    finds the AssettoServers on this machine and locks their paid cars
+  sudo elite-members unprotect                  takes that out again
+  sudo elite-members cars                       which car needs which tier
+  sudo elite-members car sayrx_mustang_darkhorse_blackedout elite      free, basic or elite
+  sudo elite-members online                     who sits in a paid car right now, and whether he may
+
+The car lock is enforced here, not in the player's game: AssettoServer tells this service who (Steam ID) joined in which
+car, over Assetto Corsa's normal server plugin protocol, and is told to kick whoever has no right to it.
 """
 
 import argparse
@@ -34,7 +42,9 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
+import struct
 import sys
 import tempfile
 import threading
@@ -46,7 +56,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 
-VERSION = '1.0'
+VERSION = '1.1'
 AGENT = 'MkEliteMembers (https://github.com/mkelitex/elitehub, %s)' % VERSION
 TIERS = ('free', 'basic', 'elite')
 TIER_NAMES = {'free': 'Free', 'basic': 'Basic', 'elite': 'Elite'}
@@ -54,9 +64,13 @@ PROVIDERS = ('discord', 'patreon')
 PROVIDER_NAMES = {'discord': 'Discord', 'patreon': 'Patreon'}
 
 ATTEMPT_S = 600                # a login has to be finished in 10 minutes
-RECHECK_S = 6 * 3600           # how often a login's tier is looked up again
+RECHECK_S = 600                # how often a login's tier is looked up again
 GRACE_S = 72 * 3600            # Discord / Patreon not reachable: the last known tier counts this long
 FORCE_GAP_S = 8                # "check again" at most this often
+LOGIN_S = 180                  # somebody without the tier may sit parked in a paid car this long, to log in
+AGAIN_S = 60                   # ... only this long if he was kicked out of one in the last half hour
+ENDED_S = 30                   # subscription ended while driving: this long until the kick
+DRIVE_KMH = 18                 # faster than this without the tier = he got round the parked car: out at once
 STEAM_RE = re.compile(r'^7656\d{13}$')
 
 DEFAULT_FEATURES = [           # placeholders until it's decided what each tier gets
@@ -72,6 +86,7 @@ DEFAULT_CONFIG = {
     'discord': {'client_id': '', 'client_secret': '', 'guild_id': '', 'roles': {'basic': [], 'elite': []}},
     'patreon': {'client_id': '', 'client_secret': '', 'campaign_id': '', 'tiers': {'basic': [], 'elite': []}},
     'features': DEFAULT_FEATURES,
+    'cars': {'mkelite_honda_nsx_streetlegends': 'basic', 'sayrx_mustang_darkhorse_blackedout': 'elite'},
 }
 
 REAL = {
@@ -350,6 +365,7 @@ class Service:
         self.lock = threading.Lock()
         self.rate, self.busy = {}, set()
         self.now = time.time                     # the self test turns this clock
+        self.guard = None
         connect(folder).close()
 
     # -- small things
@@ -430,6 +446,34 @@ class Service:
         return {'tier': tier, 'tierName': TIER_NAMES[tier], 'realTier': real, 'preview': preview, 'links': links,
                 'features': [{'id': f['id'], 'name': f['name'], 'needs': f['needs'], 'on': rank(tier) >= rank(f['needs'])}
                              for f in cfg['features'] if f.get('needs') in TIERS]}
+
+    def cars(self):
+        return {str(k).lower(): v for k, v in self.config.get()['cars'].items() if v in ('basic', 'elite')}
+
+    def of_player(self, db, player):
+        """what this Steam ID has, from any login ever made for it. (the profile, its description)"""
+        best = None
+        for p in db.execute('SELECT * FROM profiles WHERE player=? ORDER BY seen DESC', (player,)).fetchall():
+            me = self.describe(db, p)
+            if me['preview']:
+                return p, me
+            if not best or rank(me['tier']) > rank(best[1]['tier']):
+                best = p, me
+        return best or (None, None)
+
+    def recheck_player(self, player):
+        """asks Discord / Patreon again about everything this player logged in with (at most every RECHECK_S)"""
+        db = connect(self.folder)
+        try:
+            links = db.execute('SELECT provider, account FROM links WHERE profile IN (SELECT id FROM profiles WHERE player=?)', (player,)).fetchall()
+        finally:
+            db.close()
+        for l in links:
+            self.check_link(l['provider'], l['account'])
+
+    def logging_in(self, player):
+        with self.lock:
+            return any(a['player'] == player and a['state'] == 'waiting' and a.get('oauth') is not None and self.now() - a['born'] < ATTEMPT_S for a in self.attempts.values())
 
     def check_link(self, provider, account, force=False):
         """asks Discord / Patreon again. Trouble on their side changes nothing, a real "no" does."""
@@ -513,6 +557,14 @@ class Service:
                 out['me'] = self.describe(db, p)
             elif token:
                 out['forget'] = True             # logged out here, or used from another Steam account
+            if 'me' not in out and STEAM_RE.match(player):
+                # new PC, new install: his login is known by the Steam ID. Only the tier is told, not the account names
+                _, me = self.of_player(db, player)
+                if me and me['links']:
+                    out['me'] = dict(me, links=[dict(l, name='logged in') for l in me['links']])
+            out['cars'] = self.cars()
+            if self.guard:
+                out['guard'] = self.guard.told(player)
             if 'me' not in out:
                 out['guest'] = {'tier': 'free', 'tierName': 'Free', 'realTier': 'free', 'preview': '', 'links': [],
                                 'features': [dict(id=f['id'], name=f['name'], needs=f['needs'], on=f['needs'] == 'free')
@@ -561,11 +613,13 @@ class Service:
         db = connect(self.folder)
         try:
             p = self.profile(db, str(d.get('token') or '')[:100])
-            if p:
-                db.execute('DELETE FROM links WHERE profile=?', (p['id'],))
-                db.execute('DELETE FROM profiles WHERE id=?', (p['id'],))
-                db.commit()
-                log(f"{p['name']} logged out")
+            if not p:
+                return 409, {'ok': False, 'error': 'Log in once on this PC first, then you can log out'}
+            for q in db.execute('SELECT id FROM profiles WHERE player=? OR id=?', (p['player'], p['id'])).fetchall():
+                db.execute('DELETE FROM links WHERE profile=?', (q['id'],))
+                db.execute('DELETE FROM profiles WHERE id=?', (q['id'],))
+            db.commit()
+            log(f"{p['name']} logged out")
             return 200, {'ok': True}
         finally:
             db.close()
@@ -665,6 +719,423 @@ class Service:
 
 
 # ---------------------------------------------------------------------------
+# The guard: watches the paid cars of every AssettoServer on this machine
+# ---------------------------------------------------------------------------
+class Reader:
+    def __init__(self, b):
+        self.b, self.i = b, 0
+
+    def take(self, n):
+        if self.i + n > len(self.b):
+            raise ValueError('short packet')
+        self.i += n
+        return self.b[self.i - n:self.i]
+
+    def byte(self):
+        return self.take(1)[0]
+
+    def text(self):
+        return self.take(self.byte()).decode('utf-8', 'replace')
+
+    def wide(self):
+        return self.take(4 * self.byte()).decode('utf-32-le', 'replace')
+
+
+class Seat:
+    """one player in one car of one server"""
+    def __init__(self, guid, name, model, now):
+        self.guid, self.name, self.model, self.since = guid, clean(name), model.lower(), now
+        self.loaded = self.had = self.extended = False
+        self.deadline = self.kick = None
+        self.fast = self.asked = 0
+        self.told, self.state = set(), ''
+
+
+class Guard:
+    NEW_SESSION, JOINED, LEFT, UPDATE, INFO, VERSION_, LOADED = 0x32, 0x33, 0x34, 0x35, 0x36, 0x38, 0x3A
+    GET_INFO, SEND_CHAT, KICK = 0xC9, 0xCA, 0xCE
+
+    def __init__(self, service, port):
+        self.sv, self.now = service, service.now
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(('127.0.0.1', port))              # this machine only: nobody outside can talk to it
+        self.sock.settimeout(0.25)
+        self.servers, self.kicked, self.lock, self.stop, self.beat = {}, {}, threading.RLock(), False, 0
+        service.guard = self
+
+    def send(self, addr, *parts):
+        try:
+            self.sock.sendto(b''.join(parts), addr)
+        except OSError:
+            pass
+
+    def chat(self, addr, sid, text):
+        text = text[:200]
+        self.send(addr, bytes((self.SEND_CHAT, sid, len(text))), text.encode('utf-32-le'))
+
+    def run(self):
+        while not self.stop:
+            try:
+                data, addr = self.sock.recvfrom(2048)
+                with self.lock:
+                    self.packet(addr, data)
+            except (socket.timeout, ConnectionError):
+                pass
+            except OSError:
+                if self.stop:
+                    return
+            except (ValueError, struct.error, IndexError):
+                pass                                     # not a packet we know
+            if abs(self.now() - self.beat) >= 1:
+                self.beat = self.now()
+                try:
+                    with self.lock:
+                        self.tick()
+                except Exception as e:
+                    log(f'guard: {type(e).__name__}: {e}')
+
+    def packet(self, addr, data):
+        r = Reader(data)
+        kind = r.byte()
+        if kind == self.VERSION_:                        # the server has just started: nobody is on it yet
+            self.servers[addr] = {}
+            log(f'guard: a server on this machine is connected (plugin port {addr[1]})')
+            return
+        seats = self.servers.setdefault(addr, {})
+        if kind == self.JOINED:
+            name, guid, sid = r.wide(), r.wide(), r.byte()
+            seats[sid] = Seat(guid, name, r.text(), self.now())
+        elif kind == self.LEFT:
+            r.wide(), r.wide()
+            seats.pop(r.byte(), None)
+        elif kind == self.LOADED:
+            sid = r.byte()
+            if sid in seats:
+                seats[sid].loaded = True
+        elif kind == self.UPDATE:
+            sid = r.byte()
+            r.take(12)
+            v = struct.unpack('<3f', r.take(12))
+            seat = seats.get(sid)
+            if seat is None:                             # this service was restarted meanwhile: ask who that is
+                self.send(addr, bytes((self.GET_INFO, sid)))
+                return
+            seat.loaded = True
+            kmh = 3.6 * sum(x * x for x in v) ** 0.5
+            seat.fast = seat.fast + 1 if kmh > DRIVE_KMH else 0
+        elif kind == self.INFO:
+            sid, on, model = r.byte(), r.byte(), r.wide()
+            r.wide()
+            name, _, guid = r.wide(), r.wide(), r.wide()
+            if on and guid and (sid not in seats or seats[sid].guid != guid):
+                seats[sid] = Seat(guid, name, model, self.now())
+                seats[sid].loaded = True
+
+    def tick(self):
+        cars, mode, now, db = self.sv.cars(), self.sv.config.get()['mode'], self.now(), None
+        self.kicked = {g: t for g, t in self.kicked.items() if now - t < 1800}
+        try:
+            for addr, seats in self.servers.items():
+                for sid, seat in seats.items():
+                    need = cars.get(seat.model)
+                    if not need or mode == 'off':
+                        seat.deadline, seat.state = None, ''
+                        continue
+                    db = db or connect(self.sv.folder)
+                    if mode != 'live' and not self.sv.tester(db, seat.guid, seat.name):
+                        seat.deadline, seat.state = None, ''
+                        continue
+                    self.judge(db, addr, sid, seat, need, now)
+        finally:
+            if db:
+                db.close()
+
+    def judge(self, db, addr, sid, seat, need, now):
+        N = TIER_NAMES[need]
+        _, me = self.sv.of_player(db, seat.guid)
+        if me and me['links'] and now - seat.asked >= RECHECK_S:
+            seat.asked = now                             # in the background; the answer counts from the next second on
+            threading.Thread(target=self.sv.recheck_player, args=(seat.guid,), daemon=True).start()
+        if me and rank(me['tier']) >= rank(need):
+            if seat.deadline:
+                self.chat(addr, sid, f'{N} confirmed. Have fun!')
+            seat.had, seat.deadline, seat.state, seat.extended = True, None, 'ok', False
+            seat.told = set()
+            return
+        seat.state = 'waiting'
+        if not seat.loaded:
+            return
+        if seat.deadline is None:
+            grace = ENDED_S if seat.had else AGAIN_S if seat.guid in self.kicked else LOGIN_S
+            seat.deadline = now + grace
+            if seat.had:
+                self.chat(addr, sid, f'Your {N} membership is no longer active. You will be removed from this car in {grace} seconds.')
+                log(f'guard: {seat.name} ({seat.guid}) lost {N} while in {seat.model}')
+            else:
+                self.chat(addr, sid, f'This car needs {N}. Log in with the window on your screen within {grace} seconds, or join in a free car.')
+        if not seat.had and not seat.extended and self.sv.logging_in(seat.guid):
+            seat.extended = True                         # he is on the Discord / Patreon page right now
+            seat.deadline = max(seat.deadline, now + 120)
+        if seat.fast >= 3 and not seat.had and 'drive' not in seat.told:
+            seat.told.add('drive')                       # (a push from another car is over sooner)
+            seat.deadline = min(seat.deadline, now + 3)
+            self.chat(addr, sid, f'This car can\'t be driven without {N}.')
+        left = seat.deadline - now
+        for mark in (60, 15):
+            if left <= mark and mark not in seat.told:
+                seat.told.add(mark)
+                if left > mark - 5 and not seat.had:
+                    self.chat(addr, sid, f'{mark} seconds left to log in.')
+        if left <= 0 and (seat.kick is None or now - seat.kick >= 5):
+            if seat.kick is None:
+                log(f'guard: kicked {seat.name} ({seat.guid}) from {seat.model}: needs {N}, has {TIER_NAMES[me["tier"]] if me else "no login"}')
+            seat.kick = now
+            self.kicked[seat.guid] = now
+            self.send(addr, bytes((self.KICK, sid)))
+
+    def told(self, player):
+        """for the player's own window: how long he may stay"""
+        with self.lock:
+            for seats in self.servers.values():
+                for seat in seats.values():
+                    if seat.guid == player and seat.state:
+                        return {'on': True, 'left': None if seat.deadline is None else max(0, int(seat.deadline - self.now()))}
+            return {'on': bool(self.servers)}
+
+    def online(self):
+        cars = self.sv.cars()
+        with self.lock:
+            return {'servers': len(self.servers), 'seats': [{'name': x.name, 'id': x.guid, 'car': x.model, 'needs': cars[x.model], 'state': x.state or 'not checked (test mode)',
+                                                             'left': None if x.deadline is None else max(0, int(x.deadline - self.now()))}
+                                                            for seats in self.servers.values() for x in seats.values() if x.model in cars]}
+
+    def close(self):
+        self.stop = True
+        self.sock.close()
+
+
+# ---------------------------------------------------------------------------
+# protect: puts the lock into the settings of the AssettoServers on this machine
+# ---------------------------------------------------------------------------
+SCRIPT_URL = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_members'
+
+
+def running_servers():
+    """settings folders of the AssettoServers that run right now"""
+    found = []
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            args = open(f'/proc/{pid}/cmdline', 'rb').read().decode('utf-8', 'replace').split('\0')
+            if not any(os.path.basename(a) in ('AssettoServer', 'AssettoServer.dll') for a in args[:2]):
+                continue
+            cwd, cfg = os.readlink(f'/proc/{pid}/cwd'), 'cfg'
+            for i, a in enumerate(args[:-1]):
+                if a in ('-p', '--preset') and args[i + 1]:
+                    cfg = os.path.join('presets', args[i + 1])
+            folder = os.path.join(cwd, cfg)
+            if os.path.isfile(os.path.join(folder, 'server_cfg.ini')) and folder not in found:
+                found.append(folder)
+        except OSError:
+            continue
+    return sorted(found)
+
+
+def settings_folder(path):
+    path = os.path.abspath(os.path.expanduser(path))
+    for p in (path, os.path.join(path, 'cfg'), os.path.dirname(path)):
+        if os.path.isfile(os.path.join(p, 'server_cfg.ini')):
+            return p
+    return None
+
+
+def read_text(path):
+    with open(path, 'rb') as f:
+        return f.read().decode('utf-8-sig', 'surrogateescape')
+
+
+def write_text(path, text):
+    """in place, so owner and rights stay; the first version is kept next to it"""
+    if os.path.exists(path) and not os.path.exists(path + '.before-members'):
+        shutil.copy2(path, path + '.before-members')
+    with open(path, 'wb') as f:
+        f.write(text.encode('utf-8', 'surrogateescape'))
+
+
+def ini_get(text, section, key):
+    inside = False
+    for line in text.splitlines():
+        t = line.strip()
+        if t.startswith('['):
+            inside = t[1:].split(']')[0].strip().upper() == section
+        elif inside and t.split('=')[0].strip().upper() == key and '=' in t:
+            return t.split('=', 1)[1].split(';')[0].strip()
+    return ''
+
+
+def ini_set(text, section, values):
+    nl = '\r\n' if '\r\n' in text else '\n'
+    out, inside, todo = [], False, dict(values)
+
+    def rest():
+        at = len(out)
+        while at and not out[at - 1].strip():
+            at -= 1
+        out[at:at] = [f'{k}={v}' for k, v in todo.items()]
+        todo.clear()
+    for line in text.splitlines():
+        t = line.strip()
+        if t.startswith('['):
+            if inside:
+                rest()
+            inside = t[1:].split(']')[0].strip().upper() == section
+        elif inside and '=' in t and t.split('=')[0].strip().upper() in values:
+            k = t.split('=')[0].strip().upper()
+            if k in todo:
+                out.append(f'{k}={todo.pop(k)}')
+            continue
+        out.append(line)
+    if inside:
+        rest()
+    if todo:
+        raise ValueError(f'no [{section}] in it')
+    return nl.join(out) + nl
+
+
+def without_script(text):
+    """csp_extra_options.ini without our script's section"""
+    parts = re.split(r'(?m)^(?=[ \t]*\[)', text)
+    return ''.join(p for p in parts if not (p.lstrip().upper().startswith('[SCRIPT_') and re.search(r'(?m)^\s*SCRIPT\s*=.*/elite_members\b', p)))
+
+
+def free_udp_port(folder, taken):
+    p = 20000 + int(digest(folder)[:6], 16) % 9000
+    while True:
+        if p not in taken:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as x:
+                try:
+                    x.bind(('0.0.0.0', p))
+                    return p
+                except OSError:
+                    pass
+        p += 1
+
+
+LEGACY = re.compile(r'(?im)^EnableLegacyPluginInterface[ \t]*:[ \t]*([^\s#]*)[^\r\n]*')
+
+
+def plugin_port(folder, on=None):                        # AssettoServer's own switch for its plugin port; on=None only looks
+    path = os.path.join(folder, 'extra_cfg.yml')
+    text = read_text(path) if os.path.exists(path) else ''
+    m = LEGACY.search(text)
+    if on is None:
+        return bool(m) and m.group(1).lower() == 'true'
+    if not m and not on:
+        return
+    line, nl = 'EnableLegacyPluginInterface: ' + ('true' if on else 'false'), '\r\n' if '\r\n' in text else '\n'
+    if m:
+        text = text[:m.start()] + line + text[m.end():]
+    else:                                                # before the first setting, after comments and a leading ---
+        lines, at = text.split(nl), 0
+        while at < len(lines) and (not lines[at].strip() or lines[at].startswith(('#', '%', '---'))):
+            at += 1
+        if at == len(lines):
+            at = len(lines) - (1 if lines and not lines[-1] else 0)
+        text = nl.join(lines[:at] + [line] + lines[at:])
+    new = not os.path.exists(path)
+    write_text(path, text)
+    if new:
+        st = os.stat(os.path.join(folder, 'server_cfg.ini'))
+        os.chown(path, st.st_uid, st.st_gid)
+
+
+def protect(folder, public_url, port, taken=()):
+    cfg, csp = os.path.join(folder, 'server_cfg.ini'), os.path.join(folder, 'csp_extra_options.ini')
+    text, ours = read_text(cfg), f'127.0.0.1:{port}'
+    old, local = ini_get(text, 'SERVER', 'UDP_PLUGIN_ADDRESS'), ini_get(text, 'SERVER', 'UDP_PLUGIN_LOCAL_PORT')
+    if old and old != ours and local not in ('', '0') and plugin_port(folder):
+        raise ValueError(f'another tool already uses the plugin port of this server ({old}). Tell Claude which one it is.')
+    if old != ours or local in ('', '0') or int(local) in taken:
+        local = str(free_udp_port(folder, taken))
+    write_text(cfg, ini_set(text, 'SERVER', {'UDP_PLUGIN_LOCAL_PORT': local, 'UDP_PLUGIN_ADDRESS': ours}))
+    plugin_port(folder, True)
+    have = read_text(csp) if os.path.exists(csp) else ''
+    nl = '\r\n' if '\r\n' in have else '\n'
+    rest = without_script(have).rstrip()
+    write_text(csp, (rest + nl * 2 if rest else '') + nl.join(('[SCRIPT_ELITEMEMBERS]', f"SCRIPT = '{SCRIPT_URL}'", f"MEMBERS_URL = '{public_url}'", '')))
+    if os.path.exists(csp) and not have:                # a new file belongs to whoever owns the settings
+        st = os.stat(cfg)
+        os.chown(csp, st.st_uid, st.st_gid)
+    return int(local)
+
+
+def unprotect(folder, port):
+    cfg, csp = os.path.join(folder, 'server_cfg.ini'), os.path.join(folder, 'csp_extra_options.ini')
+    text = read_text(cfg)
+    if ini_get(text, 'SERVER', 'UDP_PLUGIN_ADDRESS') == f'127.0.0.1:{port}':
+        write_text(cfg, ini_set(text, 'SERVER', {'UDP_PLUGIN_LOCAL_PORT': '0', 'UDP_PLUGIN_ADDRESS': ''}))
+        plugin_port(folder, False)
+    if os.path.exists(csp):
+        have = read_text(csp)
+        if without_script(have) != have:
+            write_text(csp, without_script(have))
+
+
+def protect_command(config, a):
+    if a.folder:
+        folder = settings_folder(a.folder)
+        if not folder:
+            print(f'No server_cfg.ini in {a.folder}')
+            return 1
+        chosen = [folder]
+    else:
+        found = running_servers()
+        if not found:
+            print('No running AssettoServer found. Start it first, or give its folder:\n  sudo elite-members %s "/path/to/the server"' % a.cmd)
+            return 1
+        chosen = found
+        if len(found) > 1:
+            for i, f in enumerate(found, 1):
+                text = read_text(os.path.join(f, 'server_cfg.ini'))
+                print(f"  {i}. {ini_get(text, 'SERVER', 'NAME') or '?'}\n     {f}")
+            nums = input('Which ones? (for example 1 or 1,3 or all): ').strip().lower()
+            chosen = found if nums == 'all' else [found[int(x) - 1] for x in list_of(nums) if x.isdigit() and 1 <= int(x) <= len(found)]
+    if not chosen:
+        print('Nothing changed.')
+        return 1
+    c, bad, done, taken = config.get(), 0, 0, set()
+    port = a.port or urlparse(c['public_url'] or 'http://x:8096').port or 8096
+    for f in set(running_servers()) - set(chosen):
+        v = ini_get(read_text(os.path.join(f, 'server_cfg.ini')), 'SERVER', 'UDP_PLUGIN_LOCAL_PORT')
+        taken |= {int(v)} if v.isdigit() else set()
+    for f in chosen:
+        name = ini_get(read_text(os.path.join(f, 'server_cfg.ini')), 'SERVER', 'NAME') or f
+        try:
+            if a.cmd == 'unprotect':
+                unprotect(f, port)
+                print(f'{name}: lock removed')
+                done += 1
+            else:
+                if not c['public_url']:
+                    raise ValueError('run "sudo elite-members url http://YOUR.IP:8096" first')
+                taken.add(protect(f, c['public_url'].rstrip('/'), port, taken))
+                here = read_text(os.path.join(f, 'entry_list.ini')).lower() if os.path.exists(os.path.join(f, 'entry_list.ini')) else ''
+                models = {x.strip() for x in re.findall(r'(?m)^\s*model\s*=\s*(.+?)\s*$', here)}
+                locked = [f'{m} ({TIER_NAMES[t]})' for m, t in c['cars'].items() if t != 'free' and m.lower() in models]
+                print(f'{name}: protected. Paid cars on it: ' + (', '.join(locked) or 'none'))
+                done += 1
+        except (OSError, ValueError) as e:
+            bad = 1
+            print(f'{name}: not changed. {e}')
+    if not done:
+        return bad
+    print('\nRestart ' + ('that server' if done == 1 else 'those servers') + ' now. The files as they were are kept next to them (.before-members).')
+    if a.cmd == 'protect':
+        print({'test': 'Mode is "test": only testers\' cars are locked, nobody else notices anything.', 'live': 'Mode is "live": it counts for everybody.',
+               'off': 'Mode is "off": nothing is locked until you switch to test or live.'}[c['mode']])
+    return bad
+
+
+# ---------------------------------------------------------------------------
 # Pages
 # ---------------------------------------------------------------------------
 COLORS = {'free': '#9aa3b2', 'basic': '#4cc2ff', 'elite': '#ff3b4e'}
@@ -759,6 +1230,8 @@ def make_handler(service):
         def do_GET(self):
             u = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            if u.path == '/online' and self.client_address[0] == '127.0.0.1' and not self.headers.get('X-Forwarded-For'):
+                return self.json(200, service.guard.online() if service.guard else {'servers': 0, 'seats': []})
             if u.path == '/health':
                 return self.json(200, {'ok': True, 'version': VERSION})
             m = re.match(r'^/sim/(discord|patreon)/(.+)$', u.path)
@@ -979,7 +1452,7 @@ def selftest():
         one = login('discord', 'elite')
         two = login('discord', 'elite')
         h1, h2 = (ask('/hello', player=ME, name='Tester', token=x['token'])[1] for x in (one, two))
-        check('one Discord account counts for one login: the newest', h1.get('forget') and 'me' not in h1 and h2['me']['tier'] == 'elite')
+        check('one Discord account counts for one login: the newest', h1.get('forget') and h2['me']['tier'] == 'elite')
         s, a = ask('/start', player=ME, name='Tester', provider='discord', sim=True)
         b, thief = Browser(), Browser()
         _, to, _ = b.go(base + '/go/' + a['url'].rsplit('/', 1)[1], {})
@@ -991,6 +1464,69 @@ def selftest():
         check('a login link stops working after 10 minutes', b.go(a['url'])[0] == 410 and ask('/poll', attempt=a['attempt'])[1]['state'] == 'expired')
         ask('/logout', token=two['token'])
         check('logging out works', 'me' not in ask('/hello', player=ME, name='Tester', token=two['token'])[1])
+        print('Paid cars')
+        chat, kicks = [], []
+
+        class Wire:                                      # stands where the game server is
+            def sendto(self, data, addr):
+                chat.append(data[3:].decode('utf-32-le')) if data[0] == Guard.SEND_CHAT else kicks.append(data[1]) if data[0] == Guard.KICK else None
+
+            def bind(self, a): pass
+            def settimeout(self, a): pass
+            def close(self): pass
+        g = Guard.__new__(Guard)
+        g.sv, g.now, g.sock, g.servers, g.kicked, g.lock, g.stop, g.beat = sv, sv.now, Wire(), {}, {}, threading.RLock(), False, 0
+        wide = lambda t: bytes((len(t),)) + t.encode('utf-32-le')
+        small = lambda t: bytes((len(t),)) + t.encode()
+        A = ('127.0.0.1', 1)
+
+        def sit(player, car, sid=1, name='Tester'):
+            chat.clear(), kicks.clear(), g.servers.clear()
+            g.packet(A, bytes((Guard.JOINED,)) + wide(name) + wide(player) + bytes((sid,)) + small(car) + small('skin'))
+            g.packet(A, bytes((Guard.LOADED, sid)))
+            g.tick()
+
+        def wait(seconds, kmh=0, sid=1):
+            for _ in range(int(seconds)):
+                skew[0] += 1
+                g.packet(A, bytes((Guard.UPDATE, sid)) + struct.pack('<6fBHf', 0, 0, 0, kmh / 3.6, 0, 0, 1, 900, 0))
+                g.tick()
+        NSX, HORSE = 'MKELITE_honda_nsx_StreetLegends', 'sayrx_mustang_darkhorse_blackedout'
+        sit(ME, HORSE)
+        wait(LOGIN_S - 5)
+        check('parked without login: told, not kicked before the time is up', not kicks and any('Log in' in t for t in chat))
+        wait(10)
+        check('then kicked', kicks and kicks[0] == 1)
+        sit(ME, HORSE)
+        wait(AGAIN_S + 3)
+        check('straight back in: shorter patience', bool(kicks))
+        skew[0] += 1900
+        sit(ME, HORSE)
+        wait(10, 60)
+        check('drives without the tier (lock switched off on his PC): kicked within seconds', bool(kicks))
+        r = login('discord', 'basic')
+        sit(ME, HORSE)
+        wait(LOGIN_S + 5)
+        check('Basic in an Elite car: kicked', bool(kicks))
+        sit(ME, NSX)
+        wait(30, 150)
+        check('Basic in a Basic car: drives', not kicks and not chat)
+        h = ask('/hello', player=ME, name='Tester')[1]
+        check('recognised by the Steam ID without any login on this PC, names not told', h['me']['tier'] == 'basic' and h['me']['links'][0]['name'] == 'logged in')
+        db.execute("UPDATE links SET access='sim-access-norole-x', refresh='sim-refresh-norole-x' WHERE provider='discord'")
+        db.commit()
+        wait(RECHECK_S - 40, 150)
+        early = bool(kicks)
+        wait(80, 150)
+        for _ in range(30):
+            time.sleep(0.05)
+            wait(1, 150)
+        wait(ENDED_S, 150)
+        check('membership ends while driving: out within about 10 minutes, warned first', not early and kicks and any('no longer active' in t for t in chat))
+        sit(OTHER, HORSE, 2, 'Somebody')
+        wait(LOGIN_S + 5, 150, 2)
+        check('test mode: other players are left alone', not kicks and not chat)
+        ask('/logout', token=r['token'])
         print('Tester tools')
         r = ask('/preview', player=ME, name='Tester', tier='elite')[1]
         check('try a tier without logging in', r['me']['tier'] == 'elite' and r['me']['realTier'] == 'free')
@@ -1001,6 +1537,12 @@ def selftest():
         sv.config.save(dict(c, mode='live'))
         h = ask('/hello', player=OTHER, name='Somebody')[1]
         check('live: everybody sees it, but no test tools', h['show'] and not h['tester'] and ask('/start', player=OTHER, name='S', provider='discord', sim=True)[0] == 403)
+        sit(OTHER, HORSE, 2, 'Somebody')
+        wait(LOGIN_S + 5, 0, 2)
+        check('live: everybody needs the tier', bool(kicks))
+        sit(OTHER, 'gbe_real_street_supra', 2, 'Somebody')
+        wait(LOGIN_S + 5, 150, 2)
+        check('and free cars stay free', not kicks and not chat)
         db.close()
     finally:
         srv.shutdown()
@@ -1106,8 +1648,17 @@ def main():
     s = sub.add_parser('serve')
     s.add_argument('--host', default='0.0.0.0')
     s.add_argument('--port', type=int, default=8096)
-    for n in ('selftest', 'setup', 'check', 'status', 'players', 'features'):
+    for n in ('selftest', 'setup', 'check', 'status', 'players', 'features', 'cars'):
         sub.add_parser(n)
+    s = sub.add_parser('car')
+    s.add_argument('model')
+    s.add_argument('needs', choices=TIERS)
+    s = sub.add_parser('online')
+    s.add_argument('--port', type=int, default=0)
+    for n in ('protect', 'unprotect'):
+        s = sub.add_parser(n)
+        s.add_argument('folder', nargs='?')
+        s.add_argument('--port', type=int, default=0)
     s = sub.add_parser('tester')
     s.add_argument('what', choices=('add', 'remove'))
     s.add_argument('who')
@@ -1127,6 +1678,10 @@ def main():
     config = Config(a.dir)
     if a.cmd == 'serve':
         srv, service = make_server(a.dir, a.host, a.port)
+        try:
+            threading.Thread(target=Guard(service, a.port).run, daemon=True).start()
+        except OSError as e:
+            log(f'guard: UDP port {a.port} is not free ({e}); paid cars are NOT protected')
         log(f"members service {VERSION} on port {a.port}, mode {service.config.get()['mode']}, address {service.public()}")
         try:
             srv.serve_forever()
@@ -1137,10 +1692,28 @@ def main():
         return setup(config)
     if a.cmd == 'check':
         return check_keys(config)
+    if a.cmd in ('protect', 'unprotect'):
+        return protect_command(config, a)
+    if a.cmd == 'online':
+        port = a.port or urlparse(config.get()['public_url'] or 'http://x:8096').port or 8096
+        try:
+            with urllib.request.urlopen(f'http://127.0.0.1:{port}/online', timeout=5) as r:
+                d = json.loads(r.read())
+        except (OSError, ValueError) as e:
+            print(f'The service does not answer: {e}')
+            return 1
+        print(f"{d['servers']} protected server(s) connected")
+        for x in d['seats']:
+            print(f"{x['name']:<24} {x['id']}  {x['car']} ({TIER_NAMES[x['needs']]}): " + ('allowed' if x['state'] == 'ok' else x['state'] + (f", kick in {x['left']} s" if x['left'] is not None else '')))
+        return 0
     c, db = config.get(), connect(a.dir)
     if a.cmd == 'mode':
         config.save(dict(c, mode=a.mode))
         print({'test': 'Only testers see it.', 'live': 'Everybody on a server with the script sees it.', 'off': 'Nobody sees it.'}[a.mode])
+        if a.mode == 'live':
+            if not any(c[p]['client_id'] and c[p]['client_secret'] for p in PROVIDERS):
+                print('WARNING: neither Discord nor Patreon is set up, so nobody can unlock a paid car. Run: sudo elite-members setup')
+            print('Make sure "UseSteamAuth: true" is in extra_cfg.yml of the protected servers: then nobody can join under a subscriber\'s Steam ID.')
     elif a.cmd == 'url':
         if not re.match(r'^https?://[^/\s]+$', a.url.rstrip('/')):
             print('The address looks like http://1.2.3.4:8096')
@@ -1181,6 +1754,13 @@ def main():
         for p in PROVIDERS:
             k = c[p]
             print(f"{PROVIDER_NAMES[p]}: {'set up' if k['client_id'] and k['client_secret'] else 'not set up yet, test logins only'}   redirect: {c['public_url']}/cb/{p}")
+    elif a.cmd in ('car', 'cars'):
+        if a.cmd == 'car':
+            cars = {k: v for k, v in c['cars'].items() if k.lower() != a.model.strip().lower()}
+            config.save(dict(c, cars=dict(cars, **{a.model.strip().lower(): a.needs})))
+        for m, t in sorted(config.get()['cars'].items(), key=lambda x: (-rank(x[1]), x[0])):
+            print(f'{TIER_NAMES[t]:<6} {m}')
+        print('Every other car is free. Changes count within a second, no restart needed.')
     if a.cmd == 'features':
         for x in sorted(c['features'], key=lambda x: rank(x['needs'])):
             print(f"{TIER_NAMES[x['needs']]:<6} {x['id']:<20} {x['name']}")

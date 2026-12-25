@@ -4,17 +4,16 @@
 --   [SCRIPT_...]
 --   SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_members'
 --   MEMBERS_URL = 'http://YOUR.SERVER.IP:8096'
---   ; optional, car folder names with a comma between; everything not listed is free for all
---   MEMBERS_BASIC_CARS = 'MKELITE_honda_nsx_StreetLegends'
---   MEMBERS_ELITE_CARS = 'sayrx_mustang_darkhorse_blackedout'
--- Somebody in a car above his tier can join and look around, but the car stays parked until he logs in with that tier.
+-- ("sudo elite-members protect" on the server box writes these lines by itself.)
+-- Which car needs which tier is set in the service. Somebody in a car above his tier finds it parked and gets a login
+-- window. That is only the friendly side of it: who may stay in the car is decided and enforced on the server box.
 -- Even there it stays completely invisible (no text, no keys) unless the login service (members/ folder of the repo)
 -- says this player is a tester. Ctrl+Shift+U opens and closes the panel.
 --
 -- Everything that matters is decided by the service: this script only shows what it answers. The Discord and Patreon
 -- keys are never in here; a player only keeps a random login token.
 
-local BUILD = '2026-12-25.1'
+local BUILD = '2026-12-25.2'
 local URL = ''
 pcall(function ()
   local u = tostring(ac.configValues({ MEMBERS_URL = '' }).MEMBERS_URL or '')
@@ -25,14 +24,7 @@ if URL == '' then return end
 
 local TIERS = { free = 'Free', basic = 'Basic', elite = 'Elite' }
 local RANK = { free = 0, basic = 1, elite = 2 }
-local NEEDS = {}                                                      -- car folder name -> tier
-do
-  local list = { MEMBERS_BASIC_CARS = 'MKELITE_honda_nsx_StreetLegends', MEMBERS_ELITE_CARS = 'sayrx_mustang_darkhorse_blackedout' }
-  pcall(function () list = ac.configValues(list) end)
-  for key, tier in pairs({ MEMBERS_BASIC_CARS = 'basic', MEMBERS_ELITE_CARS = 'elite' }) do
-    for car in tostring(list[key] or ''):gmatch('[^,;%s\'"]+') do NEEDS[car:lower()] = tier end
-  end
-end
+local NEEDS = {}                                                      -- car folder name -> tier, from the service
 
 pcall(function () ac.storageSetPath('mkelite_members') end)          -- one login for all servers (newer CSP versions)
 local S = ac.storage({ token = '', winX = -1, winY = -1 })
@@ -91,6 +83,9 @@ local function hello(force)
       return
     end
     M.nextHello, M.status = M.t + HELLO_EVERY, ''
+    NEEDS = {}
+    for car, tier in pairs(type(d.cars) == 'table' and d.cars or {}) do NEEDS[tostring(car):lower()] = RANK[tier] and tier or nil end
+    M.left = d.guard and tonumber(d.guard.left) or nil                -- seconds until the server frees the car
     if not d.show then                                                -- not for this player: as if it wasn't there
       M.show, M.open, M.me, M.login, M.hint = false, false, nil, nil, 0
       return
@@ -190,6 +185,8 @@ function script.update(dt)
   M.t = M.t + dt
   updateLock()
   M.free = math.max(0, (M.free or 0) - dt)
+  if M.left then M.left = math.max(0, M.left - dt) end
+  if LOCK.need and M.nextHello - M.t > 10 and M.status == '' then M.nextHello = M.t + 10 end      -- somebody is waiting: look more often
   if M.t >= M.nextHello then
     M.nextHello = M.t + RETRY
     hello()
@@ -281,7 +278,7 @@ local function lockContent(width)
   for _, p in ipairs(M.providers) do
     if p.ready then real[#real + 1] = { 'Log in with ' .. p.name, function () login(p.id) end } end
   end
-  if #me.links == 0 then ui.text(need == 'elite' and 'Subscribed to Elite? Log in and it unlocks.' or 'Subscribed to Basic or Elite? Log in and it unlocks.')
+  if #me.links == 0 then ui.text(need == 'elite' and 'Subscribed to Elite? Log in once and it unlocks, from then on by itself.' or 'Subscribed to Basic or Elite? Log in once and it unlocks, from then on by itself.')
   else
     ui.text('You are logged in. Your tier: ')
     ui.sameLine(0, 0)
@@ -289,6 +286,7 @@ local function lockContent(width)
     ui.textColored('Just subscribed? Press Check again.', GREY)
   end
   ui.textColored('Or join again with one of the free cars.', GREY)
+  if M.left then ui.textColored(string.format('This car is freed for others in %d:%02d', math.floor(M.left / 60), math.floor(M.left % 60)), WHITE) end
   ui.offsetCursorY(8)
   if #real > 0 then buttons(real, width) end
   if M.tester then

@@ -7,7 +7,8 @@ set -euo pipefail
 
 main() {      # (all of it is read before anything runs: it may come through a pipe)
 PORT="${PORT:-8096}"
-DIR=/opt/elite-members
+DIR=/opt/elite-members                      # settings and logins, belong to the service
+LIB=/usr/local/lib/elite-members            # the program, belongs to root
 SVC_USER=elite-members
 RAW=https://raw.githubusercontent.com/mkelitex/elitehub/main/members
 SRC="${BASH_SOURCE[0]:-}"
@@ -27,12 +28,17 @@ else curl -fsSL "$RAW/elite_members.py" -o "$NEW"; fi
 FIRST=0; [ -f "$DIR/config.json" ] || FIRST=1
 id -u "$SVC_USER" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
 install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$DIR"
-install -m 0755 -o "$SVC_USER" -g "$SVC_USER" "$NEW" "$DIR/elite_members.py"
+install -d -m 0755 "$LIB"
+install -m 0755 "$NEW" "$LIB/elite_members.py"
+rm -f "$DIR/elite_members.py"
 
 cat > /usr/local/bin/elite-members <<EOT
 #!/usr/bin/env bash
 cd /
-exec sudo -u $SVC_USER $PY $DIR/elite_members.py --dir $DIR "\$@"
+case "\${1:-}" in
+  protect|unprotect) [ "\$(id -u)" = 0 ] || { echo "Run it with sudo."; exit 1; }; exec $PY -I $LIB/elite_members.py --dir $DIR "\$@" ;;   # writes into the game servers' settings
+  *) exec sudo -u $SVC_USER $PY -I $LIB/elite_members.py --dir $DIR "\$@" ;;
+esac
 EOT
 chmod 0755 /usr/local/bin/elite-members
 
@@ -53,7 +59,7 @@ After=network-online.target
 [Service]
 User=$SVC_USER
 WorkingDirectory=$DIR
-ExecStart=$PY $DIR/elite_members.py --dir $DIR serve --port $PORT
+ExecStart=$PY -I $LIB/elite_members.py --dir $DIR serve --port $PORT
 Restart=always
 RestartSec=3
 NoNewPrivileges=yes
@@ -82,11 +88,11 @@ cat <<EOT
 The service is running. Open $URL/health in your browser: it should say "ok".
 (If it doesn't open, port $PORT is still closed in your host's firewall.)
 
-Add this to csp_extra_options.ini of your TEST server only, then restart that server:
+Now lock the paid cars. With your game server running:
 
-[SCRIPT_...]
-SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_members'
-MEMBERS_URL = '$URL'
+  sudo elite-members protect
+
+It finds the server, writes the settings, and tells you to restart it.
 
 In game: Ctrl+Shift+U
 EOT
