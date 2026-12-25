@@ -14,7 +14,7 @@
     The first pair is teleported about 40 ft behind the line and rolls up to stage, the next pair one car
     length and 15 ft behind them, and so on. The next pair stages once the pair ahead is gone.
   - Y with no offer on screen sends your own race request to everyone.
-  - Race is 1/4 mile (402.336 m) straight along HEADING. Everyone sees the result:
+  - Race is 1/4 mile (402.336 m) along HEADING, straight or bent left/right (CURVE_M). Everyone sees the result:
     winner, reaction time (RT) and 1/4-mile time (ET) of both drivers.
 
   SERVER SETUP (csp_extra_options.ini)
@@ -24,6 +24,8 @@
     STREETRACE_CENTER_Y = 10.2
     STREETRACE_CENTER_Z = -456.78
     STREETRACE_HEADING  = 87.5        ; direction the race goes, in degrees
+    STREETRACE_CURVE_M  = 0           ; optional: the finish lies this many metres to the right (+) or left (-) of straight ahead
+    STREETRACE_CURVE_START_M = 0      ; optional: metres that stay straight before the bend begins
     ; optional, the starter model and its animation (without these a stick figure stands in):
     STREETRACE_STARTER_KN5    = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/racegirl_model_v2.zip'
     STREETRACE_STARTER_KSANIM = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/racegirl_anim_v1.zip'
@@ -51,11 +53,21 @@
   FINDING CENTER AND HEADING: drive to the spot, point the car the way the race should go and press F7.
   The setup panel shows the four lines to paste, and draws the lanes, starter spot and finish line.
 
+  CURVED ROAD: with STREETRACE_TEST_MODE = 1 the F7 menu has RACE CURVE. The race stays exactly 1/4 mile, measured
+  along the bend. Drag the bar or use the buttons, or park where the finish should be and click FINISH AT MY CAR.
+  The line on the road, the finish line and the finish crowd move while you do it (only you see that).
+  COPY FOR INI puts the two CURVE lines on the clipboard.
+
+  SMOKE: old burnout smoke hangs behind the lane boxes and drifts slowly. Only looks, no physics.
+    STREETRACE_SMOKE        = 1       ; how thick: 0 = none, 0.5 = half, 2 = double
+    STREETRACE_SMOKE_LIGHT  = 1       ; how brightly street lamps light it at night
+    STREETRACE_SMOKE_STEPS  = 48      ; quality: less = more FPS (12 to 80)
+
   STARTER MODEL: a skinned KN5 and a .ksanim made for its bones. From a web URL each one has to be inside
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-24.2'
+local BUILD = '2026-12-24.3'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -64,6 +76,8 @@ local CFG = {
   STAGE_AHEAD_M = 1.3,       -- the lane boxes sit this far ahead of CENTER, closer to the starter
   STARTER_AHEAD_M = 5.0,     -- starter distance ahead of the car centres
   RACE_DISTANCE_M = 402.336, -- 1/4 mile
+  CURVE_M = 0,               -- the finish lies this far to the right (+) or left (-) of straight ahead
+  CURVE_START_M = 0,         -- metres that stay straight before the bend begins
   ROLLOUT_M = 0.3,           -- how far a car moves before its run counts as started (RT / jump start)
   STARTER_KN5 = '',
   STARTER_KSANIM = '',
@@ -96,6 +110,9 @@ local CFG = {
   CROWD_SOUNDS = 1,          -- volume of the sounds when people are hit (0 = off); files: folder streetracesfx on GitHub
   CROWD_NIGHT_FROM = 17.5,   -- phone flashlights are on from this hour...
   CROWD_NIGHT_TO = 7,        -- ...to this hour
+  SMOKE = 1,                 -- old burnout smoke behind the lane boxes: 0 = none, 2 = twice as thick
+  SMOKE_LIGHT = 1,           -- how brightly street lamps light it at night
+  SMOKE_STEPS = 48,          -- quality: less = more FPS
   CROWD_FLASH = 40,          -- how bright the phone flashlights are
   TEST_MODE = 0,             -- 1 = F8 force-starts a solo race (for setting up the model/animation); keep 0 on live servers
 }
@@ -216,9 +233,47 @@ local KEY = {
 -- the race spot
 ---------------------------------------------------------------------------------------------------
 local SC = { ok = false }
+local SETUP = { open = false }                      -- the F7 menu
+local SMK = { back = 44, wide = 15, top = 8.5, t = 0, fade = 0, slope = 0, cars = 0, look = 0 }   -- the smoke
 
 -- servers that still have the first race girl in their settings get the one with the calmer lighting
 if type(CFG.STARTER_KN5) == 'string' then CFG.STARTER_KN5 = CFG.STARTER_KN5:gsub('racegirl_model_v1%.zip', 'racegirl_model_v2.zip') end
+
+-- The race line: straight past the lane boxes, then one even bend. CURVE_M says how far off straight ahead it ends;
+-- its length stays RACE_DISTANCE_M. at() and station() turn "metres along the line, metres to the left" into a place and back.
+function SC.bend()
+  local all = CFG.RACE_DISTANCE_M
+  local start = U.clamp(CFG.CURVE_START_M, 0, all * 0.75)
+  local len, off = all - start, -CFG.CURVE_M           -- off: to the left, like SC.sx
+  SC.b0, SC.k = CFG.STAGE_AHEAD_M + start, 0
+  if math.abs(off) < 0.05 then return end
+  local want, lo, hi = math.min(math.abs(off) / len, 0.7), 0, 2.2    -- how far it turns: (1 - cos a) / a = want
+  for _ = 1, 50 do
+    local a = (lo + hi) * 0.5
+    if (1 - math.cos(a)) / a < want then lo = a else hi = a end
+  end
+  SC.k = (off > 0 and 1 or -1) * lo / len
+end
+
+function SC.at(s, side)                              -- place, and the direction the line has there
+  local a, b, c, d = s, 0, 1, 0
+  if SC.k ~= 0 and s > SC.b0 then
+    local w = SC.k * (s - SC.b0)
+    c, d = math.cos(w), math.sin(w)
+    a, b = SC.b0 + d / SC.k, (1 - c) / SC.k
+  end
+  a, b = a - d * side, b + c * side
+  return SC.cx + SC.fx * a + SC.sx * b, SC.cz + SC.fz * a + SC.sz * b, SC.fx * c + SC.sx * d, SC.fz * c + SC.sz * d
+end
+
+function SC.station(x, z)
+  local dx, dz = x - SC.cx, z - SC.cz
+  local a, b = dx * SC.fx + dz * SC.fz, dx * SC.sx + dz * SC.sz
+  if SC.k == 0 or a <= SC.b0 then return a, b end
+  local r, g = 1 / math.abs(SC.k), SC.k > 0 and 1 or -1
+  local da, db = a - SC.b0, r - b * g
+  return SC.b0 + r * math.atan2(da, db), (r - math.sqrt(da * da + db * db)) * g
+end
 
 local function buildScene()
   SC.ok = not (CFG.CENTER_X == 0 and CFG.CENTER_Y == 0 and CFG.CENTER_Z == 0)
@@ -233,6 +288,7 @@ local function buildScene()
   }
   SC.stx, SC.stz = SC.cx + SC.fx * CFG.STARTER_AHEAD_M, SC.cz + SC.fz * CFG.STARTER_AHEAD_M
   SC.sty = U.ground(SC.stx, SC.cy, SC.stz) or SC.cy
+  SC.bend()
 end
 buildScene()
 
@@ -533,7 +589,12 @@ local function inLane(car, lane)
   local dx, dz = p.x - L.x, p.z - L.z
   local lk = car.look
   local facing = lk and (lk.x * SC.fx + lk.z * SC.fz) or 1
-  return dx * SC.fx + dz * SC.fz, dx * SC.sx + dz * SC.sz, facing, math.abs(p.y - SC.cy)
+  local along, side = dx * SC.fx + dz * SC.fz, dx * SC.sx + dz * SC.sz
+  if SC.k ~= 0 and along > SC.b0 - CFG.STAGE_AHEAD_M then
+    along, side = SC.station(p.x, p.z)               -- in the bend: metres along it
+    along, side = along - CFG.STAGE_AHEAD_M, side - CFG.LANE_GAP_M * (lane == 1 and 0.5 or -0.5)
+  end
+  return along, side, facing, math.abs(p.y - SC.cy)
 end
 
 -- extra: slack in metres around the box (other cars' positions come over the network)
@@ -892,6 +953,37 @@ function CW.pick(names, side, dist, along)
   return best
 end
 
+-- where a block stands and which way it looks; at the finish line that follows the bend of the race
+function CW.spot(b)
+  local x, z, fx, fz
+  if b.fin then x, z, fx, fz = SC.at(b.a, b.off)
+  else x, z, fx, fz = SC.cx + SC.fx * b.a + SC.sx * b.off, SC.cz + SC.fz * b.a + SC.sz * b.off, SC.fx, SC.fz end
+  local lx, lz = -fz * b.side + fx * b.turn, fx * b.side + fz * b.turn
+  local l = math.sqrt(lx * lx + lz * lz)
+  b.pos:set(x, SC.sty, z)
+  b.lx, b.lz, b.sx, b.sz = lx / l, lz / l, lz / l, -lx / l   -- facing, and the block's own +X
+end
+
+-- the bend was changed in the F7 menu: the finish crowd moves along
+function CW.moveFinish()
+  for _, b in ipairs(CW.blocks) do
+    if b.fin then
+      local flip = b.root and (b.sx * b.lz - b.sz * b.lx) < 0       -- the game placed this block's +X the other way round
+      CW.spot(b)
+      if flip then b.sx, b.sz = -b.sx, -b.sz end
+      b.pos.y, b.per = U.ground(b.pos.x, SC.finY or SC.cy + 1, b.pos.z) or SC.finY or SC.sty, nil
+      if b.root then
+        b.root:setPosition(b.pos)
+        b.root:setOrientation(vec3(b.lx, 0, b.lz), vec3(0, 1, 0))
+      end
+      if b.light then
+        b.light.position = vec3(b.pos.x + b.lx * 1.6, b.pos.y + 1.7, b.pos.z + b.lz * 1.6)
+        b.light.direction = vec3(b.lx, -0.35, b.lz)
+      end
+    end
+  end
+end
+
 function CW.start()
   if CFG.CROWD == 0 or not SC.ok then return end
   local PITCH, DEPTH, names, seed = 2.7, 1.95, { 'a', 'b', 'c', 'd', 'e', 'f' }, 7
@@ -921,14 +1013,12 @@ function CW.start()
             -- the front follows the edge of the area, so ahead they turn towards the start
             local lean = U.clamp((select(1, CW.area(A, along + 2)) - select(1, CW.area(A, along - 2))) / 4, -0.35, 0.35)
             local turn = -lean + (rnd() - 0.5) * 0.14
-            local lx, lz = -SC.sx * side + SC.fx * turn, -SC.sz * side + SC.fz * turn
-            local l = math.sqrt(lx * lx + lz * lz)
             local a = at0 + along + jitter
             CW.blocks[#CW.blocks + 1] = { v = CW.pick(names, side, dist, at0 + along), along = along, at = at0 + along, fin = fin, off = off, row = row, gone = gone, left = left,
-              pos = vec3(SC.cx + SC.fx * a + SC.sx * off, SC.sty, SC.cz + SC.fz * a + SC.sz * off),
-              lx = lx / l, lz = lz / l, sx = lz / l, sz = -lx / l,   -- facing, and the block's own +X
+              a = a, side = side, turn = turn, pos = vec3(),
               phase = rnd(), rate = 0.92 + rnd() * 0.16, lazy = 2.2 + rnd() * 2.2, late = rnd(),
               look = 0.5, drift = rnd() * 6.28, lastCheer = -1e9 }
+            CW.spot(CW.blocks[#CW.blocks])
           end
         end
       end
@@ -956,7 +1046,8 @@ function CW.place(b)
   b.asked = CW.t
   -- The road height is measured now, not at script start: the track doesn't answer that early.
   -- Still no answer = the same height as the starter.
-  b.pos.y = U.ground(b.pos.x, SC.cy + 1, b.pos.z) or SC.sty
+  if b.fin and not SC.finY then SETUP.trace() end    -- follows the road there, the finish may be higher or lower
+  b.pos.y = U.ground(b.pos.x, b.fin and SC.finY or SC.cy + 1, b.pos.z) or b.fin and SC.finY or SC.sty
   local function makeRoot(way)
     local root = way == 1 and ac.findNodes('carsRoot:yes'):createBoundingSphereNode('mkelite_crowd', 5)
       or ac.findNodes('dynamicRoot:yes'):createNode('mkelite_crowd', false)
@@ -1028,7 +1119,7 @@ function CW.target(fin)
   local cx, cz = SC.cx, SC.cz                        -- the middle of this crowd
   if fin then
     local d = CFG.STAGE_AHEAD_M + CFG.RACE_DISTANCE_M
-    cx, cz = cx + SC.fx * d, cz + SC.fz * d
+    cx, cz = SC.at(d, 0)
   end
   if R.state == 'RACE' then
     local x, z, n = 0, 0, 0
@@ -1266,7 +1357,25 @@ end
 ---------------------------------------------------------------------------------------------------
 -- setup preview (F7): lanes, starter spot, finish line
 ---------------------------------------------------------------------------------------------------
-local SETUP = { open = false }
+
+-- the race line over the road, a point every 6 m; heights are read from the track, so it follows hills
+function SETUP.trace()
+  local pts, y, last = {}, SC.sty, CFG.STAGE_AHEAD_M + CFG.RACE_DISTANCE_M
+  local n = math.ceil(last / 6)
+  for i = 0, n do
+    local x, z = SC.at(last * i / n, 0)
+    y = U.ground(x, y + 1, z) or y
+    pts[#pts + 1] = vec3(x, y + 0.12, z)
+  end
+  SC.finY = y
+  local w, f = CFG.LANE_GAP_M * 0.5 + 1.5, {}
+  for k = 1, 4 do                                    -- the finish: two lines across the road, 0.5 m apart
+    local x, z = SC.at(last + (k > 2 and 0.5 or 0), k % 2 == 1 and w or -w)
+    f[k] = vec3(x, y + 0.12, z)
+  end
+  SETUP.line, SETUP.fin = pts, f
+  return pts
+end
 
 local function drawSetupPreview()
   local col, fin = rgbm(0.2, 1, 0.4, 1), rgbm(1, 0.2, 0.2, 1)
@@ -1276,12 +1385,12 @@ local function drawSetupPreview()
     LINE.draw(vec3(L.x - SC.sx * 0.9, gy, L.z - SC.sz * 0.9), vec3(L.x + SC.sx * 0.9, gy, L.z + SC.sz * 0.9), col)
     LINE.draw(vec3(L.x, gy, L.z), vec3(L.x + SC.fx * 2.2, gy, L.z + SC.fz * 2.2), col)
   end
-  local D = CFG.RACE_DISTANCE_M + CFG.STAGE_AHEAD_M
-  local ex, ez = SC.cx + SC.fx * D, SC.cz + SC.fz * D
-  local ey = (U.ground(ex, SC.cy, ez) or y) + 0.05
-  local w = CFG.LANE_GAP_M + 3
-  LINE.draw(vec3(ex - SC.sx * w * 0.5, ey, ez - SC.sz * w * 0.5), vec3(ex + SC.sx * w * 0.5, ey, ez + SC.sz * w * 0.5), fin)
-  LINE.draw(vec3(SC.cx, y, SC.cz), vec3(ex, ey, ez), rgbm(1, 1, 1, 0.5))
+  local g = SETUP.line or SETUP.trace()
+  for i = 2, #g do LINE.draw(g[i - 1], g[i], rgbm(1, 1, 1, 0.8)) end
+  LINE.draw(SETUP.fin[1], SETUP.fin[2], fin)
+  LINE.draw(SETUP.fin[3], SETUP.fin[4], fin)
+  LINE.draw(SETUP.fin[1], SETUP.fin[3], fin)
+  LINE.draw(SETUP.fin[2], SETUP.fin[4], fin)
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -1837,7 +1946,8 @@ function WK.drawPanel()
     local text, n = WK.iniText()
     ac.setClipboardText(text)
     WK.say = n > 0 and n .. ' path(s) copied. Paste into csp_extra_options.ini.' or 'Nothing to copy: a path needs 2 points'
-  elseif ui.mouseClicked(ui.MouseButton.Left) and not (m.x >= x and m.x <= x + w and m.y >= y and m.y <= y + h) and not (m.x <= 660 and m.y >= 120 and m.y <= 480) then
+  elseif ui.mouseClicked(ui.MouseButton.Left) and not (m.x >= x and m.x <= x + w and m.y >= y and m.y <= y + h) and not (m.x <= 660 and m.y >= 120 and m.y <= 480)
+    and not (m.x >= 680 and m.x <= 1060 and m.y >= 400 and m.y <= 686) and not SETUP.drag then
     local px, py, pz = WK.pick()
     if px then WK.addPoint(px, py, pz) else WK.say = 'No road there' end
   end
@@ -3732,6 +3842,101 @@ local function drawStaging(W)
   D.text(text, 19, vec2(W * 0.5, y + 9), col, true)
 end
 
+-- F7 menu, test mode: bends the race left or right while you look at it
+SETUP.MAX = 200
+function SETUP.curve(off, start)
+  if ME.racing then SETUP.say = 'Not during a race' return end
+  CFG.CURVE_START_M = U.clamp(math.floor(start / 5 + 0.5) * 5, 0, 300)
+  local most = math.min(SETUP.MAX, (CFG.RACE_DISTANCE_M - CFG.CURVE_START_M) * 0.5)
+  CFG.CURVE_M = U.clamp(math.floor(off * 10 + 0.5) / 10, -most, most)
+  SC.bend()
+  SETUP.line, SETUP.moved, SETUP.say = nil, true, nil
+end
+
+function SETUP.atCar()                               -- the bend that brings the finish line to where this car stands
+  local c = ac.getCar(0)
+  if not c then return end
+  local x, z = c.position.x, c.position.z
+  local dx, dz = x - SC.cx, z - SC.cz
+  local ahead, left = dx * SC.fx + dz * SC.fz, dx * SC.sx + dz * SC.sz
+  local far = math.sqrt(ahead * ahead + left * left)
+  if ahead < 100 or math.abs(far - CFG.RACE_DISTANCE_M) > 60 then
+    SETUP.say = string.format('Drive about 400 m down the road first (now %.0f m)', far) return
+  end
+  local best, off = 1e9, 0                           -- the bend whose line passes closest to the car
+  local was = CFG.CURVE_M
+  for step = 0, 2 do
+    local w, from = ({ 5, 0.5, 0.05 })[step + 1], off
+    for i = step == 0 and -40 or -12, step == 0 and 40 or 12 do
+      CFG.CURVE_M = U.clamp(from + i * w, -SETUP.MAX, SETUP.MAX)
+      SC.bend()
+      local _, side = SC.station(x, z)
+      if math.abs(side) < best then best, off = math.abs(side), CFG.CURVE_M end
+    end
+  end
+  CFG.CURVE_M = was
+  SETUP.curve(off, CFG.CURVE_START_M)
+  local s = SC.station(x, z)
+  SETUP.say = string.format('Bent to your car. The line is %.0f m %s you.', math.abs(CFG.STAGE_AHEAD_M + CFG.RACE_DISTANCE_M - s),
+    s < CFG.STAGE_AHEAD_M + CFG.RACE_DISTANCE_M and 'ahead of' or 'behind')
+end
+
+function SETUP.drawCurve()
+  if CFG.TEST_MODE == 0 or not SC.ok then return end
+  local x, y, w = 680, 400, 380
+  local grey, green = rgbm(0.3, 0.3, 0.3, 0.9), rgbm(0.1, 0.55, 0.15, 0.9)
+  D.panel(x, y, x + w, y + 286)
+  local off, start = CFG.CURVE_M, CFG.CURVE_START_M
+  D.text('RACE CURVE', 20, vec2(x + 12, y + 8), rgbm(1, 0.55, 0, 1))
+  D.text(math.abs(off) < 0.05 and 'straight' or string.format('%.1f m %s', math.abs(off), off < 0 and 'LEFT' or 'RIGHT'), 20, vec2(x + 190, y + 8), rgbm(1, 1, 1, 1))
+  -- the bar: fine near the middle, coarse towards the ends
+  local x1, x2, by = x + 24, x + w - 24, y + 56
+  local mid, half = (x1 + x2) * 0.5, (x2 - x1) * 0.5
+  local m = ui.mousePos()
+  if ui.mouseClicked(ui.MouseButton.Left) and m.x > x1 - 12 and m.x < x2 + 12 and math.abs(m.y - by) < 15 then SETUP.drag = true end
+  if SETUP.drag then
+    if ui.mouseDown(ui.MouseButton.Left) then
+      local t = U.clamp((m.x - mid) / half, -1, 1)
+      local v = (t < 0 and -1 or 1) * SETUP.MAX * t * t
+      if math.abs(t) < 0.03 then v = 0 end
+      if math.abs(v - off) > 0.04 then SETUP.curve(v, start) end
+    else SETUP.drag = false end
+  end
+  local at = mid + (off < 0 and -1 or 1) * math.sqrt(math.min(math.abs(off) / SETUP.MAX, 1)) * half
+  ui.drawRectFilled(vec2(x1, by - 3), vec2(x2, by + 3), grey, 3)
+  ui.drawRectFilled(vec2(mid - 1, by - 9), vec2(mid + 1, by + 9), rgbm(1, 1, 1, 0.6))
+  ui.drawRectFilled(vec2(at - 7, by - 12), vec2(at + 7, by + 12), rgbm(1, 0.55, 0, 1), 4)
+  local function b(col, n, row, label, color)
+    local bw = (w - 24 - (n - 1) * 6) / n
+    local bx, y1 = x + 12 + col * (bw + 6), y + 80 + row * 40
+    return D.button(bx, y1, bx + bw, y1 + 34, label, color or grey)
+  end
+  if b(0, 6, 0, '< 5') then SETUP.curve(off - 5, start)
+  elseif b(1, 6, 0, '< 1') then SETUP.curve(off - 1, start)
+  elseif b(2, 6, 0, '< 0.1') then SETUP.curve(off - 0.1, start)
+  elseif b(3, 6, 0, '0.1 >') then SETUP.curve(off + 0.1, start)
+  elseif b(4, 6, 0, '1 >') then SETUP.curve(off + 1, start)
+  elseif b(5, 6, 0, '5 >') then SETUP.curve(off + 5, start)
+  elseif b(0, 4, 1, '-') then SETUP.curve(off, start - 5)
+  elseif b(3, 4, 1, '+') then SETUP.curve(off, start + 5)
+  elseif b(0, 2, 2, 'FINISH AT MY CAR', green) then SETUP.atCar()
+  elseif b(1, 2, 2, 'STRAIGHT') then SETUP.curve(0, 0)
+  elseif b(0, 1, 3, 'COPY FOR INI', green) then
+    ac.setClipboardText(string.format('STREETRACE_CURVE_M = %.1f\nSTREETRACE_CURVE_START_M = %.0f', CFG.CURVE_M, CFG.CURVE_START_M))
+    SETUP.say = 'Copied. Paste into csp_extra_options.ini.'
+  end
+  D.text(string.format('straight first: %.0f m', CFG.CURVE_START_M), 15, vec2(x + w * 0.5, y + 128), rgbm(1, 1, 1, 1), true)
+  D.text(SETUP.say or 'Still 1/4 mile along the bend. Only you see it until it is in the ini.', 13, vec2(x + 12, y + 246), rgbm(0.75, 0.75, 0.75, 1))
+end
+
+function SETUP.update()                              -- the finish crowd follows at most ten times a second
+  if SETUP.moved and R.clock > (SETUP.nextMove or 0) then
+    SETUP.moved, SETUP.nextMove = false, R.clock + 0.1
+    if not SETUP.line then SETUP.trace() end
+    CW.moveFinish()
+  end
+end
+
 -- the two lane boxes on the road, green when a car is staged in them
 local function drawBoxes()
   local car = ac.getCar(0)
@@ -3770,6 +3975,7 @@ local function drawSetupPanel()
     'Starter: ' .. ST.status,
     'Crowd: ' .. CW.status,
     'Walking people: ' .. WK.status,
+    'Smoke: ' .. SMK.state,
     CFG.TEST_MODE ~= 0 and 'TEST MODE: F8 = solo race' or 'Test mode off',
     'Y = send a race request (or accept one)',
     'State: ' .. R.state .. '   players: ' .. tostring(R.humanCount or 0) .. '   host: ' .. U.nameOf(R.host or -1),
@@ -3794,6 +4000,181 @@ local function guard(name, fn, ...)
   local ok, err = pcall(fn, ...)
   if not ok and not ERR[name] then ERR[name] = true; ac.log('MkElite Street Race: ' .. name .. ' failed: ' .. tostring(err)) end
 end
+
+---------------------------------------------------------------------------------------------------
+-- Old burnout smoke behind the lane boxes: a real volume, drawn by a shader that walks through it along every line of
+-- sight. It stops at whatever stands in it, is lit by the sun, by street lamps at night and by the cars' lights, and
+-- drifts on slowly. The noise it is made of is a picture on GitHub (a 64 x 64 x 64 block, cut into slices).
+---------------------------------------------------------------------------------------------------
+SMK.URL = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/smoke/smoke_noise_v1.png'
+SMK.HLSL = [[
+float smNoise(float3 q){
+  q = frac(q); float z = q.z * 64, k = floor(z);
+  float2 t = float2(fmod(k, 8), floor(k / 8));
+  float2 r = txSmoke.SampleLevel(samLinearClamp, (t * 66 + 1.5 + q.xy * 64) / 528, 0).rg;
+  return lerp(r.x, r.y, z - k);
+}
+float smShape(float3 p){
+  float lon = saturate((p.x + gBack) / 16) * saturate((-1.5 - p.x) / 7);
+  float lat = saturate((gWide - abs(p.z)) / (gWide * 0.6));
+  return smoothstep(0, 1, lon) * lat;
+}
+float smBase(float3 p){
+  float3 q = float3(p.x, p.y * 1.25, p.z) / 21 + gDrift1;
+  return smNoise(q.xzy);
+}
+float smDensity(float3 p, float base, float shape){
+  float h = p.y;
+  float3 q = float3(p.x, p.y * 1.5, p.z) / 8.3 + gDrift2 + (base - 0.5) * float3(0.35, 0.5, -0.3);
+  float fine = smNoise(q.xzy);
+  float top = gTop * (0.55 + 0.75 * base);
+  float bank = 0.42 * exp(-h * h / 1.6);
+  float plume = smoothstep(0.8, 3.6, h) * (1 - smoothstep(top * 0.6, top, h));
+  float body = max(bank, plume);
+  float n = base * 0.62 + fine * 0.38;
+  float3 w = float3(p.x, p.y * 1.3, p.z) / 3.1 + gDrift2 * 2.3 + (fine - 0.5) * float3(0.5, 0.6, -0.45);
+  n -= abs(smNoise(w.xzy) - 0.5) * 0.30 - 0.045;
+  return body * smoothstep(0.36, 0.66, n + (shape - 1) * 0.42) * shape;
+}
+float4 main(PS_IN pin){
+  float3 dirW = normalize(pin.PosC);
+  float3 ro = gEye, rd = float3(dot(dirW, gFwd), dirW.y, dot(dirW, gLeft));
+  rd.y -= gSlope * rd.x;
+  float3 lo = float3(-gBack, 0, -gWide), hi = float3(-1.5, gTop * 1.3, gWide);
+  float3 inv = 1 / (abs(rd) < 1e-5 ? 1e-5 : rd), t0 = (lo - ro) * inv, t1 = (hi - ro) * inv;
+  float3 mn = min(t0, t1), mx = max(t0, t1);
+  float a = max(max(mn.x, mn.y), max(mn.z, 0.4)), b = min(min(mx.x, mx.y), mx.z);
+  float raw = pin.GetDepth(), far = b;
+  float scene = raw > 0 ? linearizeDepth(raw) / max(dot(dirW, gLook), 0.05) : 1e5;
+  b = min(b, scene);
+  if (b <= a) return 0;
+  float steps = clamp((b - a) * 1.5, 10, gSteps), len = b - a;
+  float jit = frac(52.9829189 * frac(dot(pin.PosH.xy, float2(0.06711056, 0.00583715)))) * 0.5 + 0.25;
+  float3 toSun = -gLightDirection; float cs = dot(dirW, toSun), ph = 0.55 + 0.9 * pow(saturate(cs * 0.5 + 0.5), 6);
+  float3 sun = gLightColor * 0.32 * ph, amb = gAmbientColor * 0.36, col = 0;
+  float3 key = normalize(lerp(float3(dot(toSun, gFwd), toSun.y, dot(toSun, gLeft)), float3(-0.35, 0.8, -0.5), gNight)) * 2.2;
+  float T = 1, tm = 0, wm = 0;
+  float4 cars[6] = { gCar0, gCar1, gCar2, gCar3, gCar4, gCar5 };
+  [loop] for (float i = 0; i < steps && T > 0.03; ++i){
+    float u = (i + jit) / steps, t = a + len * u * (0.5 + 0.5 * u), dt = len / steps * (0.5 + u); float3 p = ro + rd * t;
+    float shape = smShape(p) * smoothstep(0.5, 7, t), d = 0, base = 0;
+    [branch] if (shape > 0.01){ base = smBase(p); [branch] if (base > 0.2) d = smDensity(p, base, shape); }
+    [branch] if (d > 0.002){
+      float3 pl = p + key;
+      float lit = smBase(pl), sh = exp(-9 * saturate(lit - 0.40)) * saturate(0.75 + (base - lit) * 2.2);
+      float up = saturate(p.y / gTop);
+      float3 L = amb * (0.65 + 0.35 * up) + sun * sh;
+      float3 G = float3(0.30, 0.38, 0.46) * gNight * (0.22 + 0.95 * sh) * smoothstep(0, 5, p.y) + float3(0.24, 0.10, 0.07) * gNight * exp(-p.y * 0.38) * (0.5 + 0.5 * saturate(abs(p.z) / gWide * 1.6));
+      [loop] for (int k = 0; k < (int)gCars; ++k){
+        float s, c; sincos(cars[k].z, s, c); float2 f = float2(c, s);
+        float3 r = p - float3(cars[k].xy, 0).xzy - float3(0, 0.7, 0);
+        float3 tail = r + float3(f.x, 0, f.y) * 2.1; float dd = dot(tail, tail);
+        float behind = saturate(0.35 - dot(tail.xz, f) / sqrt(dd + 0.01));
+        G += float3(1.2, 0.10, 0.06) * (frac(cars[k].w) * 2 * behind / (0.6 + dd));
+        float3 hd = r - float3(f.x, 0, f.y) * 2.1; dd = dot(hd, hd);
+        float cone = smoothstep(0.80, 0.985, dot(hd, normalize(float3(f.x, -0.03, f.y))) / sqrt(dd + 0.01));
+        G += float3(3, 2.8, 2.5) * (floor(cars[k].w) * cone / (3 + dd * 0.35));
+      }
+      L += (USE_LINEAR_COLOR_SPACE ? G : pow(abs(G), 1 / 2.2)) * gGlow * gWhiteRefPoint;
+      float e = exp(-d * gDense * dt), w = T * (1 - e);
+      col += L * w; tm += t * w; wm += w; T *= e;
+    }
+  }
+  float al = 1 - T; if (al < 0.002) return 0;
+  col /= max(wm, 1e-4); pin.PosC = dirW * (tm / max(wm, 1e-4));
+  al = gMax * (1 - exp(-al / gMax * 1.15));
+  return float4(pin.ApplyFog(col) + pin.GetDithering(), saturate(al));
+}
+]]
+
+function SMK.start()
+  SMK.state = 'off'
+  if CFG.SMOKE <= 0 or not SC.ok then return end
+  local version = ac.getPatchVersionCode and ac.getPatchVersionCode() or 0
+  if version < 3300 then SMK.state = 'needs a newer CSP' return end      -- older ones lack parts the shader reads
+  local v = {
+    gBack = SMK.back, gWide = SMK.wide, gTop = SMK.top, gSlope = 0, gSteps = U.clamp(CFG.SMOKE_STEPS, 12, 80), gDense = 0, gMax = 0.85,
+    gCars = 0, gNight = 0, gGlow = math.max(CFG.SMOKE_LIGHT, 0),
+    gEye = vec3(), gFwd = vec3(SC.fx, 0, SC.fz), gLeft = vec3(SC.sx, 0, SC.sz), gLook = vec3(0, 0, 1), gDrift1 = vec3(), gDrift2 = vec3(),
+  }
+  for i = 0, 5 do v['gCar' .. i] = vec4() end
+  SMK.draw = { async = true, blendMode = render.BlendMode.AlphaBlend, depthMode = render.DepthMode.Off, textures = { txSmoke = SMK.URL }, values = v, shader = SMK.HLSL }
+  SMK.x, SMK.z = SC.cx - SC.fx * SMK.back * 0.5, SC.cz - SC.fz * SMK.back * 0.5
+  SMK.state = 'loading'
+end
+
+function SMK.stop(why)
+  SMK.draw, SMK.state = nil, 'stopped: ' .. why
+  ac.log('MkElite smoke stopped: ' .. why)
+end
+
+function SMK.update(dt)
+  local d = SMK.draw
+  if not d then return end
+  local sim, v = ac.getSim(), d.values
+  SMK.t = SMK.t + dt
+  if not SMK.y then                                  -- the road's height and slope; the track doesn't answer at once
+    SMK.look = SMK.look - dt
+    if SMK.look > 0 then return end
+    SMK.look = 1
+    local a = U.ground(SC.cx, SC.cy, SC.cz)
+    if not a and SMK.t < 20 then return end
+    SMK.y = a or SC.cy
+    local x, z = SC.cx - SC.fx * 30, SC.cz - SC.fz * 30
+    local b = U.ground(x, SMK.y + 1.5, z)
+    SMK.slope = b and U.clamp((SMK.y - b) / 30, -0.12, 0.12) or 0
+    v.gSlope = SMK.slope
+  end
+  -- two layers that move at different speeds: it creeps along, rises a little and keeps folding over
+  local t = SMK.t
+  local sway = math.sin(t * 0.05) * 0.03
+  v.gDrift1:set((-0.0075 * t + sway) % 1, (-0.004 * t) % 1, (0.0055 * t + sway * 0.7) % 1)
+  v.gDrift2:set((-0.016 * t + sway * 2.5) % 1, (-0.022 * t) % 1, (0.013 * t) % 1)
+  -- night by the clock, like the phones in the crowd, with an hour of dusk and dawn
+  local hour, from, to = (sim.timeHours or 12) + (sim.timeMinutes or 0) / 60, CFG.CROWD_NIGHT_FROM, CFG.CROWD_NIGHT_TO
+  local into, left = (hour - from + 0.5) % 24, (to + 0.5 - hour) % 24
+  local long = (to - from + 1) % 24
+  v.gNight = into < long and U.clamp(math.min(into, left), 0, 1) or 0
+  -- cars standing in it light it up
+  local n = 0
+  for _, c in ipairs(U.humans()) do
+    local dx, dz = c.position.x - SC.cx, c.position.z - SC.cz
+    local a, s = dx * SC.fx + dz * SC.fz, dx * SC.sx + dz * SC.sz
+    if n < 6 and a > -SMK.back - 15 and a < 8 and math.abs(s) < SMK.wide and math.abs(c.position.y - SMK.y) < 5 then
+      local on, k = c.headlightsActive, c.look
+      local tail = c.brakeLightsActive and 0.49 or on and 0.2 or 0
+      if on or tail > 0 then
+        v['gCar' .. n]:set(a, s, math.atan2(k.x * SC.sx + k.z * SC.sz, k.x * SC.fx + k.z * SC.fz), (on and 1 or 0) + tail)
+        n = n + 1
+      end
+    end
+  end
+  v.gCars = n
+  if SMK.seen then SMK.fade = math.min(SMK.fade + dt / 4, 1) end
+  v.gDense = 0.3 * math.min(CFG.SMOKE, 4) * SMK.fade
+end
+
+function SMK.render()
+  local d = SMK.draw
+  if not d or not SMK.y then return end
+  local sim, v = ac.getSim(), d.values
+  local p, l = sim.cameraPosition, sim.cameraLook
+  if (p.x - SMK.x) ^ 2 + (p.z - SMK.z) ^ 2 > 450 * 450 then return end
+  if (SMK.x - p.x) * l.x + (SMK.z - p.z) * l.z < -40 then return end      -- all of it is behind the camera
+  if not SMK.ready then
+    local ok, r = pcall(ui.isImageReady, SMK.URL)
+    if ok and not r and SMK.t < 30 then return end
+    SMK.ready = true
+  end
+  local dx, dz = p.x - SC.cx, p.z - SC.cz
+  v.gEye:set(dx * SC.fx + dz * SC.fz, 0, dx * SC.sx + dz * SC.sz)
+  v.gEye.y = p.y - SMK.y - SMK.slope * v.gEye.x
+  v.gLook:set(l.x, l.y, l.z)
+  local ok, drawn = pcall(render.fullscreenPass, d)
+  if not ok then SMK.stop(tostring(drawn)) return end
+  if drawn and not SMK.seen then SMK.seen, SMK.state = true, 'on' ac.log('MkElite smoke: shader ready') end
+end
+guard('smoke start', SMK.start)
 
 local function updateState()
   local now = U.now()
@@ -3852,6 +4233,8 @@ function script.update(dt)
   guard('crowd animations', PED.warm)
   guard('crowd', CW.update, dt or 0)
   guard('walkers', WK.update, dt or 0)
+  guard('curve', SETUP.update)
+  guard('smoke', SMK.update, dt or 0)
   guard('sounds', SFX.update, dt or 0)
   if not PED.broken then
     local ok, err = pcall(PED.update, dt or 0)
@@ -3861,6 +4244,7 @@ function script.update(dt)
 end
 
 function script.draw3D()
+  guard('smoke picture', SMK.render)
   if SC.ok and not ST.node then guard('stick figure', drawStickFigure) end
   if SC.ok then guard('boxes', drawBoxes) end
   if SETUP.open then guard('paths', WK.drawPaths) end
@@ -3872,6 +4256,9 @@ function script.drawUI()
   if SETUP.open then
     guard('setup panel', drawSetupPanel)
     guard('path editor', WK.drawPanel)
+    guard('curve panel', SETUP.drawCurve)
+  else
+    SETUP.drag = false
   end
   if R.state == 'OPEN' and not R.dismissed then guard('offer', drawOffer, W)
   elseif R.state == 'RACE' and ME.racing then guard('tree', drawTree, W)
@@ -3881,4 +4268,4 @@ function script.drawUI()
 end
 
 -- for the offline test harness only
-STREETRACE_TEST = { R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ, STG = STG, OUT = OUT, CW = CW, WK = WK, PED = PED, SFX = SFX, RUSH = RUSH }
+STREETRACE_TEST = { R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ, STG = STG, OUT = OUT, CW = CW, WK = WK, PED = PED, SFX = SFX, RUSH = RUSH, SMK = SMK, SETUP = SETUP }
