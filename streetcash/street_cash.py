@@ -32,7 +32,7 @@ FORGET_S = 300                            # a race nobody reported is dropped
 MIN_RACE_S = 2.5                          # nothing is won faster than this after signing up
 VERIFY_CACHE_S = 5.0
 SERVICE_FILE = '/etc/systemd/system/street-cash.service'
-DEFAULT_VERIFY = ','.join(['http://154.53.44.125:%d' % p for p in (8083, 8090, 8088, 8089, 8087, 8099, 8085)] + ['http://144.126.154.106:8095'])
+DEFAULT_VERIFY = 'http://154.53.44.125:8102'
 
 
 def log(msg):

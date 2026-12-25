@@ -4,11 +4,11 @@
 # Optional settings (put in front of the command):
 #   PORT=8097      port the script connects to (must not be one of the servers' HTTP_PORTs)
 #   VERIFY=...     AssettoServer addresses (http://IP:HTTP_PORT); only players connected to one of them can submit.
-#                  Default: 154.53.44.125 ports 8083, 8090, 8088, 8089, 8087, 8099, 8085 and 144.126.154.106 port 8095
+#                  Default: only 154.53.44.125 port 8102
 set -euo pipefail
 
 PORT="${PORT:-8097}"
-VERIFY="${VERIFY:-http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://154.53.44.125:8087,http://154.53.44.125:8099,http://154.53.44.125:8085,http://144.126.154.106:8095}"
+VERIFY="${VERIFY:-http://154.53.44.125:8102}"
 DIR=/opt/street-cash
 SVC_USER=street-cash
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
