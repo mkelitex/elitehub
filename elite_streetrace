@@ -27,7 +27,7 @@
     STREETRACE_CURVE_M  = 0           ; optional: the finish lies this many metres to the right (+) or left (-) of straight ahead
     STREETRACE_CURVE_START_M = 0      ; optional: metres that stay straight before the bend begins
     ; optional, the starter model and its animation (without these a stick figure stands in):
-    STREETRACE_STARTER_KN5    = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/racegirl_model_v2.zip'
+    STREETRACE_STARTER_KN5    = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/racegirl_model_v3.zip'
     STREETRACE_STARTER_KSANIM = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/racegirl_anim_v1.zip'
     STREETRACE_ANIM_LENGTH_MS = 82200 ; length of the .ksanim clip
     STREETRACE_ANIM_DROP_MS   = 39950 ; moment in the clip where the hands drop (= GO)
@@ -47,6 +47,15 @@
     STREETRACE_PATH_1_PEOPLE = 0      ; how many people, 0 = depends on the length
   A path that ends where it began is walked in a circle, any other one there and back.
   Any value in CFG below can be set the same way with STREETRACE_ in front of its name.
+  PHONES: every 15 s six cheap photos are taken from the crowd (three spots on each side) and shown on the phones near them.
+    STREETRACE_CROWD_PHOTO_S = 15     ; seconds between photos of one spot, 0 = no photos
+    STREETRACE_CROWD_SCREEN  = 1      ; how bright the phone screens glow
+  RACE RULES: going to the pits cancels the race (after GO the stake still goes to the other driver). Whoever doesn't get
+  closer to the finish for STREETRACE_STALL_S = 2 seconds after GO has lost.
+  CASH: every player starts with $400. The race window has the range you race for ($100 to $20,000, normally up to $400);
+  the stake is the most both drivers agree to and have. B opens the board: money, wins, best win streak.
+  It needs the small service in the streetcash folder of this repo running on the server box:
+    STREETRACE_CASH_URL = 'http://YOUR.SERVER.IP:8096'      ; empty = no cash, win streaks of this session only
   TESTING ALONE: STREETRACE_TEST_MODE = 1, then F8 teleports you behind a lane and starts a solo race
   once you are staged (starter animation, tree, 1/4 mile, result). Other players see the starter animation too. Set it back to 0 for the live server.
 
@@ -67,7 +76,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-24.3'
+local BUILD = '2026-12-25.1'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -110,6 +119,10 @@ local CFG = {
   CROWD_SOUNDS = 1,          -- volume of the sounds when people are hit (0 = off); files: folder streetracesfx on GitHub
   CROWD_NIGHT_FROM = 17.5,   -- phone flashlights are on from this hour...
   CROWD_NIGHT_TO = 7,        -- ...to this hour
+  CROWD_PHOTO_S = 15,        -- the phones near a spot get a new photo this often (0 = never)
+  CROWD_SCREEN = 1,          -- how bright the phone screens glow
+  STALL_S = 2,               -- after GO: this long without getting closer to the finish = lost
+  CASH_URL = '',             -- address of streetcash/street_cash.py; empty = races without cash
   SMOKE = 1,                 -- old burnout smoke behind the lane boxes: 0 = none, 2 = twice as thick
   SMOKE_LIGHT = 1,           -- how brightly street lamps light it at night
   SMOKE_STEPS = 48,          -- quality: less = more FPS
@@ -227,6 +240,7 @@ local KEY = {
   dismiss = U.button('__mkelite_streetrace_dismiss', 0x4E), -- N
   setup = U.button('__mkelite_streetrace_setup', 0x76),     -- F7
   force = U.button('__mkelite_streetrace_force', 0x77),     -- F8 (test mode only)
+  board = U.button('__mkelite_streetrace_board', 0x42),     -- B: cash board
 }
 
 ---------------------------------------------------------------------------------------------------
@@ -234,10 +248,12 @@ local KEY = {
 ---------------------------------------------------------------------------------------------------
 local SC = { ok = false }
 local SETUP = { open = false }                      -- the F7 menu
+local PHOTO = { at = 0, next = 0, spots = {}, status = 'off' }   -- pictures on the crowd's phones
+local CASH = { list = {}, streaks = {}, open = false, status = '' }   -- money, streaks and their board
 local SMK = { back = 44, wide = 15, top = 8.5, t = 0, fade = 0, slope = 0, cars = 0, look = 0 }   -- the smoke
 
--- servers that still have the first race girl in their settings get the one with the calmer lighting
-if type(CFG.STARTER_KN5) == 'string' then CFG.STARTER_KN5 = CFG.STARTER_KN5:gsub('racegirl_model_v1%.zip', 'racegirl_model_v2.zip') end
+-- servers that still have an older race girl in their settings get the one with the current lighting
+if type(CFG.STARTER_KN5) == 'string' then CFG.STARTER_KN5 = CFG.STARTER_KN5:gsub('racegirl_model_v[12]%.zip', 'racegirl_model_v3.zip') end
 
 -- The race line: straight past the lane boxes, then one even bend. CURVE_M says how far off straight ahead it ends;
 -- its length stays RACE_DISTANCE_M. at() and station() turn "metres along the line, metres to the left" into a place and back.
@@ -297,7 +313,7 @@ buildScene()
 ---------------------------------------------------------------------------------------------------
 local K_OPEN, K_ACCEPT, K_CALL, K_RESULT, K_HELLO, K_START, K_CANCEL, K_STAGED, K_DECLINE = 1, 2, 3, 4, 5, 6, 7, 8, 9
 local HELLO_EVERY_S, HELLO_LOST_S = 10, 25   -- players running this script say hello; AI cars and players without CSP never do
-local F_FOUL, F_DNF, F_LAUNCHED = 1, 2, 4
+local F_FOUL, F_DNF, F_LAUNCHED, F_STALL = 1, 2, 4, 8
 
 local R = {
   state = 'IDLE',          -- IDLE / OPEN / RACE / RESULTS
@@ -375,7 +391,7 @@ end
 
 -- keep the result on screen even if the next pair starts right away
 local function keepResult()
-  R.last = { a = R.a, b = R.b, names = R.names, res = R.res, winner = R.winner, margin = R.margin, untilClock = R.shownUntil }
+  R.last = { offer = R.offer, a = R.a, b = R.b, names = R.names, res = R.res, winner = R.winner, margin = R.margin, untilClock = R.shownUntil }
 end
 
 local function decideWinner()
@@ -391,7 +407,10 @@ local function decideWinner()
     R.winner = (A.fin <= B.fin) and R.a or R.b
     R.margin = math.abs(A.fin - B.fin)
   elseif okA then R.winner = R.a
-  elseif okB then R.winner = R.b end
+  elseif okB then R.winner = R.b
+  elseif A and B and (A.launched or B.launched) and math.abs(A.fin - B.fin) > 0.3 then
+    R.winner = A.fin > B.fin and R.a or R.b          -- both stopped: who stopped first has lost
+  end
 end
 
 local function endRace()
@@ -407,6 +426,7 @@ local function startMyRun(lane)
   ME.racing, ME.lane, ME.solo = true, lane, false
   ME.ref, ME.launched, ME.launchT, ME.finished, ME.finT, ME.foul, ME.sent = nil, false, nil, false, nil, false, false
   ME.prevD, ME.prevT, ME.cancelled = nil, nil, false
+  ME.bestD, ME.moveAt, ME.stalled, ME.px = nil, nil, false, nil
 end
 
 -- a spawn point: row 1 is SPAWN_BACK_M behind the line, every next row a car length and SPAWN_GAP_M further back
@@ -529,14 +549,17 @@ local function onMessage(sender, m)
     if from ~= m.a or m.offer == R.deadStart then return end
     if R.state ~= 'RACE' or m.offer ~= R.offer then return end
     R.deadStart = m.offer
-    cancelRace(U.nameOf(m.a) .. ' left the line: start called off')
+    if m.flags == 1 then
+      if U.now() >= R.go then CASH.fled = from end
+      cancelRace(U.nameOf(m.a) .. ' went to the pits: race cancelled')
+    else cancelRace(U.nameOf(m.a) .. ' left the line: start called off') end
   elseif k == K_RESULT then
     if m.offer ~= R.offer or (R.state ~= 'RACE' and R.state ~= 'RESULTS') then return end
     if m.a ~= R.a and m.a ~= R.b then return end
     R.res[m.a] = {
       rt = m.rt, et = m.et, fin = m.fin,
       foul = bit.band(m.flags, F_FOUL) ~= 0, dnf = bit.band(m.flags, F_DNF) ~= 0,
-      launched = bit.band(m.flags, F_LAUNCHED) ~= 0,
+      launched = bit.band(m.flags, F_LAUNCHED) ~= 0, stall = bit.band(m.flags, F_STALL) ~= 0,
     }
     if R.state == 'RACE' and (R.a < 0 or R.res[R.a]) and (R.b < 0 or R.res[R.b]) then endRace()
     elseif R.state == 'RESULTS' then decideWinner() keepResult() end
@@ -740,6 +763,14 @@ local function updateStaging(dt)
     local along, side = inLane(car, 1)
     if along > 10 or along < -100 or math.abs(side) > 30 then ME.solo = false end   -- drove off
   end
+  if ME.idle then
+    if STG.lane then
+      if R.clock > (ME.idleSaid or 0) then ME.idleSaid = R.clock + 8 notice('Drive out of the box to race again') end
+      ME.stagedFor, STG.bothFor, STG.lane = 0, 0, nil
+      return
+    end
+    ME.idle, ME.idleSaid = false, nil
+  end
   if not STG.lane or (car.speedKmh or 0) > 1.5 or ME.tp then ME.stagedFor, STG.bothFor = 0, 0 return end
   ME.stagedFor = ME.stagedFor + dt
   if ME.stagedFor < CFG.STAGE_HOLD_S then return end
@@ -770,10 +801,20 @@ local function sendResult(dnf)
   if ME.foul then flags = flags + F_FOUL end
   if dnf then flags = flags + F_DNF end
   if ME.launched then flags = flags + F_LAUNCHED end
+  if ME.stalled then flags = flags + F_STALL end
   local rt = ME.launched and (ME.launchT - R.go) / 1000 or 0
   local et = (ME.finished and ME.launched) and (ME.finT - ME.launchT) / 1000 or 0
-  local fin = ME.finished and (ME.finT - R.go) / 1000 or 0
+  local fin = ME.finished and (ME.finT - R.go) / 1000 or ME.stalled and math.max(0, ME.moveAt - R.go) / 1000 or 0
   OUT.post({ kind = K_RESULT, offer = R.offer, a = U.mySid(), flags = flags, rt = rt, et = et, fin = fin }, 2)
+end
+
+-- In the pits, or somewhere else altogether from one moment to the next. The race's own stretch of road never counts,
+-- even if the track calls it a pit lane.
+local function wentToPits(car, d, side)
+  local p, q = car.position, ME.px
+  ME.px = { x = p.x, z = p.z }
+  if d > -80 and d < CFG.RACE_DISTANCE_M + 250 and math.abs(side) < 40 then return false end
+  return car.isInPit or car.isInPitlane or (q ~= nil and (p.x - q.x) ^ 2 + (p.z - q.z) ^ 2 > 60 * 60)
 end
 
 local function updateMyRun()
@@ -781,7 +822,14 @@ local function updateMyRun()
   local car = ac.getCar(0)
   if not car then return end
   local now = U.now()
-  local d = inLane(car, ME.lane)
+  local d, side = inLane(car, ME.lane)
+
+  if wentToPits(car, d, side) and not ME.cancelled and not ME.sent then
+    ME.cancelled = true
+    if R.res[ME.lane == 1 and R.b or R.a] then sendResult(true)       -- the other one is already home: simply lost
+    else OUT.post({ kind = K_CANCEL, offer = R.offer, a = U.mySid(), flags = 1 }, 3, 0.5) end
+    return
+  end
 
   if now < R.go - GO_AFTER_SEQ then
     -- waiting for the starter: small moves are fine, leaving the box calls the start off
@@ -808,6 +856,14 @@ local function updateMyRun()
     sendResult(false)
   end
   ME.prevD, ME.prevT = d, now
+  -- not getting any closer to the finish (stopped, spun, turned round, never left): lost
+  if now < R.go or not ME.moveAt then ME.bestD, ME.moveAt = d, math.max(now, R.go)
+  elseif d > ME.bestD + 0.3 then ME.bestD, ME.moveAt = d, now end
+  if not ME.sent and CFG.STALL_S > 0 and now - ME.moveAt > CFG.STALL_S * 1000 then
+    ME.stalled = true
+    ME.idle = not ME.launched                        -- fell asleep on the line: has to drive out before the next race
+    sendResult(true)
+  end
   if not ME.sent and now > R.go + CFG.MAX_RACE_S * 1000 then sendResult(true) end
 end
 
@@ -1032,7 +1088,7 @@ function CW.start()
   CW.say('downloading, ' .. #CW.blocks .. ' blocks, ' .. CW.people .. ' people')
   local got = 0
   for _, v in ipairs(names) do
-    web.loadRemoteAssets(CFG.CROWD_URL .. 'crowd_' .. v .. '_v3.zip', function (err, folder)
+    web.loadRemoteAssets(CFG.CROWD_URL .. 'crowd_' .. v .. '_v4.zip', function (err, folder)
       if not folder or folder == '' then CW.say('download failed: ' .. v .. ' ' .. tostring(err)) return end
       CW.files[v] = folder .. '/crowd_' .. v
       got = got + 1
@@ -1113,6 +1169,104 @@ function CW.ready(b, root, model)
   CW.status = text
 end
 
+---------------------------------------------------------------------------------------------------
+-- photos on the phones: three spots on each side of the road, one photo at a time, small and cheap on purpose
+---------------------------------------------------------------------------------------------------
+PHOTO.HLSL = [[
+float3 shotAt(float2 u){ float3 c = txShot.SampleLevel(samLinearClamp, u, 0).rgb; return any(isnan(c)) ? 0 : clamp(c, 0, 1000); }
+float4 main(PS_IN pin){
+  float k = 0;
+  [loop] for (int i = 0; i < 48; ++i) k += log2(dot(shotAt(float2((i % 8 + 0.5) / 8, (i / 8 + 0.5) / 6)), float3(0.3, 0.6, 0.1)) + 0.0001);
+  k = exp2(k / 48);
+  float2 grid = float2(150, 112), uv = lerp((floor(pin.Tex * grid) + 0.5) / grid, pin.Tex, 0.35);
+  float3 c = shotAt(uv), soft = (shotAt(uv + float2(0.006, 0)) + shotAt(uv - float2(0.006, 0)) + shotAt(uv + float2(0, 0.008)) + shotAt(uv - float2(0, 0.008))) * 0.25;
+  c = max(c + (c - soft) * 0.6, c * 0.6);
+  float2 blockUv = (floor(pin.Tex * float2(32, 24)) + 0.5) / float2(32, 24);
+  float3 b = shotAt(blockUv);
+  float3 w = float3(0.3, 0.6, 0.1);
+  c = lerp(c, b / max(dot(b, w), 0.0001) * dot(c, w), 0.3);
+  c *= clamp((USE_LINEAR_COLOR_SPACE ? 0.17 : 0.40) / max(k, 0.0002), 0.05, 400);
+  c = c * (1 + c / 9) / (1 + c);
+  c = USE_LINEAR_COLOR_SPACE ? pow(abs(c), 1 / 2.2) : c;
+  float n = frac(sin(dot(floor(pin.Tex * grid), float2(12.9898, 78.233)) + gSeed) * 43758.5453);
+  float d = length(pin.Tex - 0.5);
+  c = c * (1.06 - d * d * 0.5) + (n - 0.5) * 0.09;
+  return float4(saturate(0.03 + c * float3(0.95, 0.98, 1.04)), 1);
+}
+]]
+function PHOTO.start()
+  if CFG.CROWD_PHOTO_S <= 0 or CFG.CROWD == 0 or not SC.ok or not render.onSceneReady or (ac.getPatchVersionCode and ac.getPatchVersionCode() or 0) < 3300 then return end
+  for side = -1, 1, 2 do
+    for _, p in ipairs({ { -9, 3 }, { 1, 2 }, { 11, 0 } }) do        -- metres along the road: the camera, what it looks at
+      local near = CW.area(CW.AREA[side], p[1])
+      local off = side * (near + CFG.CROWD_SHIFT_M - 0.45)           -- an arm's length in front of the first row
+      local x, z = SC.cx + SC.fx * p[1] + SC.sx * off, SC.cz + SC.fz * p[1] + SC.sz * off
+      local tx, tz = SC.cx + SC.fx * p[2] - x, SC.cz + SC.fz * p[2] - z
+      local l = math.sqrt(tx * tx + tz * tz)
+      PHOTO.spots[#PHOTO.spots + 1] = { side = side, along = p[1], pos = vec3(x, SC.sty + 1.68, z), look = vec3(tx / l, -0.09, tz / l) }
+    end
+  end
+  PHOTO.shot = ac.GeometryShot(ac.findNodes('sceneRoot:yes'), vec2(256, 192), 1, false, render.AntialiasingMode.None, render.TextureFormat.R16G16B16A16.Float)
+  PHOTO.shot:setShadersType(render.ShadersType.SimplifiedWithLights)
+  PHOTO.shot:setOriginalLighting(true)
+  PHOTO.shot:setSky(true)
+  PHOTO.shot:setTransparentPass(true)
+  PHOTO.shot:setClippingPlanes(0.2, 300)
+  PHOTO.pass = { async = true, textures = { txShot = PHOTO.shot }, values = { gSeed = 0 }, shader = PHOTO.HLSL }
+  render.onSceneReady(function ()
+    if not PHOTO.want then return end
+    local ok, err = pcall(PHOTO.take)
+    if not ok then PHOTO.stop(tostring(err)) end
+  end)
+  PHOTO.status = 'on'
+end
+
+function PHOTO.stop(why)
+  PHOTO.want, PHOTO.shot, PHOTO.status = nil, nil, 'stopped: ' .. why
+  ac.log('MkElite phone photos stopped: ' .. why)
+end
+
+function PHOTO.take()
+  local s = PHOTO.want
+  if not PHOTO.shotDone then
+    PHOTO.shot:update(s.pos, s.look, vec3(0, 1, 0), 58)
+    PHOTO.shotDone = true
+  end
+  if not s.canvas then s.canvas = ui.ExtraCanvas(vec2(256, 192), 3) end
+  PHOTO.pass.values.gSeed = (PHOTO.at * 7.31) % 100
+  if s.canvas:updateWithShader(PHOTO.pass) == false then return end    -- still being compiled: next frame
+  PHOTO.want, PHOTO.shotDone, s.taken = nil, nil, true
+  for _, b in ipairs(CW.blocks) do                                     -- its first photo goes onto the phones around it
+    if not b.photo and b.screenMesh and PHOTO.near(b) == s then
+      b.photo = true
+      b.screenMesh:ensureUniqueMaterials()
+      b.screenMesh:setMaterialTexture('txDiffuse', s.canvas)
+      b.night = nil                                                    -- the glow is set again
+    end
+  end
+end
+
+function PHOTO.near(b)
+  if b.fin then return end
+  local best, bestD
+  for _, s in ipairs(PHOTO.spots) do
+    local d = math.abs(s.along - b.along)
+    if s.side == b.side and (not best or d < bestD) then best, bestD = s, d end
+  end
+  return best
+end
+
+function PHOTO.update(dt)
+  if not PHOTO.shot then return end
+  PHOTO.at = PHOTO.at + dt
+  if PHOTO.want or PHOTO.at < PHOTO.next or CW.count ~= #CW.blocks then return end
+  local cam = ac.getSim().cameraPosition
+  if (cam.x - SC.cx) ^ 2 + (cam.z - SC.cz) ^ 2 > 70 * 70 then return end   -- nobody near enough to see them
+  PHOTO.next = PHOTO.at + CFG.CROWD_PHOTO_S / #PHOTO.spots
+  PHOTO.turn = (PHOTO.turn or 0) % #PHOTO.spots + 1
+  PHOTO.want = PHOTO.spots[PHOTO.turn]
+end
+
 -- what the crowd is watching: the race, else the most interesting car around, else nothing in particular
 CW.watched = {}
 function CW.target(fin)
@@ -1154,8 +1308,8 @@ function CW.setNight(b, night)
   local f = night and CFG.CROWD_FLASH or 0
   pcall(function ()
     b.flashMesh:setMaterialProperty('ksEmissive', rgb(f, f * 0.98, f * 0.93))
-    local g = night and 2.5 or 5
-    b.screenMesh:setMaterialProperty('ksEmissive', rgb(g, g, g))
+    local g = (night and 5 or 9) * CFG.CROWD_SCREEN
+    b.screenMesh:setMaterialProperty('ksEmissive', rgb(g * 0.96, g * 0.98, g * 1.04))
   end)
   if night and not b.light and b.lightHere then
     pcall(function ()
@@ -1455,9 +1609,223 @@ local function requestRace()
   end
 end
 
+---------------------------------------------------------------------------------------------------
+-- cash: what a race is about, win streaks and the board. The service on the server box keeps the money; this only asks.
+---------------------------------------------------------------------------------------------------
+CASH.STEPS = { 100, 200, 300, 400, 500, 750, 1000, 1500, 2000, 3000, 4000, 5000, 7500, 10000, 15000, 20000 }
+CASH.lo, CASH.hi, CASH.off = 100, 400, false         -- races for up to $400 unless the player picks something else
+
+function CASH.fmt(n)
+  local t = tostring(math.floor(math.abs(n) + 0.5)):reverse():gsub('(%d%d%d)', '%1,'):reverse():gsub('^,', '')
+  return (n < 0 and '-$' or '$') .. t
+end
+
+function CASH.start()
+  CASH.url = type(CFG.CASH_URL) == 'string' and CFG.CASH_URL:match('^https?://.*') and CFG.CASH_URL:gsub('/+$', '') or nil
+  if not CASH.url then return end
+  pcall(function ()
+    CASH.saved = ac.storage({ lo = CASH.lo, hi = CASH.hi, off = false }, 'mkelite_srcash_')
+    local lo, hi = tonumber(CASH.saved.lo), tonumber(CASH.saved.hi)
+    if lo and hi and lo >= 100 and lo <= hi and hi <= 20000 then CASH.lo, CASH.hi, CASH.off = lo, hi, CASH.saved.off == true end
+  end)
+end
+
+function CASH.id()
+  if not CASH.name or CASH.name == '' then
+    local ok, n = pcall(ac.getDriverName, 0)
+    CASH.name = ok and n and tostring(n) or ''
+    local ok2, id = pcall(function () return ac.getUserSteamID and ac.getUserSteamID() end)
+    id = ok2 and id and tostring(id) or ''
+    CASH.pid = (id ~= '' and id ~= '0') and id or CASH.name
+  end
+  return CASH.name, CASH.pid
+end
+
+function CASH.ask(path, body, cb)
+  if #CASH.list < 6 then CASH.list[#CASH.list + 1] = { path = path, body = body, cb = cb } end
+end
+
+function CASH.pump(dt)                               -- one question at a time
+  if CASH.busy then
+    CASH.busy = CASH.busy + dt
+    if CASH.busy > 12 then CASH.lost() end
+    return
+  end
+  local q = table.remove(CASH.list, 1)
+  if not q then return end
+  CASH.busy = 0
+  local over = false
+  function CASH.lost()
+    if over then return end
+    over, CASH.busy, CASH.status = true, nil, 'The cash server does not answer'
+    if q.cb then pcall(q.cb, { ok = false, lost = true }) end
+  end
+  local function done(err, r)
+    if over then return end
+    local ok, data = pcall(JSON.parse, r and r.body or '')
+    if not ok or type(data) ~= 'table' then CASH.lost() return end
+    over, CASH.busy = true, nil
+    CASH.status = data.ok and '' or tostring(data.error or '')
+    if type(data.you) == 'table' then CASH.me = data.you end
+    if q.cb then
+      local fine, e = pcall(q.cb, data)
+      if not fine then ac.log('MkElite cash: ' .. tostring(e)) end
+    end
+  end
+  if q.body then
+    q.body.name, q.body.player = CASH.id()
+    web.post(CASH.url .. q.path, { ['Content-Type'] = 'application/json' }, JSON.stringify(q.body), done)
+  else web.get(CASH.url .. q.path, done) end
+end
+
+function CASH.refresh()
+  local _, pid = CASH.id()
+  CASH.boardAt = R.clock + 20
+  CASH.ask('/top?limit=10&player=' .. pid:gsub('[^%w%-_%.~]', function (c) return string.format('%%%02X', c:byte()) end), nil,
+    function (d) if d.ok then CASH.board = d end end)
+end
+
+-- the race this player is in: sign up as soon as it is called, report how it ended, then see what it paid
+function CASH.follow()
+  local g = CASH.race
+  if not g then
+    if not (ME.racing and R.state == 'RACE' and R.a >= 0 and R.b >= 0) then return end
+    CASH.fled, CASH.paid = nil, nil
+    local opp = R.a == U.mySid() and R.b or R.a
+    CASH.race = { opp = opp, name = R.names[opp] or U.nameOf(opp), id = tostring(R.offer), nextAt = 0, tries = 0 }
+    return
+  end
+  if g.endAt and ME.racing and R.state == 'RACE' then CASH.race = nil return end     -- already in the next race
+  if R.clock < g.nextAt or g.asking then return end
+  if ME.racing and R.state == 'RACE' then
+    if g.stake or g.refused or U.now() > R.go + 3000 then return end
+    g.asking, g.nextAt = true, R.clock + 1.2
+    CASH.ask('/join', { opp = g.name, lo = (CASH.off or ME.idle) and 0 or CASH.lo, hi = (CASH.off or ME.idle) and 0 or CASH.hi, race = g.id }, function (d)
+      g.asking = false
+      if d.lost then return
+      elseif not d.ok then g.refused = true
+      elseif d.state == 'set' then g.stake, g.why, g.oppMoney, g.oppStreak = d.stake, d.why, d.opp and d.opp.money, d.opp and d.opp.streak end
+    end)
+    if g.asking then g.nextAt = R.clock + 1.2 end
+    return
+  end
+  if not g.endAt then g.endAt = R.clock g.cancelled = R.state ~= 'RESULTS' end
+  if g.stake == nil then CASH.race = nil return end  -- never signed up on both sides: nothing to report
+  if not g.win then
+    if g.cancelled then g.win = CASH.fled == nil and -1 or CASH.fled == U.mySid() and 0 or 1
+      if (g.stake or 0) == 0 then g.win = -1 end     -- nothing was at stake: plainly cancelled
+    elseif R.clock > g.endAt + 2.5 then              -- late results have arrived by now
+      local L = R.last
+      g.win = L and (L.winner == U.mySid() and 1 or L.winner == g.opp and 0) or -1
+      g.offer = L and L.offer
+    else return end
+  end
+  g.tries, g.asking = g.tries + 1, true
+  if g.tries > 12 then CASH.race = nil return end
+  CASH.ask('/result', { opp = g.name, win = g.win }, function (d)
+    g.asking, g.nextAt = false, R.clock + (g.tries < 4 and 1.5 or 4)
+    if d.lost then return end
+    if g.win < 0 then if CASH.race == g then CASH.race = nil end return end      -- called off: said once, done
+    if d.settled or not d.ok then
+      CASH.race, CASH.boardAt = nil, 0
+      if d.settled and g.win >= 0 then
+        CASH.paid = { offer = g.offer, delta = d.delta or 0, money = d.you and d.you.money or 0, streak = d.you and d.you.streak or 0, note = d.note }
+        if g.cancelled then notice(string.format('Race over: %s%s', d.delta >= 0 and '+' or '', CASH.fmt(d.delta))) end
+      end
+    end
+  end)
+end
+
+-- everybody counts the streaks of this session, so they show without the service too
+function CASH.tally()
+  local L = R.last
+  if not L or L.counted or CASH.counted == L.offer or L.a < 0 or L.b < 0 or R.clock < L.untilClock - CFG.RESULTS_SHOW_S + 2.5 then return end
+  L.counted, CASH.counted = true, L.offer
+  if not L.winner then return end
+  local w, l = L.names[L.winner], L.names[L.winner == L.a and L.b or L.a]
+  CASH.streaks[w], CASH.streaks[l] = (CASH.streaks[w] or 0) + 1, 0
+end
+
+function CASH.update(dt)
+  CASH.tally()
+  if not CASH.url then return end
+  if not CASH.asked and R.clock > 4 then CASH.asked = R.clock CASH.ask('/me', {}) end
+  if not CASH.me and CASH.asked and R.clock > CASH.asked + 30 then CASH.asked = R.clock CASH.ask('/me', {}) end
+  CASH.follow()
+  if CASH.open and R.clock > (CASH.boardAt or 0) then CASH.refresh() end
+  CASH.pump(dt)
+end
+
+function CASH.step(which, dir)
+  local v, at = CASH[which], 1
+  for i, s in ipairs(CASH.STEPS) do if s <= v then at = i end end
+  CASH[which] = CASH.STEPS[U.clamp(at + dir, 1, #CASH.STEPS)]
+  if CASH.lo > CASH.hi then if which == 'lo' then CASH.hi = CASH.lo else CASH.lo = CASH.hi end end
+  CASH.off = false
+  CASH.keep()
+end
+function CASH.keep() if CASH.saved then CASH.saved.lo, CASH.saved.hi, CASH.saved.off = CASH.lo, CASH.hi, CASH.off end end
+
+-- the range, in the race window
+function CASH.drawRange(x1, x2, y)
+  local mid, grey = (x1 + x2) * 0.5, rgbm(0.3, 0.3, 0.3, 0.9)
+  D.text(CASH.me and ('YOU HAVE  ' .. CASH.fmt(CASH.me.money)) or (CASH.status ~= '' and CASH.status or 'Asking for your cash...'), 16, vec2(x1 + 24, y), C_GREEN)
+  if D.button(x2 - 144, y - 6, x2 - 24, y + 26, CASH.off and 'CASH: OFF' or 'CASH: ON', CASH.off and grey or rgbm(0.1, 0.55, 0.15, 0.9)) then CASH.off = not CASH.off CASH.keep() end
+  local function stepper(cx, which)
+    if D.button(cx - 96, y + 36, cx - 62, y + 68, '-', grey) then CASH.step(which, -1) end
+    D.text(CASH.fmt(CASH[which]), 18, vec2(cx, y + 42), CASH.off and C_DIM or C_WHITE, true)
+    if D.button(cx + 62, y + 36, cx + 96, y + 68, '+', grey) then CASH.step(which, 1) end
+  end
+  stepper(x1 + 122, 'lo')
+  D.text('to', 16, vec2(mid, y + 43), C_DIM, true)
+  stepper(x2 - 122, 'hi')
+end
+
+function CASH.stakeText()
+  local g = CASH.race
+  if not CASH.url or not g then return end
+  if g.stake == nil then return g.refused and 'no cash: ' .. CASH.status or 'agreeing on the stake...', C_DIM end
+  if g.stake == 0 then return 'no cash' .. (g.why and g.why ~= '' and ': ' .. g.why or ''), C_DIM end
+  return 'RACING FOR ' .. CASH.fmt(g.stake), C_GREEN
+end
+
+function CASH.drawBoard()
+  if not CASH.open then return end
+  local x, y, w = 24, 150, 500
+  local rows = CASH.board and CASH.board.rows or {}
+  local h = 128 + math.max(#rows, 3) * 27
+  ui.drawRectFilled(vec2(x, y), vec2(x + w, y + h), rgbm(0.02, 0.02, 0.03, 0.88), 6)
+  ui.drawRectFilled(vec2(x, y), vec2(x + w, y + 3), C_AMBER)
+  D.text('STREET RACE  \194\183  CASH', 21, vec2(x + 16, y + 12), C_AMBER)
+  D.text('Press B to close', 13, vec2(x + w - 118, y + 18), C_DIM)
+  local function right(t, size, px, py, col)
+    local tw = #t * size * 0.5
+    if D.font then ui.pushDWriteFont(D.font) tw = ui.measureDWriteText(t, size).x ui.popDWriteFont() end
+    D.text(t, size, vec2(px - tw, py), col)
+  end
+  local cM, cW, cS = x + 330, x + 400, x + w - 16
+  D.text('DRIVER', 12, vec2(x + 58, y + 46), C_DIM)
+  right('MONEY', 12, cM, y + 46, C_DIM) right('WINS', 12, cW, y + 46, C_DIM) right('BEST STREAK', 12, cS, y + 46, C_DIM)
+  for i, r in ipairs(rows) do
+    local ry = y + 66 + (i - 1) * 27
+    if r.you then ui.drawRectFilled(vec2(x + 8, ry - 3), vec2(x + w - 8, ry + 22), rgbm(0.1, 1, 0.2, 0.16), 3) end
+    local col = r.you and C_GREEN or i == 1 and C_AMBER or C_WHITE
+    local name = tostring(r.name or '')
+    if #name > 20 then name = name:sub(1, 19):gsub('[\192-\255][\128-\191]*$', '') .. '...' end
+    right('#' .. tostring(r.rank), 16, x + 46, ry, col)
+    D.text(name, 16, vec2(x + 58, ry), col)
+    right(CASH.fmt(r.money or 0), 16, cM, ry, col) right(tostring(r.wins or 0), 16, cW, ry, col) right(tostring(r.best or 0), 16, cS, ry, col)
+  end
+  local foot, me = 'Loading...', CASH.me
+  if CASH.status ~= '' then foot = CASH.status
+  elseif me then foot = string.format('YOU  #%s of %s  \194\183  %s  \194\183  %s wins  \194\183  streak %s', tostring(me.rank), tostring(me.total), CASH.fmt(me.money), tostring(me.wins), tostring(me.streak)) end
+  D.text(foot, 14, vec2(x + 16, y + h - 34), CASH.status ~= '' and C_RED or C_DIM)
+end
+
 local function drawOffer(W)
   local x1, x2, y1 = W * 0.5 - 230, W * 0.5 + 230, 80
-  D.panel(x1, y1, x2, y1 + 150)
+  D.panel(x1, y1, x2, y1 + (CASH.url and 240 or 150))
+  if CASH.url then CASH.drawRange(x1, x2, y1 + 156) end
   D.text('1v1 STREET RACE', 28, vec2(W * 0.5, y1 + 12), C_AMBER, true)
   local left = math.max(0, math.ceil((R.expire - U.now()) / 1000))
   if R.iAccepted then
@@ -1484,7 +1852,9 @@ local function drawTree(W)
   local t = now - seqStart
   local opp = (U.mySid() == R.a) and R.b or R.a
   local x, y1 = W * 0.5, 70
-  D.panel(x - 170, y1, x + 170, y1 + 150)
+  local stake, stakeCol = CASH.stakeText()
+  D.panel(x - 170, y1, x + 170, y1 + (stake and 154 or 150))
+  if stake then D.text(stake, 17, vec2(x, y1 + 120), stakeCol, true) end
   D.text(opp < 0 and 'SOLO TEST' or 'vs ' .. tostring(R.names[opp] or '?'), 20, vec2(x, y1 + 8), C_WHITE, true)
   local function lamp(cx, cy, on, col)
     ui.drawCircleFilled(vec2(cx, cy), 11, on and col or rgbm(0.15, 0.15, 0.15, 1), 20)
@@ -1503,6 +1873,7 @@ local function drawTree(W)
   elseif ME.foul then msg, col = 'JUMP START!', C_RED
   elseif t < GO_AFTER_SEQ then msg, col = "DON'T MOVE", C_AMBER
   elseif ME.finished then msg, col = 'FINISHED', C_GREEN
+  elseif ME.stalled then msg, col = ME.launched and 'YOU STOPPED - RACE LOST' or 'TOO LATE - RACE LOST', C_RED
   else
     msg, col = 'GO!', C_GREEN
     local done = (ME.prevD or 0) / CFG.RACE_DISTANCE_M
@@ -1522,7 +1893,14 @@ local function fmt(v) return string.format('%.3f', v) end
 
 local function drawResults(W, R)   -- R: the kept result (keepResult)
   local x1, x2, y1 = W * 0.5 - 280, W * 0.5 + 280, 70
-  D.panel(x1, y1, x2, y1 + 190)
+  local mine, streak = CASH.paid and CASH.paid.offer == R.offer and CASH.paid or nil, R.winner and CASH.streaks[R.names[R.winner]] or 0
+  if R.winner == U.mySid() and mine then streak = math.max(streak, mine.streak) end
+  D.panel(x1, y1, x2, y1 + 216)
+  if mine then
+    D.text(mine.note and mine.note ~= '' and 'No cash moved: ' .. mine.note
+      or string.format('%s%s    you have %s', mine.delta >= 0 and '+' or '', CASH.fmt(mine.delta), CASH.fmt(mine.money)), 18, vec2(x1 + 24, y1 + 184), mine.delta < 0 and C_RED or C_GREEN)
+  end
+  if streak >= 2 then D.text('WIN STREAK  x' .. streak, 18, vec2(x2 - 190, y1 + 184), C_AMBER) end
   if R.winner then
     D.text('WINNER:  ' .. tostring(R.names[R.winner]), 30, vec2(W * 0.5, y1 + 12), C_GREEN, true)
   else
@@ -1542,7 +1920,7 @@ local function drawResults(W, R)   -- R: the kept result (keepResult)
       D.text('no result', 18, vec2(cols[2], y), C_RED)
     else
       D.text(r.launched and fmt(r.rt) or '-', 18, vec2(cols[2], y), r.foul and C_RED or col)
-      local et = r.dnf and 'DNF' or (fmt(r.et) .. ' s')
+      local et = r.stall and 'STOPPED' or r.dnf and 'DNF' or (fmt(r.et) .. ' s')
       if r.foul then et = et .. '  JUMP' end
       D.text(et, 18, vec2(cols[3], y), (r.dnf or r.foul) and C_RED or col)
     end
@@ -1712,7 +2090,7 @@ function WK.assign()
   WK.status = walking and #WK.list .. ' people on ' .. #WK.paths .. ' paths' or 'no paths'
   if walking and not WK.asked then
     WK.asked = true
-    web.loadRemoteAssets(CFG.CROWD_URL .. 'walkers_v1.zip', function (err, folder)
+    web.loadRemoteAssets(CFG.CROWD_URL .. 'walkers_v2.zip', function (err, folder)
       if not folder or folder == '' then WK.status = 'download failed: ' .. tostring(err) ac.log('MkElite walkers: ' .. WK.status) return end
       WK.folder = folder
       ac.log('MkElite walkers: downloaded, ' .. #WK.list .. ' people')
@@ -3837,7 +4215,7 @@ local function drawStaging(W)
   local text, col = stagingText()
   if R.notice and R.clock < R.noticeUntil then text, col = R.notice, R.noticeGood and C_GREEN or C_RED end
   if not text then return end
-  local y = (R.state == 'OPEN' and 240) or (R.last and R.clock < R.last.untilClock and 270) or (R.state == 'RACE' and 118) or 70
+  local y = (R.state == 'OPEN' and (CASH.url and 330 or 240)) or (R.last and R.clock < R.last.untilClock and 296) or (R.state == 'RACE' and 118) or 70
   D.panel(W * 0.5 - 270, y, W * 0.5 + 270, y + 40)
   D.text(text, 19, vec2(W * 0.5, y + 9), col, true)
 end
@@ -3975,7 +4353,7 @@ local function drawSetupPanel()
     'Starter: ' .. ST.status,
     'Crowd: ' .. CW.status,
     'Walking people: ' .. WK.status,
-    'Smoke: ' .. SMK.state,
+    'Smoke: ' .. SMK.state .. '   phone photos: ' .. PHOTO.status .. '   cash: ' .. (CASH.url and (CASH.status == '' and 'on' or CASH.status) or 'off'),
     CFG.TEST_MODE ~= 0 and 'TEST MODE: F8 = solo race' or 'Test mode off',
     'Y = send a race request (or accept one)',
     'State: ' .. R.state .. '   players: ' .. tostring(R.humanCount or 0) .. '   host: ' .. U.nameOf(R.host or -1),
@@ -4197,7 +4575,8 @@ end
 local function updateKeys()
   local typing = U.isTyping()
   local setup, yes, no = KEY.setup:pressed(), KEY.accept:pressed(), KEY.dismiss:pressed()   -- read every frame
-  local force = KEY.force:pressed()
+  local force, board = KEY.force:pressed(), KEY.board:pressed()
+  if board and not typing and CASH.url then CASH.open, CASH.boardAt = not CASH.open, 0 end
   if setup and not typing then SETUP.open = not SETUP.open end
   if force and not typing and CFG.TEST_MODE ~= 0 and SC.ok and R.state ~= 'RACE' then
     -- behind a free lane; the race starts once the car has rolled up and staged
@@ -4217,6 +4596,11 @@ end
 
 guard('crowd start', CW.start)
 guard('walkers start', WK.start)
+do
+  local ok, err = pcall(PHOTO.start)
+  if not ok then PHOTO.stop(tostring(err)) end
+end
+guard('cash start', CASH.start)
 
 function script.update(dt)
   R.clock = R.clock + (dt or 0)
@@ -4235,6 +4619,11 @@ function script.update(dt)
   guard('walkers', WK.update, dt or 0)
   guard('curve', SETUP.update)
   guard('smoke', SMK.update, dt or 0)
+  if PHOTO.shot then
+    local ok, err = pcall(PHOTO.update, dt or 0)
+    if not ok then PHOTO.stop(tostring(err)) end
+  end
+  guard('cash', CASH.update, dt or 0)
   guard('sounds', SFX.update, dt or 0)
   if not PED.broken then
     local ok, err = pcall(PED.update, dt or 0)
@@ -4265,7 +4654,8 @@ function script.drawUI()
   elseif R.last and R.clock < R.last.untilClock then guard('results', drawResults, W, R.last)
   elseif R.state == 'RACE' then guard('spectator', drawSpectator, W) end
   if not ME.racing then guard('staging text', drawStaging, W) end
+  guard('cash board', CASH.drawBoard)
 end
 
 -- for the offline test harness only
-STREETRACE_TEST = { R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ, STG = STG, OUT = OUT, CW = CW, WK = WK, PED = PED, SFX = SFX, RUSH = RUSH, SMK = SMK, SETUP = SETUP }
+STREETRACE_TEST = { R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ, STG = STG, OUT = OUT, CW = CW, WK = WK, PED = PED, SFX = SFX, RUSH = RUSH, SMK = SMK, SETUP = SETUP, PHOTO = PHOTO, CASH = CASH }
