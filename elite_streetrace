@@ -48,6 +48,7 @@
   A path that ends where it began is walked in a circle, any other one there and back.
   Any value in CFG below can be set the same way with STREETRACE_ in front of its name.
   PHONES: every 15 s six cheap photos are taken from the crowd (three spots on each side) and shown on the phones near them.
+  They are aimed at the player's or his opponent's car if one is near, else at another car, else at the staging boxes.
     STREETRACE_CROWD_PHOTO_S = 15     ; seconds between photos of one spot, 0 = no photos
     STREETRACE_CROWD_SCREEN  = 1      ; how bright the phone screens glow
   RACE RULES: going to the pits cancels the race (after GO the stake still goes to the other driver). Whoever doesn't get
@@ -76,7 +77,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-25.1'
+local BUILD = '2026-12-25.2'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -1203,7 +1204,7 @@ function PHOTO.start()
       local x, z = SC.cx + SC.fx * p[1] + SC.sx * off, SC.cz + SC.fz * p[1] + SC.sz * off
       local tx, tz = SC.cx + SC.fx * p[2] - x, SC.cz + SC.fz * p[2] - z
       local l = math.sqrt(tx * tx + tz * tz)
-      PHOTO.spots[#PHOTO.spots + 1] = { side = side, along = p[1], pos = vec3(x, SC.sty + 1.68, z), look = vec3(tx / l, -0.09, tz / l) }
+      PHOTO.spots[#PHOTO.spots + 1] = { side = side, along = p[1], off = off, pos = vec3(x, SC.sty + 1.68, z), look = vec3(tx / l, -0.09, tz / l) }
     end
   end
   PHOTO.shot = ac.GeometryShot(ac.findNodes('sceneRoot:yes'), vec2(256, 192), 1, false, render.AntialiasingMode.None, render.TextureFormat.R16G16B16A16.Float)
@@ -1226,10 +1227,46 @@ function PHOTO.stop(why)
   ac.log('MkElite phone photos stopped: ' .. why)
 end
 
+-- Can this spot see the car, and how far is it? Not through the people next to it, and not backwards into the crowd.
+PHOTO.REACH = 45
+function PHOTO.sees(s, c)
+  local p = c.position
+  local dx, dy, dz = p.x - s.pos.x, p.y + 0.55 - s.pos.y, p.z - s.pos.z
+  local d = math.sqrt(dx * dx + dz * dz)
+  if d > PHOTO.REACH or d < 0.8 or math.abs(dy) > 6 then return end
+  local along = (p.x - SC.cx) * SC.fx + (p.z - SC.cz) * SC.fz
+  local off = ((p.x - SC.cx) * SC.sx + (p.z - SC.cz) * SC.sz) * s.side
+  local from = s.off * s.side                        -- both counted from the middle of the road towards this crowd
+  for i = 1, 10 do
+    local k = i / 10
+    if from + (off - from) * k > CW.area(CW.AREA[s.side], s.along + (along - s.along) * k) + CFG.CROWD_SHIFT_M - 0.2 then return end
+  end
+  return d, vec3(dx / d, dy / d, dz / d)
+end
+
+-- which way to point the phone: the player's or his opponent's car, whichever is nearer; else the nearest other car
+function PHOTO.aim(s)
+  local me, best, bestRank, bestD, look = U.mySid(), nil, 1e9, nil, nil
+  local racing = R.state == 'RACE' or R.state == 'RESULTS'
+  for _, c in ipairs(U.humans()) do
+    local d, l = PHOTO.sees(s, c)
+    if d then
+      local first = c.sessionID == me or racing and (c.sessionID == R.a or c.sessionID == R.b)
+      local rank = d + (first and 0 or 1000) + math.max(4 - d, 0) * 10       -- right in front of the lens it would only be a door
+      if rank < bestRank then best, bestRank, bestD, look = c, rank, d, l end
+    end
+  end
+  if not best then return s.look, 58 end
+  -- zoom so that the car fits the tall strip the upright phones show
+  return look, U.clamp(math.deg(2 * math.atan(4.9 / bestD)), 22, 95), best.sessionID
+end
+
 function PHOTO.take()
   local s = PHOTO.want
   if not PHOTO.shotDone then
-    PHOTO.shot:update(s.pos, s.look, vec3(0, 1, 0), 58)
+    local look, fov, sid = PHOTO.aim(s)
+    PHOTO.shot:update(s.pos, look, vec3(0, 1, 0), fov)
+    s.of = sid
     PHOTO.shotDone = true
   end
   if not s.canvas then s.canvas = ui.ExtraCanvas(vec2(256, 192), 3) end
