@@ -46,6 +46,9 @@
     STREETRACE_PATH_1        = '2650.1 1.2 -12.3 | 2630.0 1.2 -12.3'   ; points: x y z | x y z | ...
     STREETRACE_PATH_1_PEOPLE = 0      ; how many people, 0 = depends on the length
   A path that ends where it began is walked in a circle, any other one there and back.
+  STANDING PEOPLE: switch a path to STATIC in the same menu and people stand along it instead (one point = one small
+  group). They stay there, watch the cars that drive by and point their phones at them. Arrows show where they face.
+    STREETRACE_PATH_1_STATIC = 1      ; 0 = walking, 1 = standing, -1 = standing and facing the other way
   Any value in CFG below can be set the same way with STREETRACE_ in front of its name.
   PHONES: every 15 s six cheap photos are taken from the crowd (three spots on each side) and shown on the phones near them.
   They are aimed at the player's or his opponent's car if one is near, else at another car, else at the staging boxes.
@@ -77,7 +80,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-25.2'
+local BUILD = '2026-12-25.3'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -138,7 +141,7 @@ local GO_AFTER_SEQ = T_PRESTAGE + T_STAGE + 3 * T_AMBER   -- 4600 ms from tree s
 ---------------------------------------------------------------------------------------------------
 -- per-server settings
 ---------------------------------------------------------------------------------------------------
-for i = 1, 8 do CFG['PATH_' .. i], CFG['PATH_' .. i .. '_PEOPLE'] = '', 0 end
+for i = 1, 8 do CFG['PATH_' .. i], CFG['PATH_' .. i .. '_PEOPLE'], CFG['PATH_' .. i .. '_STATIC'] = '', 0, 0 end
 
 local function unquote(v)
   if type(v) ~= 'string' then return v end
@@ -766,7 +769,7 @@ local function updateStaging(dt)
   end
   if ME.idle then
     if STG.lane then
-      if R.clock > (ME.idleSaid or 0) then ME.idleSaid = R.clock + 8 notice('Drive out of the box to race again') end
+      if R.clock > (ME.idleSaid or 0) then ME.idleSaid = R.clock + 8 notice('Drive away from the line to race again') end
       ME.stagedFor, STG.bothFor, STG.lane = 0, 0, nil
       return
     end
@@ -961,7 +964,7 @@ end
 -- (a 16 s loop), two cheers and look, where every position of the clip
 -- is one spot on the road that all of them turn to from where they stand.
 ---------------------------------------------------------------------------------------------------
-local CW = { blocks = {}, files = {}, status = 'off', night = nil, t = 0, frame = 0, goSeen = 0, camera = vec3() }
+local CW = { blocks = {}, files = {}, status = 'off', night = nil, t = 0, frame = 0, goSeen = 0, camera = vec3(), NAMES = { 'a', 'b', 'c', 'd', 'e', 'f' } }
 
 function CW.say(text)          -- shown in the F7 panel and written to the CSP log
   if text ~= CW.status then ac.log('MkElite crowd: ' .. text) end
@@ -1043,7 +1046,7 @@ end
 
 function CW.start()
   if CFG.CROWD == 0 or not SC.ok then return end
-  local PITCH, DEPTH, names, seed = 2.7, 1.95, { 'a', 'b', 'c', 'd', 'e', 'f' }, 7
+  local PITCH, DEPTH, names, seed = 2.7, 1.95, CW.NAMES, 7
   local function rnd() seed = (seed * 16807) % 2147483647 return seed / 2147483647 end   -- same crowd for everyone
   local people = 0
   for part = 1, (CFG.CROWD_FINISH ~= 0) and 2 or 1 do      -- 1 = at the start, 2 = at the finish line
@@ -1087,8 +1090,14 @@ function CW.start()
   table.sort(CW.blocks, function (a, b) return order(a) < order(b) end)
   CW.people, CW.shown = people, 0
   CW.say('downloading, ' .. #CW.blocks .. ' blocks, ' .. CW.people .. ' people')
+  CW.fetch()
+end
+
+function CW.fetch()
+  if CW.fetched then return end
+  CW.fetched = true
   local got = 0
-  for _, v in ipairs(names) do
+  for _, v in ipairs(CW.NAMES) do
     web.loadRemoteAssets(CFG.CROWD_URL .. 'crowd_' .. v .. '_v4.zip', function (err, folder)
       if not folder or folder == '' then CW.say('download failed: ' .. v .. ' ' .. tostring(err)) return end
       CW.files[v] = folder .. '/crowd_' .. v
@@ -1104,7 +1113,7 @@ function CW.place(b)
   -- The road height is measured now, not at script start: the track doesn't answer that early.
   -- Still no answer = the same height as the starter.
   if b.fin and not SC.finY then SETUP.trace() end    -- follows the road there, the finish may be higher or lower
-  b.pos.y = U.ground(b.pos.x, b.fin and SC.finY or SC.cy + 1, b.pos.z) or b.fin and SC.finY or SC.sty
+  b.pos.y = b.own and (U.ground(b.pos.x, b.y, b.pos.z) or b.y) or U.ground(b.pos.x, b.fin and SC.finY or SC.cy + 1, b.pos.z) or b.fin and SC.finY or SC.sty
   local function makeRoot(way)
     local root = way == 1 and ac.findNodes('carsRoot:yes'):createBoundingSphereNode('mkelite_crowd', 5)
       or ac.findNodes('dynamicRoot:yes'):createNode('mkelite_crowd', false)
@@ -1126,6 +1135,7 @@ function CW.place(b)
   root:loadKN5Async(file .. '.kn5', function (err, model)
     if CW.plain then return end                      -- too late, already loading the other way
     CW.busy = nil
+    if b.dead then root:dispose() return end         -- taken away in the editor meanwhile
     if model then
       local ok, e = pcall(CW.ready, b, root, model)
       if not ok then CW.say('block not ready: ' .. tostring(e)) end
@@ -1140,6 +1150,13 @@ function CW.usePlain(why)
   for _, b in ipairs(CW.blocks) do if not b.root then b.asked = nil end end
 end
 
+function CW.ownX(b, root)                             -- the block's +X as the game really placed it
+  pcall(function ()
+    local x = root:getTransformationRaw().row1
+    if math.abs(x.x) + math.abs(x.z) > 0.5 then b.sx, b.sz = x.x, x.z end
+  end)
+end
+
 function CW.ready(b, root, model)
   local file = CW.files[b.v]
   b.model, b.idle, b.lookFile = model, file .. '_idle.ksanim', file .. '_look.ksanim'
@@ -1148,10 +1165,7 @@ function CW.ready(b, root, model)
   b.hair, b.flash = root:findNodes('CROWD_HAIR'), root:findNodes('CROWD_FLASH')
   b.flashMesh, b.screenMesh = root:findMeshes('material:CROWD_FLASH'), root:findMeshes('material:CROWD_SCREEN')
   b.shown, b.night = nil, nil
-  pcall(function ()                                  -- the block's +X as the game really placed it
-    local x = root:getTransformationRaw().row1
-    if math.abs(x.x) + math.abs(x.z) > 0.5 then b.sx, b.sz = x.x, x.z end
-  end)
+  CW.ownX(b, root)
   pcall(function () root:excludeFromCubemap(true) end)
   for _, i in ipairs(b.gone) do                      -- the people this copy leaves out
     root:findNodes(b.v .. i .. '_P'):setVisible(false)
@@ -1164,6 +1178,7 @@ function CW.ready(b, root, model)
   model:setAnimation(b.react[2], 0, true)
   model:setAnimation(b.idle, b.phase, true)
   b.root = root
+  if b.own then CW.settle(b) end
   CW.count, CW.shown = (CW.count or 0) + 1, CW.shown + b.left
   local text = string.format('%d of %d people', CW.shown, CW.people)
   if CW.count == 1 or CW.count == #CW.blocks then CW.say(text .. string.format(', height %.2f, starter %.2f', b.pos.y, SC.sty)) end
@@ -1196,8 +1211,8 @@ float4 main(PS_IN pin){
 }
 ]]
 function PHOTO.start()
-  if CFG.CROWD_PHOTO_S <= 0 or CFG.CROWD == 0 or not SC.ok or not render.onSceneReady or (ac.getPatchVersionCode and ac.getPatchVersionCode() or 0) < 3300 then return end
-  for side = -1, 1, 2 do
+  if CFG.CROWD_PHOTO_S <= 0 or #CW.blocks == 0 or not SC.ok or not render.onSceneReady or (ac.getPatchVersionCode and ac.getPatchVersionCode() or 0) < 3300 then return end
+  for side = CFG.CROWD == 0 and 2 or -1, 1, 2 do
     for _, p in ipairs({ { -9, 3 }, { 1, 2 }, { 11, 0 } }) do        -- metres along the road: the camera, what it looks at
       local near = CW.area(CW.AREA[side], p[1])
       local off = side * (near + CFG.CROWD_SHIFT_M - 0.45)           -- an arm's length in front of the first row
@@ -1220,6 +1235,22 @@ function PHOTO.start()
     if not ok then PHOTO.stop(tostring(err)) end
   end)
   PHOTO.status = 'on'
+  PHOTO.own()
+end
+
+-- one more spot in the middle of every STATIC path
+function PHOTO.own()
+  for i = #PHOTO.spots, 1, -1 do if PHOTO.spots[i].own then table.remove(PHOTO.spots, i) end end
+  for _, path in ipairs(CW.paths or {}) do
+    local q = path.spots and path.spots[math.floor(#path.spots / 2) + 1]
+    if q then
+      local s = path.spot or { own = true }
+      path.spot = s
+      s.y, s.nx, s.nz = q.y, q.nx, q.nz
+      s.pos, s.look = vec3(q.x + q.nx * 0.45, q.y + 1.68, q.z + q.nz * 0.45), vec3(q.nx, -0.09, q.nz)
+      PHOTO.spots[#PHOTO.spots + 1] = s
+    end
+  end
 end
 
 function PHOTO.stop(why)
@@ -1234,6 +1265,7 @@ function PHOTO.sees(s, c)
   local dx, dy, dz = p.x - s.pos.x, p.y + 0.55 - s.pos.y, p.z - s.pos.z
   local d = math.sqrt(dx * dx + dz * dz)
   if d > PHOTO.REACH or d < 0.8 or math.abs(dy) > 6 then return end
+  if s.own then if dx * s.nx + dz * s.nz > 0.25 * d then return d, vec3(dx / d, dy / d, dz / d) end return end
   local along = (p.x - SC.cx) * SC.fx + (p.z - SC.cz) * SC.fz
   local off = ((p.x - SC.cx) * SC.sx + (p.z - SC.cz) * SC.sz) * s.side
   local from = s.off * s.side                        -- both counted from the middle of the road towards this crowd
@@ -1285,10 +1317,11 @@ end
 
 function PHOTO.near(b)
   if b.fin then return end
+  if b.own then return b.own.spot end
   local best, bestD
   for _, s in ipairs(PHOTO.spots) do
-    local d = math.abs(s.along - b.along)
-    if s.side == b.side and (not best or d < bestD) then best, bestD = s, d end
+    local d = s.own and 1e9 or math.abs(s.along - b.along)
+    if not s.own and s.side == b.side and (not best or d < bestD) then best, bestD = s, d end
   end
   return best
 end
@@ -1298,9 +1331,18 @@ function PHOTO.update(dt)
   PHOTO.at = PHOTO.at + dt
   if PHOTO.want or PHOTO.at < PHOTO.next or CW.count ~= #CW.blocks then return end
   local cam = ac.getSim().cameraPosition
-  if (cam.x - SC.cx) ^ 2 + (cam.z - SC.cz) ^ 2 > 70 * 70 then return end   -- nobody near enough to see them
-  PHOTO.next = PHOTO.at + CFG.CROWD_PHOTO_S / #PHOTO.spots
-  PHOTO.turn = (PHOTO.turn or 0) % #PHOTO.spots + 1
+  local near, turn = 0, nil                           -- only spots somebody is near enough to see
+  for k = 1, #PHOTO.spots do
+    local i = ((PHOTO.turn or 0) + k - 1) % #PHOTO.spots + 1
+    local s = PHOTO.spots[i]
+    local x, z = SC.cx, SC.cz
+    if s.own then x, z = s.pos.x, s.pos.z end
+    if (cam.x - x) ^ 2 + (cam.z - z) ^ 2 < 70 * 70 then near, turn = near + 1, turn or i end
+  end
+  if not turn then return end
+  PHOTO.next, PHOTO.turn = PHOTO.at + CFG.CROWD_PHOTO_S / near, turn
+  local s = PHOTO.spots[turn]
+  if s.own then s.pos.y = (U.ground(s.pos.x, s.y, s.pos.z) or s.y) + 1.68 end
   PHOTO.want = PHOTO.spots[PHOTO.turn]
 end
 
@@ -1336,6 +1378,28 @@ function CW.target(fin)
   end
   CW.watched[fin and 2 or 1] = who
   if best > 0.06 then return bx, bz end
+end
+
+-- people on a STATIC path: every group for itself follows the car most worth looking at, in front of it and near
+function CW.eyes(b, cars)
+  if CW.t >= (b.eyesAt or 0) then
+    b.eyesAt = CW.t + 0.3 + b.late * 0.2
+    local best, who = 0.05, nil
+    for _, c in ipairs(cars) do
+      local dx, dz = c.position.x - b.pos.x, c.position.z - b.pos.z
+      local d = math.sqrt(dx * dx + dz * dz)
+      local v = c.speedKmh or 0
+      local far = v > 5 and 120 or 25                 -- a parked car only interests those next to it
+      if d < far and math.abs(c.position.y - b.pos.y) < 12 and dx * b.lx + dz * b.lz > -0.1 * d then
+        local score = (1 - d / far) * (0.25 + math.min(v, 120) / 40)
+        if c.sessionID == b.sid then score = score * 1.35 end
+        if score > best then best, who = score, c.sessionID end
+      end
+    end
+    b.sid = who
+  end
+  if not b.sid then return end
+  for _, c in ipairs(cars) do if c.sessionID == b.sid then return c.position.x, c.position.z end end
 end
 
 function CW.setNight(b, night)
@@ -1431,6 +1495,7 @@ function CW.update(dt)
   local sx, sz = CW.target(false)
   local fx, fz = CW.target(true)
   local cam = sim.cameraPosition
+  local cars = CW.owned and U.humans()
 
   -- GO: the cheer starts at the line and runs down the crowd. It is planned as soon as the starter begins.
   local now = U.now()
@@ -1438,7 +1503,7 @@ function CW.update(dt)
     CW.goSeen = R.go
     if now < R.go + 1500 then
       for _, b in ipairs(CW.blocks) do
-        if not b.fin then b.cheerAt = CW.t + math.max(0, R.go - now) / 1000 + 0.1 + b.late * 0.5 + math.abs(b.along) * 0.012 end
+        if not b.fin and not b.own then b.cheerAt = CW.t + math.max(0, R.go - now) / 1000 + 0.1 + b.late * 0.5 + math.abs(b.along) * 0.012 end
       end
     end
   elseif R.state ~= 'RACE' and CW.goSeen ~= 0 and now < CW.goSeen then       -- called off
@@ -1468,6 +1533,7 @@ function CW.update(dt)
   for i, b in ipairs(CW.blocks) do
     if b.root then
       local tx, tz = b.fin and fx or not b.fin and sx or nil, b.fin and fz or not b.fin and sz or nil
+      if b.own then tx, tz = CW.eyes(b, cars) end
       local dx, dz = cam.x - b.pos.x, cam.z - b.pos.z
       local d2 = dx * dx + dz * dz
       local near = b.row == 1 and 14 or b.row == 2 and 9 or 7      -- the rows behind are half hidden: simpler models
@@ -1481,13 +1547,14 @@ function CW.update(dt)
         for k = 1, 3 do b.lod[k]:setVisible(k == lod) end
         b.hair:setVisible(lod < 3)
       end
-      b.lightHere = b.row == 1 and i % 2 == 1
+      b.lightHere = b.row == 1 and i % (b.own and 3 or 2) == 1
       CW.setNight(b, night)
 
       -- a fast car coming up to this block also gets a cheer
       if tx and not b.cheerAt and not b.cheer and CW.t - b.lastCheer > 14 then
         local ax, az = tx - b.pos.x, tz - b.pos.z
-        local seen = CW.watched[b.fin and 2 or 1]
+        local seen
+        if b.own then seen = b.sid else seen = CW.watched[b.fin and 2 or 1] end
         local c = seen and U.carBySid(seen)
         if ax * ax + az * az < 70 * 70 and c and (c.speedKmh or 0) > 90 then b.cheerAt = CW.t + 1.5 + b.late * 0.5 end
       end
@@ -2085,13 +2152,156 @@ function WK.at(path, s)
   return p.x + (q.x - p.x) * f, p.y + (q.y - p.y) * f, p.z + (q.z - p.z) * f
 end
 
+-- ---- standing people: the crowd's blocks (2.7 m wide, 12 people) along the line, some of the 12 left out
+WK.BLOCK, WK.STAND_MAX, WK.PER_BLOCK = 2.7, 60, 6.5    -- m; blocks on all paths together; people per block when automatic
+
+-- where the race line is, seen from here
+function WK.toRace(x, z)
+  local s = SC.station(x, z)
+  local tx, tz = SC.at(U.clamp(s, 0, CFG.STAGE_AHEAD_M + CFG.RACE_DISTANCE_M), 0)
+  local dx, dz = tx - x, tz - z
+  local l = math.sqrt(dx * dx + dz * dz)
+  if l < 0.5 then return SC.sx, SC.sz end
+  return dx / l, dz / l
+end
+
+function WK.side(path)                                -- they look towards the race line, until TURN ROUND is clicked
+  path.static = 1
+  if #path.pts < 2 then return end
+  local n = 0
+  for i = 2, #path.pts do
+    local p, q = path.pts[i - 1], path.pts[i]
+    local rx, rz = WK.toRace((p.x + q.x) / 2, (p.z + q.z) / 2)
+    n = n + (q.z - p.z) * rx - (q.x - p.x) * rz
+  end
+  if n < 0 then path.static = -1 end
+end
+
+function WK.spots(path, most)                         -- the middle of each block's front row, and which way it looks
+  local P, out = path.pts, {}
+  local L, total = nil, 0
+  if #P >= 2 then L, total = WK.even(P, false, 2) end
+  path.len = total or 0
+  if not L then
+    if #P == 0 or most < 1 then return out end
+    local nx, nz = WK.toRace(P[1].x, P[1].z)
+    return { { x = P[1].x, y = P[1].y, z = P[1].z, nx = nx * path.static, nz = nz * path.static } }
+  end
+  local n = math.min(math.max(1, math.floor(total / WK.BLOCK + 0.3)), most)
+  for i = 1, n do
+    local at = (i - 0.5) / n * (#L - 1) + 1
+    local k = math.floor(at + 0.5)
+    local p, q, m = L[math.max(1, k - 3)], L[math.min(#L, k + 3)], L[k]
+    local dx, dz = q.x - p.x, q.z - p.z
+    local l = math.max(math.sqrt(dx * dx + dz * dz), 1e-6)
+    local s = { x = m.x, y = m.y, z = m.z, nx = dz / l * path.static, nz = -dx / l * path.static }
+    local free = true                                 -- on the inside of a corner two blocks would stand in each other
+    for _, o in ipairs(out) do
+      local ax, az = o.x - o.nx * 0.95 - s.x + s.nx * 0.95, o.z - o.nz * 0.95 - s.z + s.nz * 0.95
+      if ax * ax + az * az < math.min(2.5, total / n * 0.9) ^ 2 then free = false break end
+    end
+    if free then out[#out + 1] = s end
+  end
+  return out
+end
+
+-- puts a loaded block where it belongs now, everybody with the feet on the ground, and shows who belongs to it
+function CW.settle(b)
+  b.pos.y = U.ground(b.pos.x, b.y, b.pos.z) or b.y
+  b.root:setPosition(b.pos)
+  b.root:setOrientation(vec3(b.lx, 0, b.lz), vec3(0, 1, 0))
+  CW.ownX(b, b.root)
+  b.per, b.shown, b.night, b.photo = nil, nil, nil, nil
+  if b.light then pcall(function () b.light:dispose() end) b.light = nil end
+  local off = {}
+  for _, i in ipairs(b.gone) do off[i] = true end
+  b.feet = b.feet or {}
+  for i = 0, 11 do
+    local node = b.root:findNodes(b.v .. i .. '_P')
+    node:setVisible(not off[i])
+    b.root:findNodes(b.v .. i .. '_M'):setVisible(not off[i])
+    if not off[i] then
+      local o = node:getTransformationRaw().row4
+      b.feet[i] = b.feet[i] or o.y
+      local y = U.ground(b.pos.x + o.x * b.sx + o.z * b.lx, b.pos.y, b.pos.z + o.x * b.sz + o.z * b.lz)
+      o.y = b.feet[i] + (y and U.clamp(y - b.pos.y, -1.2, 1.2) or 0)
+    end
+  end
+end
+
+function WK.stand()
+  for k = #PED.list, 1, -1 do local a = PED.list[k] if a.b and a.b.own then PED.sleep(a) end end
+  local old = {}                                      -- blocks that are there already are used again, nothing is loaded twice
+  for k = #CW.blocks, 1, -1 do
+    local b = CW.blocks[k]
+    if b.own then
+      table.remove(CW.blocks, k)
+      CW.people = CW.people - b.left
+      if b.root then CW.count, CW.shown = CW.count - 1, CW.shown - b.left end
+      old[b.v] = old[b.v] or {}
+      table.insert(old[b.v], 1, b)
+    end
+  end
+  local left, standing = WK.STAND_MAX, 0
+  CW.people, CW.shown, CW.count, CW.owned, CW.paths = CW.people or 0, CW.shown or 0, CW.count or 0, nil, WK.paths
+  local start, n = #CW.blocks, 0
+  for index, path in ipairs(WK.paths) do
+    path.spots, path.n = nil, nil
+    if path.static ~= 0 and SC.ok then
+      path.spots = WK.spots(path, left)
+      left = left - #path.spots
+      local seed = 1234 + index * 7919
+      local function rnd() seed = (seed * 16807) % 2147483647 return seed / 2147483647 end      -- the same for everyone
+      for _ = 1, 5 do rnd() end
+      local who = {}                                  -- the front row fills first, the back row last
+      for k = 1, #path.spots do for i = 0, 11 do who[#who + 1] = { k, i, rnd() + (i < 4 and 0 or i < 8 and 0.6 or 1.0) } end end
+      table.sort(who, function (p, q) return p[3] < q[3] end)
+      path.n = math.min(#who, path.people > 0 and path.people or math.floor(#path.spots * WK.PER_BLOCK * CFG.CROWD_AMOUNT + 0.5))
+      local here = {}
+      for k = 1, path.n do local w = who[k] here[w[1]] = here[w[1]] or {} here[w[1]][w[2]] = true end
+      standing = standing + path.n
+      for k, q in ipairs(path.spots) do
+        local v, turn, back = CW.NAMES[(n + index) % 6 + 1], (rnd() - 0.5) * 0.16, 0.95 + (rnd() - 0.5) * 0.3
+        local phase, rate, lazy, late, drift = rnd(), 0.92 + rnd() * 0.16, 2.2 + rnd() * 2.2, rnd(), rnd() * 6.28
+        if here[k] then
+          n = n + 1
+          local gone, some = {}, 0
+          for i = 0, 11 do if here[k][i] then some = some + 1 else gone[#gone + 1] = i end end
+          local b = old[v] and table.remove(old[v], 1) or { v = v, row = 1, along = 0, at = 0, a = 0, off = 0, side = 1, turn = 0, pos = vec3(), phase = phase, look = 0.5, lastCheer = -1e9 }
+          b.own, b.gone, b.left, b.rate, b.lazy, b.late, b.drift, b.sid, b.eyesAt = path, gone, some, rate, lazy, late, drift, nil, nil
+          b.cheer, b.cheerAt, b.goal = nil, nil, nil
+          local lx, lz = q.nx * math.cos(turn) + q.nz * math.sin(turn), q.nz * math.cos(turn) - q.nx * math.sin(turn)
+          b.lx, b.lz, b.sx, b.sz, b.y = lx, lz, lz, -lx, q.y
+          b.pos:set(q.x - q.nx * back, q.y, q.z - q.nz * back)
+          CW.blocks[start + n] = b
+          CW.people = CW.people + some
+          if b.root then
+            CW.settle(b)
+            CW.count, CW.shown = CW.count + 1, CW.shown + some
+          end
+        end
+      end
+    end
+  end
+  for _, L in pairs(old) do for _, b in ipairs(L) do   -- not needed any more
+    b.dead = true
+    if b.light then pcall(function () b.light:dispose() end) end
+    if b.root then b.root:dispose() b.root = nil end
+  end end
+  if n > 0 then CW.owned = n CW.fetch() end
+  CW.slowFrom = CW.t
+  if PHOTO.shot then PHOTO.own() end
+  return standing
+end
+
 -- who walks where. Pairs count as two people.
 function WK.assign()
   for k = #PED.list, 1, -1 do if PED.list[k].q then PED.sleep(PED.list[k]) end end
   WK.list = {}
   local used, k = {}, 0                              -- k: everybody gets a turn before anyone appears twice
+  local walks = 0
   for _, path in ipairs(WK.paths) do
-    WK.route(path)
+    if path.static == 0 then WK.route(path) walks = walks + 1 else path.line = nil end
     if path.line then
       -- a stop puts somebody back by up to 6 m, so with 7.5 m between them nobody has to overtake
       local room = math.max(1, math.floor(path.len / 7.5))
@@ -2124,7 +2334,10 @@ function WK.assign()
     end
   end
   local walking = #WK.list > 0
-  WK.status = walking and #WK.list .. ' people on ' .. #WK.paths .. ' paths' or 'no paths'
+  local ok, standing = pcall(WK.stand)
+  if not ok then ac.log('MkElite standing people: ' .. tostring(standing)) standing = 0 end
+  WK.status = walking and #WK.list .. ' people on ' .. walks .. ' paths' or standing > 0 and 'nobody walking' or 'no paths'
+  if standing > 0 then WK.status = WK.status .. ', ' .. standing .. ' standing' end
   if walking and not WK.asked then
     WK.asked = true
     web.loadRemoteAssets(CFG.CROWD_URL .. 'walkers_v2.zip', function (err, folder)
@@ -2256,13 +2469,16 @@ function WK.update(dt)
 end
 
 -- ---- defining paths in the game (test mode, F7 panel)
+function WK.line(path) return WK.text(path) .. '#' .. path.people .. (path.static ~= 0 and '#' .. path.static or '') end
+
 function WK.fromIni()
   local out, key = {}, {}
   for i = 1, 8 do
     local pts = WK.parse(CFG['PATH_' .. i])
     if #pts > 0 then
-      out[#out + 1] = { pts = pts, people = math.floor(tonumber(CFG['PATH_' .. i .. '_PEOPLE']) or 0) }
-      key[#key + 1] = WK.text(out[#out]) .. '#' .. out[#out].people
+      local static = tonumber(CFG['PATH_' .. i .. '_STATIC']) or 0
+      out[#out + 1] = { pts = pts, people = math.floor(tonumber(CFG['PATH_' .. i .. '_PEOPLE']) or 0), static = static > 0 and 1 or static < 0 and -1 or 0 }
+      key[#key + 1] = WK.line(out[#out])
     end
   end
   return out, table.concat(key, ';')
@@ -2276,8 +2492,8 @@ function WK.start()
       if WK.store.draft ~= '' and WK.store.base == WK.iniKey then
         local list = {}
         for part in (WK.store.draft .. ';'):gmatch('([^;]*);') do
-          local text, people = part:match('^(.*)#(%d+)$')
-          if text and #list < 8 then list[#list + 1] = { pts = WK.parse(text), people = tonumber(people) } end
+          local text, people, static = part:match('^([^#]*)#(%d+)#?(%-?%d*)$')
+          if text and #list < 8 then list[#list + 1] = { pts = WK.parse(text), people = tonumber(people), static = tonumber(static) or 0 } end
         end
         if #list > 0 then WK.paths = list end
       end
@@ -2289,7 +2505,7 @@ end
 function WK.changed()
   if #WK.paths == 0 then WK.cur = 1 else WK.cur = U.clamp(WK.cur, 1, #WK.paths) end
   local out = {}
-  for i, path in ipairs(WK.paths) do out[i] = WK.text(path) .. '#' .. path.people end
+  for i, path in ipairs(WK.paths) do out[i] = WK.line(path) end
   if WK.store then WK.store.base, WK.store.draft = WK.iniKey, table.concat(out, ';') end
   WK.assign()
 end
@@ -2297,21 +2513,26 @@ end
 function WK.iniText()
   local out, n = {}, 0
   for _, path in ipairs(WK.paths) do
-    if #path.pts >= 2 then
+    if #path.pts >= (path.static ~= 0 and 1 or 2) then
       n = n + 1
       out[#out + 1] = string.format("STREETRACE_PATH_%d = '%s'", n, WK.text(path))
       out[#out + 1] = string.format('STREETRACE_PATH_%d_PEOPLE = %d', n, path.people)
+      if path.static ~= 0 then out[#out + 1] = string.format('STREETRACE_PATH_%d_STATIC = %d', n, path.static) end
     end
   end
   return table.concat(out, '\n'), n
 end
 
 function WK.addPoint(x, y, z)
-  if #WK.paths == 0 then WK.paths[1], WK.cur = { pts = {}, people = 0 }, 1 end
+  if #WK.paths == 0 then WK.paths[1], WK.cur = { pts = {}, people = 0, static = 0 }, 1 end
   local pts = WK.paths[WK.cur].pts
   if #pts >= 40 then WK.say = '40 points is the most for one path' return end
   pts[#pts + 1] = { x = x, y = y, z = z }
-  WK.say = #pts == 1 and 'First point set. Click the next one.' or #pts .. ' points. Click near the first point to close a circle.'
+  local path = WK.paths[WK.cur]
+  if path.static ~= 0 then
+    if #pts == 2 then WK.side(path) end
+    WK.say = #pts == 1 and 'A group stands here. Click more points for a line.' or #pts .. ' points. They look where the arrows point.'
+  else WK.say = #pts == 1 and 'First point set. Click the next one.' or #pts .. ' points. Click near the first point to close a circle.' end
   WK.changed()
 end
 
@@ -2334,7 +2555,7 @@ function WK.drawPanel()
   local m = ui.mousePos()
   if not WK.edit then
     D.panel(x, y, x + w, y + 86)
-    D.text('Walking people: ' .. WK.status, 15, vec2(x + 12, y + 10), rgbm(1, 1, 1, 1))
+    D.text('People: ' .. WK.status, 15, vec2(x + 12, y + 10), rgbm(1, 1, 1, 1))
     if D.button(x + 12, y + 38, x + 180, y + 74, 'EDIT PATHS', green) then WK.edit, WK.say = true, 'Click points on the road.' end
     return
   end
@@ -2342,25 +2563,37 @@ function WK.drawPanel()
   D.panel(x, y, x + w, y + h)
   local path = WK.paths[WK.cur]
   D.text(string.format('PATH %d of %d', #WK.paths > 0 and WK.cur or 0, #WK.paths), 20, vec2(x + 12, y + 8), rgbm(1, 0.55, 0, 1))
-  D.text(path and string.format('%d points, %.0f m, people: %s', #path.pts, path.len or 0, path.people > 0 and path.people or 'automatic') or 'Click the road to begin', 15, vec2(x + 12, y + 36), rgbm(1, 1, 1, 1))
+  local static = path and path.static ~= 0
+  D.text(path and string.format('%s, %d points, %.0f m, people: %s', static and 'STATIC' or 'Walking', #path.pts, path.len or 0,
+    path.people > 0 and path.people or static and path.n and 'automatic (' .. path.n .. ')' or 'automatic') or 'Click the road to begin', 15, vec2(x + 12, y + 36), rgbm(1, 1, 1, 1))
   local function b(col, row, label, color) local bx, by = x + 12 + col * 120, y + 64 + row * 42 return D.button(bx, by, bx + 112, by + 36, label, color or grey) end
   if b(0, 0, 'NEW PATH', green) then
-    if #WK.paths < 8 then WK.paths[#WK.paths + 1] = { pts = {}, people = 0 } WK.cur = #WK.paths WK.say = 'New path: click its first point.' WK.changed()
+    if #WK.paths < 8 then WK.paths[#WK.paths + 1] = { pts = {}, people = 0, static = static and 1 or 0 } WK.cur = #WK.paths WK.say = 'New path: click its first point.' WK.changed()
     else WK.say = '8 paths is the most' end
   elseif b(1, 0, '< PATH') and #WK.paths > 0 then WK.cur = (WK.cur - 2) % #WK.paths + 1
   elseif b(2, 0, 'PATH >') and #WK.paths > 0 then WK.cur = WK.cur % #WK.paths + 1
   elseif b(0, 1, 'UNDO POINT') and path then path.pts[#path.pts] = nil WK.changed()
-  elseif b(1, 1, 'PEOPLE -') and path then path.people = math.max(0, (path.people > 0 and path.people or 1) - 1) WK.changed()
-  elseif b(2, 1, 'PEOPLE +') and path then path.people = math.min(30, path.people + 1) WK.changed()
+  elseif b(1, 1, 'PEOPLE -') and path then
+    path.people = static and math.max(0, (path.people > 0 and path.people or path.n or 0) - 2) or math.max(0, (path.people > 0 and path.people or 1) - 1) WK.changed()
+  elseif b(2, 1, 'PEOPLE +') and path then
+    path.people = static and math.min(300, (path.people > 0 and path.people or path.n or 0) + 2) or math.min(30, path.people + 1) WK.changed()
   elseif b(0, 2, 'DELETE PATH', red) and path then table.remove(WK.paths, WK.cur) WK.say = 'Path deleted' WK.changed()
   elseif b(1, 2, 'AT MY CAR') then
     local c = ac.getCar(0)
     if c then WK.addPoint(c.position.x, U.ground(c.position.x, c.position.y, c.position.z) or c.position.y, c.position.z) end
   elseif b(2, 2, 'DONE') then WK.edit = false
-  elseif D.button(x + 12, y + 192, x + 364, y + 230, 'COPY FOR INI', green) then
+  elseif b(0, 3, static and 'STATIC: ON' or 'STATIC: OFF', static and rgbm(0.75, 0.4, 0, 0.9) or grey) then
+    if not path then WK.paths[1], WK.cur = { pts = {}, people = 0, static = 0 }, 1 path = WK.paths[1] end
+    path.people = 0
+    if static then path.static, WK.say = 0, 'They walk along this path now'
+    else WK.side(path) WK.say = SC.ok and 'They stand here now and watch the cars' or 'Static people need the race spot (CENTER) set' end
+    WK.changed()
+  elseif b(1, 3, 'TURN ROUND', not static and rgbm(0.2, 0.2, 0.2, 0.6) or nil) then
+    if static then path.static, WK.say = -path.static, 'Turned round' WK.changed() else WK.say = 'Only for static people' end
+  elseif b(2, 3, 'COPY FOR INI', green) then
     local text, n = WK.iniText()
     ac.setClipboardText(text)
-    WK.say = n > 0 and n .. ' path(s) copied. Paste into csp_extra_options.ini.' or 'Nothing to copy: a path needs 2 points'
+    WK.say = n > 0 and n .. ' path(s) copied. Paste into csp_extra_options.ini.' or 'Nothing to copy: a path needs 2 points (static: 1)'
   elseif ui.mouseClicked(ui.MouseButton.Left) and not (m.x >= x and m.x <= x + w and m.y >= y and m.y <= y + h) and not (m.x <= 660 and m.y >= 120 and m.y <= 480)
     and not (m.x >= 680 and m.x <= 1060 and m.y >= 400 and m.y <= 686) and not SETUP.drag then
     local px, py, pz = WK.pick()
@@ -2379,6 +2612,12 @@ function WK.drawPaths()
       LINE.draw(vec3(q.x, q.y + 0.05, q.z - 0.25), vec3(q.x, q.y + 0.05, q.z + 0.25), col)
       local n = path.pts[k + 1]
       if n then LINE.draw(vec3(q.x, q.y + 0.08, q.z), vec3(n.x, n.y + 0.08, n.z), col) end
+    end
+    for _, q in ipairs(path.spots or {}) do            -- where the standing ones look
+      local x, y, z = q.x + q.nx * 1.4, q.y + 0.08, q.z + q.nz * 1.4
+      LINE.draw(vec3(q.x, y, q.z), vec3(x, y, z), col)
+      LINE.draw(vec3(x, y, z), vec3(x - q.nx * 0.35 + q.nz * 0.25, y, z - q.nz * 0.35 - q.nx * 0.25), col)
+      LINE.draw(vec3(x, y, z), vec3(x - q.nx * 0.35 - q.nz * 0.25, y, z - q.nz * 0.35 + q.nx * 0.25), col)
     end
   end
 end
@@ -3679,13 +3918,13 @@ end
 -- Who runs where is worked out beforehand, a little in every frame: three different versions, the same on every PC.
 RUSH.VERSIONS = 3
 function RUSH.prepare()
-  local key = CW.blocks[1] and CW.blocks[1].root and string.format('%s %.2f %.2f %.4f %d', tostring(CW.blocks), SC.cx, SC.cz, SC.fx, #CW.blocks)
+  local key = CW.blocks[1] and CW.blocks[1].root and string.format('%s %.2f %.2f %.4f %d', tostring(CW.blocks), SC.cx, SC.cz, SC.fx, #CW.blocks - (CW.owned or 0))
   if not key then return end
   if RUSH.key ~= key then RUSH.key, RUSH.plans, RUSH.planner, RUSH.keyAt, RUSH.complete = key, {}, nil, PED.t, false end
   if not RUSH.complete then                          -- everybody near the start has to be there first, or the versions differ
     local waiting = PED.t < RUSH.keyAt + 1
     for _, b in ipairs(CW.blocks) do
-      if not b.fin and b.row <= 3 and not b.model then waiting = true break end
+      if not b.fin and not b.own and b.row <= 3 and not b.model then waiting = true break end
     end
     if waiting and PED.t < RUSH.keyAt + 90 then return end
     RUSH.complete = true
@@ -3852,7 +4091,7 @@ function RUSH.plan(seed)
   local function dice(id, k) return ((id * 0.61803 + seed * 0.7548 + k * 0.5698) * 7.13) % 1 end
   local all, near = {}, {}
   for k, b in ipairs(CW.blocks) do
-    if b.root and not b.fin and b.row <= 3 then
+    if b.root and not b.fin and not b.own and b.row <= 3 then
       for i = 0, 11 do
         local h = PED.person(b, i)
         local ahead, side = RUSH.place(h.x, h.z)
@@ -4236,7 +4475,7 @@ local function stagingText()
   local lane, along, side = 1, a1, s1
   if math.abs(s2) < math.abs(s1) then lane, along, side = 2, a2, s2 end
   if facing <= 0.8 then return 'Face the race direction to stage', C_AMBER end
-  if math.abs(side) > CFG.BOX_WIDTH_M * 0.5 then return 'Line up in one of the two lane boxes to stage', C_AMBER end
+  if math.abs(side) > CFG.BOX_WIDTH_M * 0.5 then return 'Line up in one of the two lanes to stage', C_AMBER end
   for _, c in ipairs(U.humans()) do                  -- someone ahead of us in this lane, up to the line
     local ca, cs = inLane(c, lane)
     if c.sessionID ~= U.mySid() and math.abs(cs) < 1.8 and ca > along + 2 and ca < 4 then
@@ -4353,27 +4592,6 @@ function SETUP.update()                              -- the finish crowd follows
 end
 
 -- the two lane boxes on the road, green when a car is staged in them
-local function drawBoxes()
-  local car = ac.getCar(0)
-  if not car then return end
-  local dx, dz = car.position.x - SC.cx, car.position.z - SC.cz
-  if ME.racing or dx * dx + dz * dz > 100 * 100 then return end
-  local hl, hw = CFG.BOX_LENGTH_M * 0.5, CFG.BOX_WIDTH_M * 0.5
-  for lane, L in ipairs(SC.lane) do
-    local full = false
-    for _, c in ipairs(U.humans()) do
-      if c.sessionID == U.mySid() then
-        if (c.speedKmh or 0) < 3 and inBox(c, lane, 0) then full = true end
-      elseif otherStaged(c, lane) then full = true end
-    end
-    local col = full and C_GREEN or C_AMBER
-    L.gy = L.gy or (U.ground(L.x, SC.cy, L.z) or SC.cy) + 0.04
-    local function P(f, w) return vec3(L.x + SC.fx * f + SC.sx * w, L.gy, L.z + SC.fz * f + SC.sz * w) end
-    LINE.draw(P(-hl, -hw), P(hl, -hw), col) LINE.draw(P(hl, -hw), P(hl, hw), col)
-    LINE.draw(P(hl, hw), P(-hl, hw), col) LINE.draw(P(-hl, hw), P(-hl, -hw), col)
-  end
-end
-
 local function drawSetupPanel()
   local car = ac.getCar(0)
   if not car then return end
@@ -4389,7 +4607,7 @@ local function drawSetupPanel()
     'Race spot: ' .. (SC.ok and string.format('%.1f, %.1f, %.1f  heading %.1f', SC.cx, SC.cy, SC.cz, CFG.HEADING) or 'NOT SET'),
     'Starter: ' .. ST.status,
     'Crowd: ' .. CW.status,
-    'Walking people: ' .. WK.status,
+    'People on paths: ' .. WK.status,
     'Smoke: ' .. SMK.state .. '   phone photos: ' .. PHOTO.status .. '   cash: ' .. (CASH.url and (CASH.status == '' and 'on' or CASH.status) or 'off'),
     CFG.TEST_MODE ~= 0 and 'TEST MODE: F8 = solo race' or 'Test mode off',
     'Y = send a race request (or accept one)',
@@ -4672,7 +4890,6 @@ end
 function script.draw3D()
   guard('smoke picture', SMK.render)
   if SC.ok and not ST.node then guard('stick figure', drawStickFigure) end
-  if SC.ok then guard('boxes', drawBoxes) end
   if SETUP.open then guard('paths', WK.drawPaths) end
   if SETUP.open and SC.ok then guard('setup preview', drawSetupPreview) end
 end
