@@ -57,9 +57,13 @@
     STREETRACE_CROWD_SCREEN  = 1      ; how bright the phone screens glow
   RACE RULES: going to the pits cancels the race (after GO the stake still goes to the other driver). Whoever doesn't get
   closer to the finish for STREETRACE_STALL_S = 2 seconds after GO has lost.
+  SOUNDS when a driver wins or loses, a file of the elitehub repository or a full https address:
+    STREETRACE_SOUND_WIN = 'driftsounds/new_pb.wav'
+    STREETRACE_SOUND_LOSE = 'driftsounds/drift_type_fail.wav'
   CASH: every player starts with $400. The challenge window has one slider for the stake (free, $100 to $20,000). Everybody
   who sees the challenge can move it and everybody sees it move. Moving it takes back what the others accepted: they have
-  to accept the new amount. C opens the board: money, wins, best win streak. A race nobody was challenged to is for $400.
+  to accept the new amount. C opens the board: money, wins, best win streak.
+  Both windows can be dragged with the mouse anywhere that isn't a button; they stay where they were put. A race nobody was challenged to is for $400.
   It needs the small service in the streetcash folder of this repo running on the server box:
     STREETRACE_CASH_URL = 'http://YOUR.SERVER.IP:8097'      ; empty = no cash, win streaks of this session only
   TESTING ALONE: with STREETRACE_TEST_MODE = 1 the challenge also comes up (or press Y) when nobody else is there. Accept it,
@@ -84,7 +88,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-25.5'
+local BUILD = '2026-12-25.6'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -124,6 +128,9 @@ local CFG = {
   CROWD_SHIFT_M = 0,         -- moves both sides away from the cars (+) or closer (-)
   CROWD_REACT = 2,           -- 2 = people run from cars and are thrown when hit, 1 = they only run, 0 = neither
   CROWD_RUSH_S = 3,          -- after the launch people run onto the road, film the cars this long and go back (0 = off)
+  SOUND_WIN = 'driftsounds/new_pb.wav',           -- played to the winner: a file in the elitehub repository, or a full https:// address; '' = none
+  SOUND_LOSE = 'driftsounds/drift_type_fail.wav', -- played to the loser
+  SOUND_VOLUME = 1,          -- of these two
   CROWD_SOUNDS = 1,          -- volume of the sounds when people are hit (0 = off); files: folder streetracesfx on GitHub
   CROWD_NIGHT_FROM = 17.5,   -- phone flashlights are on from this hour...
   CROWD_NIGHT_TO = 7,        -- ...to this hour
@@ -601,7 +608,10 @@ local function onMessage(sender, m)
     if R.state ~= 'RACE' or m.offer ~= R.offer then return end
     R.deadStart = m.offer
     if m.flags == 1 then
-      if U.now() >= R.go then CASH.fled = from end
+      if U.now() >= R.go then
+        CASH.fled = from
+        if R.a == U.mySid() or R.b == U.mySid() then SFX.outcome(from ~= U.mySid()) end        -- drove off to the pits: the other one has won
+      end
       cancelRace(U.nameOf(m.a) .. ' went to the pits: race cancelled')
     else cancelRace(U.nameOf(m.a) .. ' left the line: start called off') end
   elseif k == K_RESULT then
@@ -1765,7 +1775,45 @@ function D.frame()
   D.k = U.clamp(size.y / 1080, 0.7, 3)
   D.W, D.H, D.mx, D.my = size.x / D.k, size.y / D.k, m.x / D.k, m.y / D.k
   D.dt = U.clamp(R.clock - (D.last or R.clock), 0, 0.1)
-  D.last, D.a = R.clock, 1
+  D.last, D.a, D.used = R.clock, 1, false
+  if D.move and not ui.mouseDown(ui.MouseButton.Left) then      -- let go: remember the place
+    local at = D.at[D.move.id]
+    if D.store and at then D.store[D.move.id .. 'X'], D.store[D.move.id .. 'Y'] = at.x, at.y end
+    D.move = nil
+  end
+  D.old, D.rects = D.rects or {}, {}
+end
+
+-- Windows players can drag. The place is kept as a share of the screen (-1 = never moved) and always stays inside it.
+D.at = {}
+function D.place(id, x, y, w, h)                      -- where the window is normally -> where it is now
+  if not D.store then D.store = ac.storage({ offerX = -1, offerY = -1, boardX = -1, boardY = -1 }, 'mkelite_srwin_') end
+  local at = D.at[id]
+  if not at and (tonumber(D.store[id .. 'X']) or -1) >= 0 then
+    at = { x = tonumber(D.store[id .. 'X']), y = tonumber(D.store[id .. 'Y']) or 0 }
+    D.at[id] = at
+  end
+  if D.move and D.move.id == id then
+    at = { x = U.clamp(D.mx - D.move.x, 0, math.max(0, D.W - w)) / D.W, y = U.clamp(D.my - D.move.y, 0, math.max(0, D.H - h)) / D.H }
+    D.at[id] = at
+  end
+  if at then x, y = at.x * D.W, at.y * D.H end
+  x, y = U.clamp(x, 0, math.max(0, D.W - w)), U.clamp(y, 0, math.max(0, D.H - h))
+  D.rects[id] = { x, y, x + w, y + h }
+  return x, y
+end
+function D.on(id)                                    -- is the mouse on this window? (as it was drawn last)
+  local r = D.rects and D.rects[id] or D.old and D.old[id]
+  return r and D.over(r[1], r[2], r[3], r[4]) or false
+end
+function D.grab(id)                                  -- after everything in the window: a click nothing else wanted moves it
+  local r = D.rects[id]
+  local on, held = D.on(id), D.move and D.move.id == id
+  local a = D.ease('grip' .. id, held and 1 or on and 0.6 or 0.22)
+  for i = -2, 2 do D.dot((r[1] + r[3]) * 0.5 + i * 9, r[2] + 11, 2, rgbm(1, 1, 1, a)) end
+  if on and not D.used and not D.move and ui.mouseClicked(ui.MouseButton.Left) then
+    D.move, D.used = { id = id, x = D.mx - r[1], y = D.my - r[2] }, true
+  end
 end
 function D.p(x, y) return vec2(x * D.k, y * D.k) end
 function D.c(c, a) return rgbm(c.r, c.g, c.b, (c.mult or 1) * (a or 1) * D.a) end
@@ -1839,7 +1887,9 @@ function D.press(id, x1, y1, x2, y2, label, key, main, off)
     D.box(x + w + 10, y + 1, x + w + 34, y + 25, rgbm(0, 0, 0, main and 0.28 or 0.35), 6)
     D.put(key, 16, x + w + 22, y + 3, C_WHITE, 'num', 0.5)
   end
-  return over and ui.mouseClicked(ui.MouseButton.Left)
+  local hit = over and not D.move and ui.mouseClicked(ui.MouseButton.Left)
+  if hit then D.used = true end
+  return hit
 end
 function D.pill(s, x, y, col)                         -- one line with a light in front
   local w = D.wide(s, 21) + 62
@@ -2139,8 +2189,10 @@ function CASH.drawBoard()
   D.a = math.min(1, to * 1.4)
   local test = CASH.showTest()
   local rows = test and CASH.testRows() or CASH.board and CASH.board.rows or {}
-  local x, y, w, rh = 40 - (1 - to) * 60, 150, 580, 38
+  local w, rh = 580, 38
   local h = 210 + math.max(#rows, 3) * rh
+  local x, y = D.place('board', 40, 150, w, h)
+  x = x - (1 - to) * 60
   D.card(x, y, x + w, y + h, 18)
   D.put('CASH KINGS', 40, x + 26, y + 16, D.PINK, 'title', 0, D.PEACH)
   D.put('STREET RACE  1/4 MILE', 16, x + 28, y + 64, C_DIM)
@@ -2183,6 +2235,7 @@ function CASH.drawBoard()
     CASH.off = not CASH.off
     if CASH.saved then CASH.saved.off = CASH.off end
   end
+  D.grab('board')
   D.a = 1
 end
 
@@ -2218,7 +2271,7 @@ function CASH.drawStake(x1, x2, y)
   D.dot(kx, ty, 11 + 1.5 * h, C_WHITE) D.dot(kx, ty, 5, D.PINK)
   D.put('FREE', 13, t1, ty + 14, C_DIM, 'label', 0.5) D.put('$20,000', 13, t2, ty + 14, C_DIM, 'label', 0.5)
   if not open then CASH.drag = false return end
-  if ui.mouseClicked(ui.MouseButton.Left) and near then CASH.drag = true end
+  if ui.mouseClicked(ui.MouseButton.Left) and near then CASH.drag, D.used = true, true end
   if CASH.drag then
     if ui.mouseDown(ui.MouseButton.Left) then CASH.bid(L[U.clamp(math.floor((D.mx - t1) / (t2 - t1) * (n - 1) + 1.5), 1, n)]) else CASH.drag = false end
   end
@@ -2228,7 +2281,7 @@ function CASH.drawStake(x1, x2, y)
     local b = D.ease('step' .. i, over and 1 or 0)
     D.dot(cx, ty, 18 + b, rgbm(1, 1, 1, 0.1 + 0.12 * b))
     D.box(cx - 7, ty - 1.5, cx + 7, ty + 1.5, C_WHITE, 1) if d > 0 then D.box(cx - 1.5, ty - 7, cx + 1.5, ty + 7, C_WHITE, 1) end
-    if over and ui.mouseClicked(ui.MouseButton.Left) then CASH.bid(L[U.clamp(at + d, 1, n)]) end
+    if over and ui.mouseClicked(ui.MouseButton.Left) then D.used = true CASH.bid(L[U.clamp(at + d, 1, n)]) end
   end
 end
 
@@ -2239,8 +2292,11 @@ local function drawOffer()
   t = 1 - (1 - t) ^ 3                                -- comes in from above, soft landing
   D.a = t
   local w, h = 580, cash and 338 or 206
-  local x1, y = D.W * 0.5 - w * 0.5, 64 - (1 - t) * 50
-  local x2 = x1 + w
+  local mx = D.mx
+  if CASH.open and D.old.board and not CASH.drag and not D.move and D.on('board') then D.mx = -1e4 end     -- the board lies on top
+  local x1, y = D.place('offer', D.W * 0.5 - w * 0.5, 64, w, h)
+  y = y - (1 - t) * 50
+  local x2, mid = x1 + w, x1 + w * 0.5
   D.card(x1, y, x2, y + h, 20)
   local left = math.max(0, (R.expire - now) / 1000)
   local hurry = left < 5 and not R.iAccepted
@@ -2270,10 +2326,11 @@ local function drawOffer()
     D.put("YOU'RE IN", 22, x1 + 40, by + 10, C_GREEN, 'num')
     D.put(left <= 0 and 'Setting up the races...' or opp and 'Starting in ' .. math.ceil(left) .. 's' or 'Waiting for an opponent' .. ('.'):rep(1 + math.floor(R.clock * 2) % 3), 19, x2 - 40, by + 11, C_WHITE, 'label', 1)
   else
-    if D.press('yes', x1 + 20, by, D.W * 0.5 + 60, by + 48, poor and 'NOT ENOUGH CASH' or 'ACCEPT', not poor and 'Y', true, poor) then acceptOffer() end
-    if D.press('no', D.W * 0.5 + 72, by, x2 - 20, by + 48, 'NO THANKS', 'N') then declineOffer() end
+    if D.press('yes', x1 + 20, by, mid + 60, by + 48, poor and 'NOT ENOUGH CASH' or 'ACCEPT', not poor and 'Y', true, poor) then acceptOffer() end
+    if D.press('no', mid + 72, by, x2 - 20, by + 48, 'NO THANKS', 'N') then declineOffer() end
   end
-  D.a = 1
+  D.grab('offer')
+  D.a, D.mx = 1, mx
 end
 
 local function drawTree()
@@ -2945,7 +3002,7 @@ function WK.drawPanel()
     ac.setClipboardText(text)
     WK.say = n > 0 and n .. ' path(s) copied. Paste into csp_extra_options.ini.' or 'Nothing to copy: a path needs 2 points (static: 1)'
   elseif ui.mouseClicked(ui.MouseButton.Left) and not (m.x >= x and m.x <= x + w and m.y >= y and m.y <= y + h) and not (m.x <= 660 and m.y >= 120 and m.y <= 480)
-    and not (m.x >= 680 and m.x <= 1060 and m.y >= 400 and m.y <= 686) and not SETUP.drag then
+    and not (m.x >= 680 and m.x <= 1060 and m.y >= 400 and m.y <= 686) and not SETUP.drag and not D.on('board') and not D.on('offer') then
     local px, py, pz = WK.pick()
     if px then WK.addPoint(px, py, pz) else WK.say = 'No road there' end
   end
@@ -3045,8 +3102,44 @@ function SFX.hit(x, y, z)
   set.wanted = SFX.t + 0.1
 end
 
+-- won or lost: one sound each, only for the driver himself
+function SFX.outcomePlayer(win)
+  local key = win and 'win' or 'lose'
+  if SFX[key] == nil then
+    local path = tostring(win and CFG.SOUND_WIN or CFG.SOUND_LOSE)
+    SFX[key] = false
+    if path ~= '' then
+      local url = path:find('^https?://') and path or 'https://raw.githubusercontent.com/' .. SFX.REPO .. '/' .. SFX.BRANCH .. '/'
+        .. path:gsub('[^%w%-%._~/]', function (c) return string.format('%%%02X', c:byte()) end)
+      local pl = ui.MediaPlayer(url)
+      pl:setAutoPlay(false)
+      pl:setLooping(false)
+      SFX[key] = pl
+    end
+  end
+  return SFX[key]
+end
+function SFX.outcome(win)
+  if CFG.SOUND_VOLUME <= 0 then return end
+  local pl = SFX.outcomePlayer(win)
+  if not pl then return end
+  pl:setVolume(U.clamp(CFG.SOUND_VOLUME, 0, 1))
+  pl:setCurrentTime(0)
+  pl:play()
+end
+function SFX.results()
+  local L, me = R.last, U.mySid()
+  if CFG.SOUND_VOLUME > 0 and SFX.t > 3 then SFX.outcomePlayer(true) SFX.outcomePlayer(false) end      -- fetched beforehand
+  if not L or SFX.heard == L.offer then return end
+  SFX.heard = L.offer
+  if L.a ~= me and L.b ~= me then return end
+  if L.winner then SFX.outcome(L.winner == me)
+  elseif L.a < 0 or L.b < 0 then SFX.outcome(false) end                     -- alone and not finished; two drivers without a winner: nothing
+end
+
 function SFX.update(dt)
   SFX.t = SFX.t + dt
+  SFX.results()
   if CFG.CROWD_SOUNDS <= 0 or CFG.CROWD_REACT < 2 then return end
   for _, set in pairs(SFX.sets) do
     if SFX.t >= (set.lookAt or 0) then
@@ -4973,7 +5066,13 @@ local function drawStaging()
   local text, col = stagingText()
   if R.notice and R.clock < R.noticeUntil then text, col = R.notice, R.noticeGood and C_GREEN or C_RED end
   if not text then return end
-  local y = (R.state == 'OPEN' and not R.dismissed and (CASH.on() and 420 or 288)) or (R.last and R.clock < R.last.untilClock and 352) or (R.state == 'RACE' and 122) or 64
+  local r = D.rects.offer
+  if r then                                          -- goes with the challenge window, above it if there is no room below
+    local w = D.wide(text, 21) + 62
+    D.pill(text, U.clamp((r[1] + r[3]) * 0.5, w * 0.5, D.W - w * 0.5), r[4] + 62 <= D.H and r[4] + 18 or math.max(0, r[2] - 62), col)
+    return
+  end
+  local y = (R.last and R.clock < R.last.untilClock and 352) or (R.state == 'RACE' and 122) or 64
   D.pill(text, D.W * 0.5, y, col)
 end
 
@@ -5398,4 +5497,4 @@ function script.drawUI()
 end
 
 -- for the offline test harness only
-STREETRACE_TEST = { R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ, STG = STG, OUT = OUT, CW = CW, WK = WK, PED = PED, SFX = SFX, RUSH = RUSH, SMK = SMK, SETUP = SETUP, PHOTO = PHOTO, CASH = CASH }
+STREETRACE_TEST = { D = D, R = R, ME = ME, ST = ST, SC = SC, CFG = CFG, GO_AFTER_SEQ = GO_AFTER_SEQ, STG = STG, OUT = OUT, CW = CW, WK = WK, PED = PED, SFX = SFX, RUSH = RUSH, SMK = SMK, SETUP = SETUP, PHOTO = PHOTO, CASH = CASH }
