@@ -1,16 +1,20 @@
--- MkElite members (TEST): log in with Discord or Patreon, see your tier and what it unlocks.
+-- MkElite members: log in with Discord or Patreon, see your tier and what it unlocks. Locks cars that need a tier.
 --
--- Not used by any other script yet and changes nothing in the game. Loaded only by a server that lists it:
+-- Loaded only by a server that lists it:
 --   [SCRIPT_...]
 --   SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_members'
 --   MEMBERS_URL = 'http://YOUR.SERVER.IP:8096'
+--   ; optional, car folder names with a comma between; everything not listed is free for all
+--   MEMBERS_BASIC_CARS = 'MKELITE_honda_nsx_StreetLegends'
+--   MEMBERS_ELITE_CARS = 'sayrx_mustang_darkhorse_blackedout'
+-- Somebody in a car above his tier can join and look around, but the car stays parked until he logs in with that tier.
 -- Even there it stays completely invisible (no text, no keys) unless the login service (members/ folder of the repo)
 -- says this player is a tester. Ctrl+Shift+U opens and closes the panel.
 --
 -- Everything that matters is decided by the service: this script only shows what it answers. The Discord and Patreon
 -- keys are never in here; a player only keeps a random login token.
 
-local BUILD = '2026-12-23.1'
+local BUILD = '2026-12-25.1'
 local URL = ''
 pcall(function ()
   local u = tostring(ac.configValues({ MEMBERS_URL = '' }).MEMBERS_URL or '')
@@ -18,6 +22,17 @@ pcall(function ()
   if u:match('^https?://') then URL = u end
 end)
 if URL == '' then return end
+
+local TIERS = { free = 'Free', basic = 'Basic', elite = 'Elite' }
+local RANK = { free = 0, basic = 1, elite = 2 }
+local NEEDS = {}                                                      -- car folder name -> tier
+do
+  local list = { MEMBERS_BASIC_CARS = 'MKELITE_honda_nsx_StreetLegends', MEMBERS_ELITE_CARS = 'sayrx_mustang_darkhorse_blackedout' }
+  pcall(function () list = ac.configValues(list) end)
+  for key, tier in pairs({ MEMBERS_BASIC_CARS = 'basic', MEMBERS_ELITE_CARS = 'elite' }) do
+    for car in tostring(list[key] or ''):gmatch('[^,;%s\'"]+') do NEEDS[car:lower()] = tier end
+  end
+end
 
 pcall(function () ac.storageSetPath('mkelite_members') end)          -- one login for all servers (newer CSP versions)
 local S = ac.storage({ token = '', winX = -1, winY = -1 })
@@ -81,7 +96,7 @@ local function hello(force)
       return
     end
     if not M.show then M.hint = 12 end
-    M.show, M.tester, M.providers = true, d.tester == true, d.providers or {}
+    M.show, M.tester, M.providers, M.mode = true, d.tester == true, d.providers or {}, d.mode
     if d.forget then S.token = '' end
     M.me = d.me or d.guest
     if force then note('Checked again: ' .. tostring(M.me.tierName)) end
@@ -135,9 +150,46 @@ local function preview(tier)
 end
 
 ---------------------------------------------------------------------------------------------------
+-- Cars that need a tier. Only this player's own car is ever touched, and only while the service says who he is: no
+-- answer yet, service down, or (in test mode) not a tester = nothing is locked.
+local LOCK = { need = nil, held = false }
+
+local function carNeeds()
+  local car = ''
+  pcall(function () car = tostring(ac.getCarID(0) or '') end)
+  return NEEDS[car:lower()]
+end
+
+local function release()
+  if not LOCK.held then return end
+  LOCK.held = false
+  pcall(physics.lockUserControlsFor, 0)
+  pcall(physics.setCarNoInput, false)
+end
+
+local function updateLock()
+  local need = carNeeds()
+  if need and M.show and M.me and (RANK[M.me.tier] or 0) < RANK[need] then
+    LOCK.need = need
+    if not LOCK.held then
+      LOCK.held = true
+      LOCK.ok = pcall(physics.setCarNoInput, true)                    -- parked, so it doesn't roll away
+      local fine, allowed = pcall(function () return physics.allowed() end)
+      if not LOCK.ok or not fine or not allowed then ac.log('MkElite members: this server does not let scripts hold a car') end
+    end
+    pcall(physics.lockUserControlsFor, 0.5)                           -- runs out by itself if this script ever stops
+  else
+    if LOCK.need and LOCK.held then note(TIERS[LOCK.need] .. ' car unlocked. Have fun!') M.free = 6 end
+    LOCK.need = nil
+    release()
+  end
+end
+
 local keyWas = true
 function script.update(dt)
   M.t = M.t + dt
+  updateLock()
+  M.free = math.max(0, (M.free or 0) - dt)
   if M.t >= M.nextHello then
     M.nextHello = M.t + RETRY
     hello()
@@ -157,7 +209,6 @@ end
 
 local TIER_COLOR = { free = rgbm(0.62, 0.66, 0.73, 1), basic = rgbm(0.30, 0.76, 1, 1), elite = rgbm(1, 0.30, 0.36, 1) }
 local GREY, GREEN, WHITE = rgbm(0.62, 0.66, 0.73, 1), rgbm(0.35, 0.88, 0.50, 1), rgbm(1, 1, 1, 1)
-local TIERS = { free = 'Free', basic = 'Basic', elite = 'Elite' }
 
 local function buttons(list, width)                                   -- a row of equal buttons
   local w = (width - 6 * (#list - 1)) / #list
@@ -168,7 +219,7 @@ local function buttons(list, width)                                   -- a row o
 end
 
 local function content(width)
-  ui.text('MkElite members · TEST, only you see this · drag here')
+  ui.text(M.mode == 'live' and 'MkElite members · drag here' or 'MkElite members · TEST, only you see this · drag here')
   ui.separator()
   ui.offsetCursorY(6)
   local l, me = M.login, M.me
@@ -219,12 +270,57 @@ local function content(width)
   end
 end
 
+-- the window in front of a locked car
+local function lockContent(width)
+  local me, need = M.me, LOCK.need
+  if M.login then return content(width) end
+  ui.textColored('THIS CAR NEEDS ' .. TIERS[need]:upper(), TIER_COLOR[need])
+  ui.separator()
+  ui.offsetCursorY(6)
+  local real = {}
+  for _, p in ipairs(M.providers) do
+    if p.ready then real[#real + 1] = { 'Log in with ' .. p.name, function () login(p.id) end } end
+  end
+  if #me.links == 0 then ui.text(need == 'elite' and 'Subscribed to Elite? Log in and it unlocks.' or 'Subscribed to Basic or Elite? Log in and it unlocks.')
+  else
+    ui.text('You are logged in. Your tier: ')
+    ui.sameLine(0, 0)
+    ui.textColored(me.tierName, TIER_COLOR[me.tier])
+    ui.textColored('Just subscribed? Press Check again.', GREY)
+  end
+  ui.textColored('Or join again with one of the free cars.', GREY)
+  ui.offsetCursorY(8)
+  if #real > 0 then buttons(real, width) end
+  if M.tester then
+    ui.offsetCursorY(4)
+    buttons({ { 'Test Discord', function () login('discord', true) end }, { 'Test Patreon', function () login('patreon', true) end } }, width)
+  end
+  if #me.links > 0 then
+    ui.offsetCursorY(4)
+    buttons({ { 'Check again', function () hello(true) end }, { 'Log out', logout } }, width)
+  end
+end
+
 local drag
 function script.drawUI()
   if not M.show then return end
   local screen = ui.windowSize()
+  if not M.open and LOCK.need and M.me then
+    local size = vec2(430, 270)
+    ui.toolWindow('mkeliteCarLock', vec2(math.floor((screen.x - size.x) / 2), math.floor((screen.y - size.y) * 0.35)), size, false, true, function ()
+      local ok, err = pcall(function ()
+        lockContent(size.x - 40)
+        ui.offsetCursorY(6)
+        if M.noteT > 0 then ui.textColored(M.note, WHITE) end
+        if M.status ~= '' then ui.textColored(M.status, rgbm(1, 0.75, 0.3, 1)) end
+      end)
+      if not ok and not M.logged then M.logged = true; ac.log('MkElite members: lock window failed: ' .. tostring(err)) end
+    end)
+    return
+  end
   if not M.open then
-    if M.hint > 0 then ui.drawText('MkElite members test (only you see this): Ctrl+Shift+U', vec2(24, screen.y * 0.22), rgbm(1, 1, 1, math.min(1, M.hint))) end
+    if (M.free or 0) > 0 then ui.drawText(M.note, vec2(24, screen.y * 0.22), rgbm(0.35, 0.88, 0.50, math.min(1, M.free))) return end
+    if M.hint > 0 then ui.drawText(M.mode == 'live' and 'MkElite members: Ctrl+Shift+U' or 'MkElite members test (only you see this): Ctrl+Shift+U', vec2(24, screen.y * 0.22), rgbm(1, 1, 1, math.min(1, M.hint))) end
     return
   end
   local size = vec2(430, math.min(620, screen.y - 20))
@@ -250,5 +346,6 @@ function script.drawUI()
 end
 
 if type(__MKMEMBERS_TEST) == 'table' then
+  __MKMEMBERS_TEST.LOCK, __MKMEMBERS_TEST.NEEDS = LOCK, NEEDS
   __MKMEMBERS_TEST.M, __MKMEMBERS_TEST.S, __MKMEMBERS_TEST.unlocked, __MKMEMBERS_TEST.content = M, S, unlocked, content
 end

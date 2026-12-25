@@ -13,6 +13,17 @@ It is separate from every other script. No server loads it until you add it, and
 - `members/elite_members.py`: the login service. It holds the keys and decides the tier.
 - `elite_members` (repo root): the in-game test panel, **Ctrl+Shift+U**.
 
+## Cars that need a tier
+
+Everybody can join in any car. A car above the player's tier stays parked and shows a login window; it unlocks the moment he has the tier. Set the cars in the script's section of `csp_extra_options.ini` (folder names, comma between):
+
+```ini
+MEMBERS_BASIC_CARS = 'MKELITE_honda_nsx_StreetLegends'
+MEMBERS_ELITE_CARS = 'sayrx_mustang_darkhorse_blackedout'
+```
+
+Cars not listed are free. Elite can drive the Basic cars too. These two are also the default if the lines are missing. In `test` mode only testers' cars are locked. If the login service can't be reached when somebody joins, nothing is locked. The lock runs in the player's game, so somebody who changes his own files can get around it.
+
 ## Install on the Ubuntu server
 
 ```bash
