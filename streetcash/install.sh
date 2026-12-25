@@ -2,12 +2,12 @@
 # Installs the MkElite street race cash as a service on Ubuntu.
 #   sudo bash install.sh
 # Optional settings (put in front of the command):
-#   PORT=8096      port the script connects to (must not be one of the servers' HTTP_PORTs)
+#   PORT=8097      port the script connects to (must not be one of the servers' HTTP_PORTs)
 #   VERIFY=...     AssettoServer addresses (http://IP:HTTP_PORT); only players connected to one of them can submit.
 #                  Default: 154.53.44.125 ports 8083, 8090, 8088, 8089, 8087, 8099, 8085 and 144.126.154.106 port 8095
 set -euo pipefail
 
-PORT="${PORT:-8096}"
+PORT="${PORT:-8097}"
 VERIFY="${VERIFY:-http://154.53.44.125:8083,http://154.53.44.125:8090,http://154.53.44.125:8088,http://154.53.44.125:8089,http://154.53.44.125:8087,http://154.53.44.125:8099,http://154.53.44.125:8085,http://144.126.154.106:8095}"
 DIR=/opt/street-cash
 SVC_USER=street-cash
@@ -20,7 +20,7 @@ LOCAL_IPS=" 127.0.0.1 localhost $(hostname -I 2>/dev/null || true) "
 for u in ${VERIFY//,/ }; do
   hp="${u#*://}"; hp="${hp%%/*}"; host="${hp%:*}"; port="${hp##*:}"
   if [ "$port" = "$PORT" ] && [[ "$LOCAL_IPS" == *" $host "* ]]; then
-    echo "PORT $PORT is already a server HTTP_PORT on this machine ($u). Pick another: sudo PORT=8097 bash install.sh"; exit 1
+    echo "PORT $PORT is already a server HTTP_PORT on this machine ($u). Pick another: sudo PORT=8098 bash install.sh"; exit 1
   fi
 done
 [ -n "$PY" ] || { echo "python3 not found (apt install python3)"; exit 1; }

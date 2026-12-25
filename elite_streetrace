@@ -55,7 +55,7 @@
   CASH: every player starts with $400. The race window has the range you race for ($100 to $20,000, normally up to $400);
   the stake is the most both drivers agree to and have. B opens the board: money, wins, best win streak.
   It needs the small service in the streetcash folder of this repo running on the server box:
-    STREETRACE_CASH_URL = 'http://YOUR.SERVER.IP:8096'      ; empty = no cash, win streaks of this session only
+    STREETRACE_CASH_URL = 'http://YOUR.SERVER.IP:8097'      ; empty = no cash, win streaks of this session only
   TESTING ALONE: STREETRACE_TEST_MODE = 1, then F8 teleports you behind a lane and starts a solo race
   once you are staged (starter animation, tree, 1/4 mile, result). Other players see the starter animation too. Set it back to 0 for the live server.
 

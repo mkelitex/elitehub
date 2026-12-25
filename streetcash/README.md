@@ -9,12 +9,12 @@ cd ~/elitehub/streetcash        # wherever this folder is on the server
 sudo bash install.sh
 ```
 
-It runs as the service `street-cash` on port **8096**, starts by itself on boot, and opens the port in `ufw` if ufw is on. If your host has its own cloud firewall, open 8096 there too. Races count only for players connected to one of the servers in `VERIFY` (the same list as the leaderboard, change it the same way).
+It runs as the service `street-cash` on port **8097**, starts by itself on boot, and opens the port in `ufw` if ufw is on. If your host has its own cloud firewall, open 8097 there too. Races count only for players connected to one of the servers in `VERIFY` (the same list as the leaderboard, change it the same way).
 
 Then add this to the street race script's section in `csp_extra_options.ini` and restart AssettoServer:
 
 ```ini
-STREETRACE_CASH_URL = 'http://154.53.44.125:8096'
+STREETRACE_CASH_URL = 'http://154.53.44.125:8097'
 ```
 
 ## Rules

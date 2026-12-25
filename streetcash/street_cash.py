@@ -5,7 +5,7 @@ MkElite street race cash: money, wins and win streaks of the 1v1 street races (e
 Independent of the HUD's leaderboard (own file, own port, own database). Python 3.8+ standard library only.
 It is game money: it can't be bought, paid out or moved to anybody other than by racing.
 
-  Run the service:   python3 street_cash.py serve --port 8096 --verify http://IP:HTTP_PORT,http://IP:HTTP_PORT
+  Run the service:   python3 street_cash.py serve --port 8097 --verify http://IP:HTTP_PORT,http://IP:HTTP_PORT
   Manage it (works while the service is running):
     python3 street_cash.py top                    the board
     python3 street_cash.py find mkelite           a player (name or Steam ID)
@@ -351,7 +351,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description='MkElite street race cash')
     p.add_argument('--db', default=default_db())
     s = p.add_subparsers(dest='cmd', required=True)
-    q = s.add_parser('serve'); q.add_argument('--host', default='0.0.0.0'); q.add_argument('--port', type=int, default=8096); q.add_argument('--verify', default=DEFAULT_VERIFY)
+    q = s.add_parser('serve'); q.add_argument('--host', default='0.0.0.0'); q.add_argument('--port', type=int, default=8097); q.add_argument('--verify', default=DEFAULT_VERIFY)
     q = s.add_parser('top'); q.add_argument('--limit', type=int, default=30)
     q = s.add_parser('find'); q.add_argument('player')
     s.add_parser('races')
