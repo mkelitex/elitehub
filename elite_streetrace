@@ -90,7 +90,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-25.8'
+local BUILD = '2026-12-25.9'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -132,6 +132,7 @@ local CFG = {
   CROWD_RUSH_S = 3,          -- after the launch people run onto the road, film the cars this long and go back (0 = off)
   SOUND_WIN = 'driftsounds/cash.mp3',     -- played to the winner: a file in the elitehub repository, or a full https:// address; 'none' = none
   SOUND_LOSE = 'driftsounds/*loser*',     -- played to the loser; folder/*word* = a random file with that word in its name
+  UI_SIZE = 0.65,            -- size of everything players see: 1 = the old, big size
   SOUND_VOLUME = 1,          -- of these two
   CROWD_SOUNDS = 1,          -- volume of the sounds when people are hit (0 = off); files: folder streetracesfx on GitHub
   CROWD_NIGHT_FROM = 17.5,   -- phone flashlights are on from this hour...
@@ -1774,7 +1775,7 @@ end)
 
 function D.frame()
   local size, m = ui.windowSize(), ui.mousePos()
-  D.k = U.clamp(size.y / 1080, 0.7, 3)
+  D.k = U.clamp(size.y / 1080, 0.7, 3) * U.clamp(tonumber(CFG.UI_SIZE) or 0.65, 0.4, 1.5)
   D.W, D.H, D.mx, D.my = size.x / D.k, size.y / D.k, m.x / D.k, m.y / D.k
   D.dt = U.clamp(R.clock - (D.last or R.clock), 0, 0.1)
   D.last, D.a, D.used = R.clock, 1, false
