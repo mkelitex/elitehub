@@ -113,7 +113,7 @@ local NEW_PB_SOUND = 'new_pb.wav'
 -- The drift edition: drift mode always on with sounds, shift light / shift text / drag timer / drag strip
 -- start off, and its saved settings are kept apart from elite_hud's.
 local HUD_EDITION = 'street'
-local HUD_BUILD = '2026-12-25.1'   -- shown in the J window title, to see which version the server delivered
+local HUD_BUILD = '2026-12-25.2'   -- shown in the J window title, to see which version the server delivered
 
 -- LEADERBOARD: address of elite_lb.py (leaderboard/ folder of the repo) running on the server box.
 -- Empty = no leaderboard. Better: set it per server in csp_extra_options.ini (that value wins):
@@ -211,7 +211,7 @@ local ROWS = {
 ---------------------------------------------------------------------------
 
 local MODULES = {
-  { id = 'rpm',    name = 'RPM gauge',          w = 270, h = 520, x = 0.007,  y = 0.035, s = 1.92, ps = { x = 0.875, y = 0.324, s = 1.0 }, el = { x = 0.0420, y = 0.5650, s = 1.0 }, ax = { x = 0.2005, y = 0.8050, s = 0.92 } },
+  { id = 'rpm',    name = 'RPM gauge',          w = 270, h = 520, x = 0.007,  y = 0.035, s = 1.92, ps = { x = 0.875, y = 0.324, s = 1.0 }, el = { x = 0.0420, y = 0.5650, s = 1.0 }, ax = { x = 0.2754, y = 0.0130, s = 0.69 } },
   { id = 'boost',  name = 'Boost gauge',        w = 200, h = 440, x = 0.885,  y = 0.540, s = 1.0, el = { x = 0.7393, y = 0.5650, s = 1.0 } },
   { id = 'shift',  name = 'Shift light',        w = 90,  h = 90,  x = 0.477,  y = 0.140, s = 1.0, ps = { x = 0.4766, y = 0.870, s = 1.0 } },
   { id = 'speed',  name = 'Speed',              w = 280, h = 80,  x = 0.800,  y = 0.300, s = 1.0, ps = { x = 0.8335, y = 0.594, s = 1.38 } },
@@ -237,7 +237,7 @@ local MODULES = {
   { id = 'dp_log',    name = 'Run log + dial-in', w = 180, h = 190, x = 0.7770, y = 0.710, off = true, s = 1.0, el = { x = 0.6650, y = 0.7100, s = 1.0 }, ax = { x = 0.8100, y = 0.7100, s = 1.0 } },
 }
 
-local LAYOUT_VERSION = 8
+local LAYOUT_VERSION = 9
 
 local defaults = { hidden = false, perfect = 0.95, theme = 'street', layoutVer = 0,
   opacity = 1.0,          -- fixed HUD opacity
@@ -366,6 +366,14 @@ if (S.layoutVer or 0) < 8 then                 -- ProStreet tach reshaped: its c
     if m.ps then
       if S.theme == 'prostreet' then S['x_' .. m.id], S['y_' .. m.id], S['s_' .. m.id] = m.ps.x, m.ps.y, m.ps.s end
       S['lp_x_' .. m.id], S['lp_y_' .. m.id], S['lp_s_' .. m.id] = -9, -9, -9
+    end
+  end
+end
+if (S.layoutVer or 0) < 9 then                 -- APEX moved to the top and got smaller: its spot starts over
+  for _, m in ipairs(MODULES) do
+    if m.id == 'rpm' then
+      if S.theme == 'apex' then S.x_rpm, S.y_rpm, S.s_rpm = m.ax.x, m.ax.y, m.ax.s end
+      S.la_x_rpm, S.la_y_rpm, S.la_s_rpm = -9, -9, -9
     end
   end
 end
@@ -7373,7 +7381,7 @@ end
 ---------------------------------------------------------------------------
 -- Main loop
 ---------------------------------------------------------------------------
--- public drag server only: a clickable pop-up at the top every few minutes (Discord / Patreon)
+-- public drag server only: a clickable pop-up at the bottom every few minutes (Discord / Patreon)
 DK.PROMO = { first = 300, every = 300, show = 12, clock = 0, t = 0, shownN = 0, copied = 0, titleSize = 22,
   title = "Like this preview? It's only a tiny bit of the full experience.",
   sub = 'Choose an option to join!',
@@ -7430,7 +7438,7 @@ function DK.promoRects(screen)
     ui.measureDWriteText('Opening Patreon... link also copied, paste it in your browser if nothing opens', 18 * k).x)
   ui.popDWriteFont()
   local w, h = math.max(560 * k, tw + 80 * k), 146 * k
-  local x, y = (screen.x - w) * 0.5, 14 * k
+  local x, y = (screen.x - w) * 0.5, screen.y - h - 14 * k
   local bw, bh, gap = 210 * k, 46 * k, 26 * k
   local bx = (screen.x - (bw * 2 + gap)) * 0.5
   local by = y + 84 * k
@@ -7801,7 +7809,7 @@ local function drawLbReminder(screen)
   local msg = 'Press ' .. btnName(BTN.board, 'L') .. ' to see leaderboards!'
   local pop = age < 0.15 and lerp(1.2, 1, age / 0.15) or 1
   local size = 30 * k * pop
-  local c = vec2(screen.x * 0.5, screen.y * 0.86)
+  local c = vec2(screen.x * 0.5, screen.y * (DK.PROMO.t > 0 and 0.74 or 0.86))     -- above the join pop-up while that is up
   ui.pushDWriteFont(FONT)
   local sz = ui.measureDWriteText(msg, size)
   ui.popDWriteFont()
