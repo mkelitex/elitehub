@@ -26,9 +26,10 @@
     STREETRACE_HEADING  = 87.5        ; direction the race goes, in degrees
     STREETRACE_CURVE_M  = 0           ; optional: the finish lies this many metres to the right (+) or left (-) of straight ahead
     STREETRACE_CURVE_START_M = 0      ; optional: metres that stay straight before the bend begins
-    ; optional, the starter model and its animation (without these a stick figure stands in):
-    STREETRACE_STARTER_KN5    = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/racegirl_model_v3.zip'
-    STREETRACE_STARTER_KSANIM = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/racegirl_anim_v1.zip'
+    ; optional, the race starters. Everyone sees the same one, and it never changes during a race:
+    STREETRACE_STARTERS = 'trey, orlando, victor'   ; who takes turns; 'racegirl' = the girl
+    STREETRACE_STARTER_HOURS = 6      ; hours until the next one (0 = always the first)
+    ; a model of your own instead (STREETRACE_STARTER_KN5 and STREETRACE_STARTER_KSANIM) is always the only one
     STREETRACE_ANIM_LENGTH_MS = 82200 ; length of the .ksanim clip
     STREETRACE_ANIM_DROP_MS   = 39950 ; moment in the clip where the hands drop (= GO)
     STREETRACE_ANIM_START_MS  = 30767 ; moment in the clip it jumps to once both cars are staged (frame 923 at 30 fps)
@@ -90,7 +91,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-25.9'
+local BUILD = '2026-12-26.1'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -102,7 +103,9 @@ local CFG = {
   CURVE_M = 0,               -- the finish lies this far to the right (+) or left (-) of straight ahead
   CURVE_START_M = 0,         -- metres that stay straight before the bend begins
   ROLLOUT_M = 0.3,           -- how far a car moves before its run counts as started (RT / jump start)
-  STARTER_KN5 = '',
+  STARTERS = 'trey, orlando, victor',   -- the race starters, one after the other; 'racegirl' = the girl
+  STARTER_HOURS = 6,         -- hours until the next one takes over (0 = always the first)
+  STARTER_KN5 = '',          -- a model of your own instead: always this one
   STARTER_KSANIM = '',
   ANIM_LENGTH_MS = 82200,
   ANIM_DROP_MS = 39950,
@@ -281,6 +284,7 @@ local KEY = {
   dismiss = U.button('__mkelite_streetrace_dismiss', 0x4E), -- N
   setup = U.button('__mkelite_streetrace_setup', 0x76),     -- F7
   force = U.button('__mkelite_streetrace_force', 0x77),     -- F8 (test mode only)
+  next = U.button('__mkelite_streetrace_next', 0x78),       -- F9 (test mode, F7 menu open): the next starter
   board = U.button('__mkelite_streetrace_board', 0x43),     -- C: cash board
 }
 
@@ -293,8 +297,8 @@ local PHOTO = { at = 0, next = 0, spots = {}, status = 'off' }   -- pictures on 
 local CASH = { list = {}, streaks = {}, open = false, status = '' }   -- money, streaks and their board
 local SMK = { back = 44, wide = 15, top = 8.5, t = 0, fade = 0, slope = 0, cars = 0, look = 0 }   -- the smoke
 
--- servers that still have an older race girl in their settings get the one with the current lighting
-if type(CFG.STARTER_KN5) == 'string' then CFG.STARTER_KN5 = CFG.STARTER_KN5:gsub('racegirl_model_v[12]%.zip', 'racegirl_model_v3.zip') end
+-- servers that still have the race girl's file in their settings take part in the change of starters
+if type(CFG.STARTER_KN5) == 'string' and CFG.STARTER_KN5:find('racegirl_model_v%d+%.zip') then CFG.STARTER_KN5, CFG.STARTER_KSANIM = '', '' end
 
 -- The race line: straight past the lane boxes, then one even bend. CURVE_M says how far off straight ahead it ends;
 -- its length stays RACE_DISTANCE_M. at() and station() turn "metres along the line, metres to the left" into a place and back.
@@ -988,37 +992,76 @@ end
 local function fetch(url, loader, done)
   if not url:match('^https?://') then done(url) return end
   local fn = web and web[loader]
-  if type(fn) ~= 'function' then ST.status = 'this CSP build has no web.' .. loader; return end
+  if type(fn) ~= 'function' then ST.fail('this CSP build has no web.' .. loader) return end
   fn(url, function (err, path)
     if (not path or path == '') and type(err) == 'string' and err:match('%.%w+$') and not err:find(' ') then path, err = err, nil end
-    if path and path ~= '' then done(path) else ST.status = 'download failed: ' .. tostring(err) end
+    if path and path ~= '' then done(path) else ST.fail('download failed: ' .. tostring(err)) end
   end)
 end
 
-local function loadStarter()
-  if not SC.ok or CFG.STARTER_KN5 == '' then return end
-  ST.status = 'loading model...'
-  fetch(CFG.STARTER_KN5, 'loadRemoteModel', function (path)
+-- Who is on duty: the list is worked through by the clock, so every player gets the same one without a message.
+ST.BASE = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/'
+ST.FILES = { racegirl = { 'racegirl_model_v3.zip', 'racegirl_anim_v1.zip' } }
+ST.skip = 0                                          -- F9 in the F7 menu of test mode: look at the others
+function ST.names()
+  local out = {}
+  for n in tostring(CFG.STARTERS or ''):gmatch('[%w_%-]+') do out[#out + 1] = n:lower() end
+  return out
+end
+function ST.onDuty()
+  if type(CFG.STARTER_KN5) == 'string' and CFG.STARTER_KN5 ~= '' then return 'own', CFG.STARTER_KN5, CFG.STARTER_KSANIM or '' end
+  local names, hours = ST.names(), tonumber(CFG.STARTER_HOURS) or 0
+  if #names == 0 then return nil end
+  local turn = hours > 0 and math.floor(os.time() / (hours * 3600)) or 0
+  local n = names[(turn + ST.skip) % #names + 1]
+  local f = ST.FILES[n] or { 'starters/starter_' .. n .. '_model_v1.zip', 'starters/starter_' .. n .. '_anim_v1.zip' }
+  return n, ST.BASE .. f[1], ST.BASE .. f[2]
+end
+
+-- The one that is there stays until the next one is complete, model and animation.
+function ST.load(name, model, anim)
+  ST.want, ST.triedAt = name, R.clock
+  local function bad(why)
+    if ST.want ~= name then return end
+    ST.failed, ST.status = name, name .. ': ' .. tostring(why)
+    ac.log('MkElite Street Race: starter ' .. ST.status)
+  end
+  local show
+  function show(path, apath)
+    if ST.want ~= name then return end
+    if ST.busy() then ST.ready = function () show(path, apath) end return end     -- downloaded, but a race is on
     local ok, node = pcall(function () return ac.findNodes('dynamicRoot:yes'):loadKN5(path) end)
-    if not ok or not node or (node.empty and node:empty()) then
-      ST.status = 'model failed to load: ' .. tostring(ok and path or node)
-      return
-    end
-    ST.node = node
-    ST.status = 'model loaded'
+    if not ok or not node or (node.empty and node:empty()) then return bad('model failed to load') end
+    local old = ST.node
+    ST.node, ST.anim, ST.name, ST.failed = node, apath, name, nil
     placeStarter()
-    if CFG.STARTER_KSANIM ~= '' then
-      fetch(CFG.STARTER_KSANIM, 'loadRemoteAnimation', function (apath)
-        ST.anim = apath
-        ST.status = 'model + animation loaded'
-        pcall(function () ST.node:setAnimation(ST.anim, 0, true) end)
-      end)
-    end
+    if apath then pcall(function () node:setAnimation(apath, ST.progressAt(U.even or U.now()), true) end) end
+    if old then pcall(function () old:setVisible(false) end) pcall(function () old:dispose() end) end
+    ST.status = name .. (apath and ' (model + animation loaded)' or ' (model loaded)')
+  end
+  ST.status = (ST.name and ST.name .. ', loading ' or 'loading ') .. name .. '...'
+  ST.fail = bad
+  fetch(model, 'loadRemoteModel', function (path)
+    if anim == '' then return show(path) end
+    fetch(anim, 'loadRemoteAnimation', function (apath) show(path, apath) end)
   end)
 end
-pcall(loadStarter)
+
+function ST.busy() return ST.node and (R.state ~= 'IDLE' or R.animFrom ~= nil) or false end
+function ST.duty()                                   -- never in the middle of a race or while cars are getting ready
+  if not SC.ok or ST.busy() then return end
+  local name, model, anim = ST.onDuty()
+  if name and name == ST.name then ST.want, ST.ready = name, nil end
+  if not name or name == ST.name or ST.failed == name and R.clock < (ST.triedAt or 0) + 60 then return end
+  if ST.ready and ST.want == name then local go = ST.ready ST.ready = nil return go() end
+  if ST.want == name and ST.failed ~= name then return end
+  ST.ready = nil
+  ST.load(name, model, anim)
+end
+pcall(ST.duty)
 
 local function updateStarter()
+  if R.clock > (ST.look or 0) then ST.look = R.clock + 2 ST.duty() end
   if not ST.node or not ST.anim then return end
   local p = ST.progressAt(U.even or U.now())
   ST.progress = p
@@ -5325,7 +5368,7 @@ local function drawSetupPanel()
     string.format('STREETRACE_HEADING = %.1f', h),
     '',
     'Race spot: ' .. (SC.ok and string.format('%.1f, %.1f, %.1f  heading %.1f', SC.cx, SC.cy, SC.cz, CFG.HEADING) or 'NOT SET'),
-    'Starter: ' .. ST.status,
+    'Starter: ' .. ST.status .. (CFG.STARTER_KN5 == '' and CFG.TEST_MODE ~= 0 and '   F9 = show the next one (only you)' or ''),
     'Crowd: ' .. CW.status,
     'People on paths: ' .. WK.status,
     'Smoke: ' .. SMK.state .. '   phone photos: ' .. PHOTO.status .. '   cash: ' .. (CASH.url and (CASH.status == '' and 'on' or CASH.status) or 'off'),
@@ -5554,6 +5597,7 @@ local function updateKeys()
   local typing = U.isTyping()
   local setup, yes, no = KEY.setup:pressed(), KEY.accept:pressed(), KEY.dismiss:pressed()   -- read every frame
   local force, board = KEY.force:pressed(), KEY.board:pressed()
+  if KEY.next:pressed() and SETUP.open and CFG.TEST_MODE ~= 0 then ST.skip, ST.look = ST.skip + 1, 0 end
   if board and not typing then CASH.open, CASH.boardAt = not CASH.open, 0 end
   if setup and not typing then SETUP.open = not SETUP.open end
   if force and not typing and CFG.TEST_MODE ~= 0 and SC.ok and R.state ~= 'RACE' then
