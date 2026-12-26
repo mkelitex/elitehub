@@ -57,12 +57,14 @@
     STREETRACE_CROWD_SCREEN  = 1      ; how bright the phone screens glow
   RACE RULES: going to the pits cancels the race (after GO the stake still goes to the other driver). Whoever doesn't get
   closer to the finish for STREETRACE_STALL_S = 2 seconds after GO has lost.
-  SOUNDS when a driver wins or loses, a file of the elitehub repository or a full https address:
-    STREETRACE_SOUND_WIN = 'driftsounds/new_pb.wav'
-    STREETRACE_SOUND_LOSE = 'driftsounds/drift_type_fail.wav'
-  CASH: every player starts with $400. The challenge window has one slider for the stake (free, $100 to $20,000). Everybody
+  SOUNDS when a driver wins or loses: a file of the elitehub repository, a full https address, or folder/*word* = any file of
+  that folder with the word in its name, a random one each time (new files are found by themselves), 'none' = no sound:
+    STREETRACE_SOUND_WIN = 'driftsounds/cash.mp3'
+    STREETRACE_SOUND_LOSE = 'driftsounds/*loser*'
+  CASH: every player starts with $400. The challenge window has one slider for the stake (free, $100 to $100,000). Everybody
   who sees the challenge can move it and everybody sees it move. Moving it takes back what the others accepted: they have
-  to accept the new amount. C opens the board: money, wins, best win streak.
+  to accept the new amount. C opens the board: money, wins, best win streak, and
+  every player's own settings (sounds on or off and how loud, cash in races nobody was challenged to).
   Both windows can be dragged with the mouse anywhere that isn't a button; they stay where they were put. A race nobody was challenged to is for $400.
   It needs the small service in the streetcash folder of this repo running on the server box:
     STREETRACE_CASH_URL = 'http://YOUR.SERVER.IP:8097'      ; empty = no cash, win streaks of this session only
@@ -88,7 +90,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-25.6'
+local BUILD = '2026-12-25.7'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -128,8 +130,8 @@ local CFG = {
   CROWD_SHIFT_M = 0,         -- moves both sides away from the cars (+) or closer (-)
   CROWD_REACT = 2,           -- 2 = people run from cars and are thrown when hit, 1 = they only run, 0 = neither
   CROWD_RUSH_S = 3,          -- after the launch people run onto the road, film the cars this long and go back (0 = off)
-  SOUND_WIN = 'driftsounds/new_pb.wav',           -- played to the winner: a file in the elitehub repository, or a full https:// address; '' = none
-  SOUND_LOSE = 'driftsounds/drift_type_fail.wav', -- played to the loser
+  SOUND_WIN = 'driftsounds/cash.mp3',     -- played to the winner: a file in the elitehub repository, or a full https:// address; 'none' = none
+  SOUND_LOSE = 'driftsounds/*loser*',     -- played to the loser; folder/*word* = a random file with that word in its name
   SOUND_VOLUME = 1,          -- of these two
   CROWD_SOUNDS = 1,          -- volume of the sounds when people are hit (0 = off); files: folder streetracesfx on GitHub
   CROWD_NIGHT_FROM = 17.5,   -- phone flashlights are on from this hour...
@@ -1946,19 +1948,24 @@ end
 ---------------------------------------------------------------------------------------------------
 -- cash: what a race is about, win streaks and the board. The service on the server box keeps the money; this only asks.
 ---------------------------------------------------------------------------------------------------
-CASH.STEPS = { 100, 200, 300, 400, 500, 750, 1000, 1500, 2000, 3000, 4000, 5000, 7500, 10000, 15000, 20000 }
+CASH.STEPS = { 100, 200, 300, 400, 500, 750, 1000, 1500, 2000, 3000, 4000, 5000, 7500, 10000, 15000, 20000, 30000, 50000, 75000, 100000 }
 CASH.LIST = { 0 }                                    -- what the slider can be set to, 0 = no cash
 for i, v in ipairs(CASH.STEPS) do CASH.LIST[i + 1] = v end
 CASH.START, CASH.off = 400, false                    -- off: no cash in races nobody was challenged to
-CASH.TEST_START = 20000                              -- enough to try every stake
+CASH.TEST_START = 100000                             -- enough to try every stake
 CASH.test = { money = CASH.TEST_START, wins = 0, best = 0, streak = 0 }
-CASH.RIVALS = { { 'NightShift_88', 48500, 61, 11 }, { 'Boosted Ana', 31200, 44, 9 }, { 'QuarterMile Q', 22750, 38, 6 }, { 'LaneTwo Leo', 2300, 6, 2 }, { 'StallKing', 700, 2, 1 }, { 'First Timer', 400, 0, 0 } }
+CASH.RIVALS = { { 'NightShift_88', 248500, 61, 11 }, { 'Boosted Ana', 161200, 44, 9 }, { 'QuarterMile Q', 92750, 38, 6 }, { 'LaneTwo Leo', 2300, 6, 2 }, { 'StallKing', 700, 2, 1 }, { 'First Timer', 400, 0, 0 } }
 
 function CASH.on() return CASH.url ~= nil or CFG.TEST_MODE ~= 0 end
 function CASH.testing() return CFG.TEST_MODE ~= 0 and (not CASH.url or #scriptPlayers() < 2) end      -- test cash instead of the real one
 function CASH.purse()
   if CASH.testing() then return CASH.test.money end
   return CASH.me and CASH.me.money
+end
+
+function CASH.top()                                  -- the highest stake; a cash service from before 100,000 doesn't tell and takes 20,000
+  if CASH.testing() or not CASH.me then return CASH.LIST[#CASH.LIST] end
+  return tonumber(CASH.me.max) or 20000
 end
 
 function CASH.index(v)
@@ -1970,6 +1977,7 @@ end
 -- this player moves the slider
 function CASH.bid(v)
   local now = U.now()
+  v = math.min(v, CASH.top())
   if R.state ~= 'OPEN' or v == R.stake or now > R.expire then return end
   R.stake, R.rev, R.by, R.push, R.changed, R.again = v, R.rev + 1, U.mySid(), true, nil, nil
   R.accepts = R.iAccepted and { U.mySid() } or {}     -- the others accepted something else
@@ -2183,6 +2191,7 @@ end
 
 function CASH.showTest() return CFG.TEST_MODE ~= 0 and (not CASH.url or CASH.tab == 'test' or CASH.tab == nil and #scriptPlayers() < 2) end
 
+CASH.page = 'board'
 function CASH.drawBoard()
   local to = D.ease('board', CASH.open and 1 or 0, 12)
   if not CASH.open then D.hover.board = 0 return end
@@ -2190,22 +2199,41 @@ function CASH.drawBoard()
   local test = CASH.showTest()
   local rows = test and CASH.testRows() or CASH.board and CASH.board.rows or {}
   local w, rh = 580, 38
-  local h = 210 + math.max(#rows, 3) * rh
+  local page = CASH.on() and CASH.page or 'settings'
+  local h = page == 'settings' and (CASH.on() and 436 or 364) or 254 + math.max(#rows, 3) * rh
   local x, y = D.place('board', 40, 150, w, h)
   x = x - (1 - to) * 60
   D.card(x, y, x + w, y + h, 18)
-  D.put('CASH KINGS', 40, x + 26, y + 16, D.PINK, 'title', 0, D.PEACH)
-  D.put('STREET RACE  1/4 MILE', 16, x + 28, y + 64, C_DIM)
+  D.put(CASH.on() and 'CASH KINGS' or 'STREET RACE', 40, x + 26, y + 16, D.PINK, 'title', 0, D.PEACH)
+  D.put(CASH.on() and 'STREET RACE  1/4 MILE' or 'YOUR OWN SETTINGS', 16, x + 28, y + 64, C_DIM)
+  local tx = x + 20                                  -- the tabs
+  for _, t in ipairs(CASH.on() and { { 'board', 'LEADERBOARD' }, { 'settings', 'SETTINGS' } } or { { 'settings', 'SETTINGS' } }) do
+    local on = page == t[1]
+    local tw = D.wide(t[2], 19, 'num') + 36
+    local over = D.over(tx, y + 96, tx + tw, y + 130)
+    local a = D.ease('tab' .. t[1], on and 1 or over and 0.5 or 0)
+    D.box(tx, y + 96, tx + tw, y + 130, rgbm(1, 1, 1, 0.03 + 0.09 * a), 9)
+    D.put(t[2], 19, tx + 18, y + 102, on and C_WHITE or C_DIM, 'num')
+    if a > 0.05 and on then D.grad(tx + 12, y + 127, tx + 12 + (tw - 24) * a, y + 130, D.PINK, D.PEACH, 1.5) end
+    if over and not D.move and not D.used and ui.mouseClicked(ui.MouseButton.Left) then CASH.page, D.used, D.slide = t[1], true, nil end
+    tx = tx + tw + 8
+  end
   local cx = x + w - 24
   D.box(cx - 24, y + 24, cx, y + 48, rgbm(1, 1, 1, 0.12), 6) D.put('C', 16, cx - 12, y + 26, C_WHITE, 'num', 0.5) D.put('close', 16, cx - 32, y + 26, C_DIM, 'label', 1)
+  if page == 'settings' then
+    CASH.drawSettings(x, y + 146, w)
+    D.grab('board')
+    D.a = 1
+    return
+  end
   if CFG.TEST_MODE ~= 0 then
     if CASH.url then
-      if D.press('tab', x + w - 164, y + 60, x + w - 24, y + 90, test and 'SHOW REAL' or 'SHOW TEST') then CASH.tab, CASH.boardAt = test and 'real' or 'test', 0 end
+      if D.press('tab', x + w - 164, y + 98, x + w - 24, y + 128, test and 'SHOW REAL' or 'SHOW TEST') then CASH.tab, CASH.boardAt = test and 'real' or 'test', 0 end
     end
     if test then D.chip('TEST CASH', x + 200, y + 62, D.PEACH) end
   end
   local cM, cW, cS = x + 392, x + 462, x + w - 26
-  local ty = y + 104
+  local ty = y + 146
   D.put('DRIVER', 14, x + 82, ty, C_DIM) D.put('MONEY', 14, cM, ty, C_DIM, 'label', 1) D.put('WINS', 14, cW, ty, C_DIM, 'label', 1) D.put('BEST STREAK', 14, cS, ty, C_DIM, 'label', 1)
   for i, r in ipairs(rows) do
     local ry = ty + 22 + (i - 1) * rh
@@ -2231,9 +2259,6 @@ function CASH.drawBoard()
   else D.put('Loading...', 17, x + 26, fy + 8, C_DIM) end
   if test then
     if D.press('reset', x + w - 164, fy - 1, x + w - 24, fy + 35, 'START OVER') then CASH.test = { money = CASH.TEST_START, wins = 0, best = 0, streak = 0 } end
-  elseif D.press('rollup', x + w - 204, fy - 1, x + w - 24, fy + 35, CASH.off and 'ROLL-UPS: FREE' or 'ROLL-UPS: $400') then
-    CASH.off = not CASH.off
-    if CASH.saved then CASH.saved.off = CASH.off end
   end
   D.grab('board')
   D.a = 1
@@ -2260,7 +2285,7 @@ function CASH.drawStake(x1, x2, y)
   local kx = t1 + (t2 - t1) * pos
   D.box(t1, ty - 4, t2, ty + 4, rgbm(1, 1, 1, 0.13), 4)
   if have then                                       -- what this player can't pay
-    local top = (CASH.index(have) - 1) / (n - 1)
+    local top = (CASH.index(math.min(have, CASH.top())) - 1) / (n - 1)
     if top < 1 then D.box(t1 + (t2 - t1) * top, ty - 4, t2, ty + 4, rgbm(1, 0.27, 0.36, 0.22), 4) end
   end
   if pos > 0.01 then D.grad(t1, ty - 4, kx, ty + 4, D.VIOLET, D.PINK, 4) end
@@ -2269,7 +2294,7 @@ function CASH.drawStake(x1, x2, y)
   local h = D.ease('knobh', (near or CASH.drag) and 1 or 0)
   D.glow(kx, ty, 24 + 6 * h, D.PINK, 0.5 + 0.3 * h)
   D.dot(kx, ty, 11 + 1.5 * h, C_WHITE) D.dot(kx, ty, 5, D.PINK)
-  D.put('FREE', 13, t1, ty + 14, C_DIM, 'label', 0.5) D.put('$20,000', 13, t2, ty + 14, C_DIM, 'label', 0.5)
+  D.put('FREE', 13, t1, ty + 14, C_DIM, 'label', 0.5) D.put('$100,000', 13, t2, ty + 14, C_DIM, 'label', 0.5)
   if not open then CASH.drag = false return end
   if ui.mouseClicked(ui.MouseButton.Left) and near then CASH.drag, D.used = true, true end
   if CASH.drag then
@@ -2282,6 +2307,72 @@ function CASH.drawStake(x1, x2, y)
     D.dot(cx, ty, 18 + b, rgbm(1, 1, 1, 0.1 + 0.12 * b))
     D.box(cx - 7, ty - 1.5, cx + 7, ty + 1.5, C_WHITE, 1) if d > 0 then D.box(cx - 1.5, ty - 7, cx + 1.5, ty + 7, C_WHITE, 1) end
     if over and ui.mouseClicked(ui.MouseButton.Left) then D.used = true CASH.bid(L[U.clamp(at + d, 1, n)]) end
+  end
+end
+
+-- a slider from 0 to 1; returns the new value, and true when it is let go
+function D.slider(id, x1, x2, y, v, off)
+  local near = D.over(x1 - 12, y - 14, x2 + 12, y + 14) and not off
+  if near and not D.used and not D.move and ui.mouseClicked(ui.MouseButton.Left) then D.slide, D.used = id, true end
+  local held, done = D.slide == id, false
+  if held then
+    v = U.clamp(math.floor((D.mx - x1) / (x2 - x1) * 20 + 0.5) / 20, 0, 1)
+    if not ui.mouseDown(ui.MouseButton.Left) then D.slide, done = nil, true end
+  end
+  local h = D.ease('sl' .. id, (near or held) and 1 or 0)
+  local kx = x1 + (x2 - x1) * D.ease('sv' .. id, v, 30)
+  D.box(x1, y - 4, x2, y + 4, rgbm(1, 1, 1, 0.13), 4)
+  if kx > x1 + 4 then D.grad(x1, y - 4, kx, y + 4, off and rgbm(1, 1, 1, 0.12) or D.VIOLET, off and rgbm(1, 1, 1, 0.12) or D.PINK, 4) end
+  if not off then D.glow(kx, y, 20 + 5 * h, D.PINK, 0.4 + 0.3 * h) end
+  D.dot(kx, y, 9 + 1.5 * h, off and rgbm(0.5, 0.48, 0.55, 1) or C_WHITE)
+  return v, done
+end
+function D.switch(id, x, y, on, off)                  -- returns true when clicked
+  local over = D.over(x - 4, y - 4, x + 56, y + 32) and not off
+  local t, h = D.ease('sw' .. id, on and not off and 1 or 0), D.ease('sh' .. id, over and 1 or 0)
+  D.box(x, y, x + 52, y + 28, rgbm(1, 1, 1, 0.12 + 0.08 * h), 14)
+  if t > 0.02 then D.grad(x, y, x + 52, y + 28, rgbm(1, 0.24, 0.6, t), rgbm(1, 0.6, 0.27, t), 14) end
+  D.dot(x + 14 + 24 * t, y + 14, 10, off and rgbm(0.5, 0.48, 0.55, 1) or C_WHITE)
+  if over and not D.used and not D.move and ui.mouseClicked(ui.MouseButton.Left) then D.used = true return true end
+end
+
+function CASH.drawSettings(x, y, w)
+  local o = SFX.own()
+  local function row(key, i, title, text, server, play)
+    local ry, off = y + (i - 1) * 104, server <= 0
+    D.box(x + 20, ry, x + w - 20, ry + 94, rgbm(0, 0, 0, 0.28), 14)
+    D.put(title, 21, x + 38, ry + 10, C_WHITE, 'num')
+    D.put(off and 'Turned off on this server' or text, 16, x + 38, ry + 36, off and C_RED or C_DIM)
+    local on = o[key] ~= false
+    if D.switch(key, x + w - 90, ry + 14, on, off) then
+      o[key] = not on
+      if not on then play() end
+    end
+    local vol = U.clamp(tonumber(o[key .. 'Vol']) or 1, 0, 1)
+    local v, done = D.slider(key, x + 116, x + w - 190, ry + 73, vol, off or not on)
+    if v ~= vol then o[key .. 'Vol'] = v end
+    if done then play() end                           -- so he hears how loud it is
+    D.put('VOLUME', 15, x + 38, ry + 64, C_DIM)
+    D.put(math.floor(v * 100 + 0.5) .. '%', 18, x + w - 130, ry + 61, C_WHITE, 'num', 1)
+    if D.press('play' .. key, x + w - 108, ry + 56, x + w - 36, ry + 86, 'PLAY', nil, nil, off or not on or v <= 0) then play() end
+  end
+  row('race', 1, 'RACE SOUNDS', 'When you win or lose a race', CFG.SOUND_VOLUME, function ()
+    SFX.tryWin = not SFX.tryWin
+    SFX.outcome(SFX.tryWin)
+  end)
+  row('crowd', 2, 'CROWD CRASH SOUNDS', 'When a car hits people', CFG.CROWD_REACT < 2 and 0 or CFG.CROWD_SOUNDS, function ()
+    local set = SFX.sets.hit
+    set.wanted, set.volume = SFX.t + 0.1, 1
+  end)
+  if CASH.on() then
+    local ry = y + 208
+    D.box(x + 20, ry, x + w - 20, ry + 64, rgbm(0, 0, 0, 0.28), 14)
+    D.put('CASH WITHOUT A CHALLENGE', 21, x + 38, ry + 10, C_WHITE, 'num')
+    D.put(CASH.off and 'Two cars that just roll up race for free' or 'Two cars that just roll up race for ' .. CASH.fmt(CASH.START), 16, x + 38, ry + 36, C_DIM)
+    if D.switch('rollup', x + w - 90, ry + 18, not CASH.off) then
+      CASH.off = not CASH.off
+      if CASH.saved then CASH.saved.off = CASH.off end
+    end
   end
 end
 
@@ -3043,7 +3134,7 @@ function SFX.known(set, names)                       -- names: list of { name, u
   local seen, added = {}, 0
   for _, n in ipairs(names) do
     local ext = n[1]:match('%.(%w+)$')
-    if ext and SFX.TYPES[ext:lower()] then
+    if ext and SFX.TYPES[ext:lower()] and (not set.word or n[1]:lower():find(set.word, 1, true)) then
       seen[n[1]] = true
       local have = false
       for _, f in ipairs(set.files) do if f.name == n[1] then have = true end end
@@ -3051,7 +3142,7 @@ function SFX.known(set, names)                       -- names: list of { name, u
     end
   end
   for i = #set.files, 1, -1 do if not seen[set.files[i].name] then table.remove(set.files, i) end end   -- taken out of the folder
-  if added > 0 then ac.log('MkElite sounds: ' .. #set.files .. ' files in ' .. set.folder) end
+  if added > 0 then ac.log('MkElite sounds: ' .. #set.files .. ' files in ' .. set.folder .. (set.word and ' with "' .. set.word .. '"' or '')) end
 end
 function SFX.raw(set, name)
   return 'https://raw.githubusercontent.com/' .. SFX.REPO .. '/' .. SFX.BRANCH .. '/' .. set.folder .. '/'
@@ -3097,39 +3188,67 @@ function SFX.hit(x, y, z)
   local set, cam = SFX.sets.hit, ac.getSim().cameraPosition
   local d = cam and math.sqrt((cam.x - x) ^ 2 + (cam.y - y) ^ 2 + (cam.z - z) ^ 2) or 0
   local v = U.clamp((SFX.FAR_M - d) / (SFX.FAR_M - SFX.NEAR_M), 0, 1)
-  if v <= 0 then return end
+  if v <= 0 or SFX.level('crowd', CFG.CROWD_SOUNDS) <= 0 then return end
   set.volume = SFX.t <= set.wanted and math.max(set.volume or 0, v * v) or v * v
   set.wanted = SFX.t + 0.1
 end
 
+-- each player's own choice, on top of what the server allows
+function SFX.own()
+  if not SFX.saved then SFX.saved = ac.storage({ race = true, raceVol = 1, crowd = true, crowdVol = 1 }, 'mkelite_srsound_') end
+  return SFX.saved
+end
+function SFX.level(key, server)                      -- 0 = silent
+  local o = SFX.own()
+  if o[key] == false then return 0 end
+  return U.clamp(server * (tonumber(o[key .. 'Vol']) or 1), 0, 1)
+end
+
 -- won or lost: one sound each, only for the driver himself
-function SFX.outcomePlayer(win)
+function SFX.choice(win)                             -- the files it can be
   local key = win and 'win' or 'lose'
-  if SFX[key] == nil then
+  if not SFX[key] then
     local path = tostring(win and CFG.SOUND_WIN or CFG.SOUND_LOSE)
-    SFX[key] = false
-    if path ~= '' then
-      local url = path:find('^https?://') and path or 'https://raw.githubusercontent.com/' .. SFX.REPO .. '/' .. SFX.BRANCH .. '/'
-        .. path:gsub('[^%w%-%._~/]', function (c) return string.format('%%%02X', c:byte()) end)
-      local pl = ui.MediaPlayer(url)
-      pl:setAutoPlay(false)
-      pl:setLooping(false)
-      SFX[key] = pl
+    local folder, word = path:match('^([^%*]+)/%*([^%*/]+)%*$')
+    local set = { files = {} }
+    if path:lower() == 'none' then path = '' end
+    if folder then
+      set.folder, set.word = folder, word:lower()
+      if folder == 'driftsounds' and set.word == 'loser' then      -- known to be there, in case GitHub doesn't give the list
+        for i = 1, 6 do set.files[i] = { name = 'loser' .. i .. '.mp3', url = SFX.raw(set, 'loser' .. i .. '.mp3'), players = {} } end
+      end
+    elseif path:find('^https?://') then set.files[1] = { name = path, url = path, players = {} }
+    elseif path ~= '' then
+      set.folder = path:match('^(.*)/[^/]*$')
+      set.files[1] = { name = path, url = 'https://raw.githubusercontent.com/' .. SFX.REPO .. '/' .. SFX.BRANCH .. '/'
+        .. path:gsub('[^%w%-%._~/]', function (c) return string.format('%%%02X', c:byte()) end), players = {} }
     end
+    SFX[key] = set
   end
   return SFX[key]
 end
+function SFX.ready(set)                              -- the list now and then, and one file at a time beforehand
+  if set.word and SFX.t >= (set.lookAt or 0) then set.lookAt = SFX.t + 600 SFX.look(set) end
+  if SFX.t < (set.loadAt or 0) then return end
+  set.loadAt = SFX.t + 0.4
+  for _, f in ipairs(set.files) do if #f.players == 0 then SFX.player(f) return end end
+end
 function SFX.outcome(win)
-  if CFG.SOUND_VOLUME <= 0 then return end
-  local pl = SFX.outcomePlayer(win)
-  if not pl then return end
-  pl:setVolume(U.clamp(CFG.SOUND_VOLUME, 0, 1))
+  local volume = SFX.level('race', CFG.SOUND_VOLUME)
+  if volume <= 0 then return end
+  local set, from = SFX.choice(win), {}
+  for _, f in ipairs(set.files) do if f.name ~= set.before or #set.files == 1 then from[#from + 1] = f end end      -- not the same twice in a row
+  if #from == 0 then return end
+  local f = from[math.random(#from)]
+  set.before = f.name
+  local pl = (f.players[1] or SFX.player(f)).pl
+  pl:setVolume(volume)
   pl:setCurrentTime(0)
   pl:play()
 end
 function SFX.results()
   local L, me = R.last, U.mySid()
-  if CFG.SOUND_VOLUME > 0 and SFX.t > 3 then SFX.outcomePlayer(true) SFX.outcomePlayer(false) end      -- fetched beforehand
+  if CFG.SOUND_VOLUME > 0 and SFX.t > 3 then SFX.ready(SFX.choice(true)) SFX.ready(SFX.choice(false)) end
   if not L or SFX.heard == L.offer then return end
   SFX.heard = L.offer
   if L.a ~= me and L.b ~= me then return end
@@ -3173,7 +3292,7 @@ function SFX.update(dt)
         if s > score then best, score = f, s end
       end
       local p = SFX.player(best)
-      p.pl:setVolume(U.clamp(CFG.CROWD_SOUNDS * set.volume, 0, 1))
+      p.pl:setVolume(SFX.level('crowd', CFG.CROWD_SOUNDS) * set.volume)
       p.pl:setCurrentTime(0)
       p.pl:play()
       local long = p.pl:duration()
@@ -5414,7 +5533,7 @@ local function updateKeys()
   local typing = U.isTyping()
   local setup, yes, no = KEY.setup:pressed(), KEY.accept:pressed(), KEY.dismiss:pressed()   -- read every frame
   local force, board = KEY.force:pressed(), KEY.board:pressed()
-  if board and not typing and CASH.on() then CASH.open, CASH.boardAt = not CASH.open, 0 end
+  if board and not typing then CASH.open, CASH.boardAt = not CASH.open, 0 end
   if setup and not typing then SETUP.open = not SETUP.open end
   if force and not typing and CFG.TEST_MODE ~= 0 and SC.ok and R.state ~= 'RACE' then
     -- behind a free lane; the race starts once the car has rolled up and staged

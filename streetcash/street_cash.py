@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 START_MONEY = 400
-STAKE_MIN, STAKE_MAX, STAKE_DEFAULT = 100, 20000, 400
+STAKE_MIN, STAKE_MAX, STAKE_DEFAULT = 100, 100000, 400
 BROKE_PRIZE, BROKE_EVERY_S = 100, 600     # below STAKE_MIN: winning a race without cash pays this, at most this often
 JOIN_S = 20                               # both drivers have to sign up within this time
 ALONE_S = 25                              # one report without the other counts after this time
@@ -114,7 +114,7 @@ class Service:
     def view(self, db, r):
         rank = db.execute('SELECT COUNT(*) FROM players WHERE money>? OR (money=? AND wins>?)', (r['money'], r['money'], r['wins'])).fetchone()[0] + 1
         total = db.execute('SELECT COUNT(*) FROM players').fetchone()[0]
-        return {'money': r['money'], 'wins': r['wins'], 'races': r['races'], 'streak': r['streak'], 'best': r['best'], 'rank': rank, 'total': total}
+        return {'money': r['money'], 'wins': r['wins'], 'races': r['races'], 'streak': r['streak'], 'best': r['best'], 'rank': rank, 'total': total, 'max': STAKE_MAX}
 
     @staticmethod
     def who(d):

@@ -20,8 +20,8 @@ STREETRACE_CASH_URL = 'http://154.53.44.125:8097'
 ## Rules
 
 - Every new player starts with $400.
-- The challenge window has one stake slider: free, or $100 to $20,000 (starts at $400). Everybody who sees the challenge can move it and everybody sees it move. Moving it takes back what the others accepted, and gives 15 s more to answer. Nobody can accept more than he has.
-- Two players who simply roll up and stage without a challenge race for $400, or for the most both have. Either can switch that to free on the board.
+- The challenge window has one stake slider: free, or $100 to $100,000 (starts at $400). Everybody who sees the challenge can move it and everybody sees it move. Moving it takes back what the others accepted, and gives 15 s more to answer. Nobody can accept more than he has.
+- Two players who simply roll up and stage without a challenge race for $400, or for the most both have. Either can switch that to free on the board's SETTINGS tab.
 - The winner gets the loser's stake. Both games have to report the same result. If they contradict each other, no money moves. If the opponent left, the one report counts after 25 s.
 - Going to the pits before GO cancels the race. After GO the stake goes to the other driver.
 - Somebody with less than $100 can't race for cash; winning a race without cash pays him $100, at most every 10 minutes.
@@ -29,7 +29,7 @@ STREETRACE_CASH_URL = 'http://154.53.44.125:8097'
 
 ## Test it alone
 
-With `STREETRACE_TEST_MODE = 1` the challenge also comes up when nobody else is there (or press Y). Accept, roll up and race: finish and you win the stake, stop or jump the start and you lose it. That is test cash ($20,000 to start) with its own test board on C. It needs no service and never touches real money.
+With `STREETRACE_TEST_MODE = 1` the challenge also comes up when nobody else is there (or press Y). Accept, roll up and race: finish and you win the stake, stop or jump the start and you lose it. That is test cash ($100,000 to start) with its own test board on C. It needs no service and never touches real money.
 
 ## Manage
 
