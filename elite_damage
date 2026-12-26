@@ -12,14 +12,14 @@
 -- csp_extra_options.ini:
 --   [SCRIPT_...]
 --   SCRIPT = 'https://raw.githubusercontent.com/mkelitex/elitehub/refs/heads/main/elite_damage'
---   testKeys = 1        ; Ctrl+Shift+1 test hit, Ctrl+Shift+2 repair, Ctrl+Shift+3 status text (default 1 for now)
+--   testKeys = 1        ; Ctrl+Shift+1 test hit, Ctrl+Shift+2 repair, Ctrl+Shift+3 shows / hides the test info (hidden until then); 0 = no keys
 --   debris = 1          ; parts and bits thrown in a crash: 0 off ... 1 normal ... 2 twice as many
 --   sparks = 1          ; sparks when a car scrapes the ground or lands on it: 0 off ... 1 normal ... 3 a lot more
 --   sparkOffset = 2     ; cm the car's edge has to be pressed into the road before it sparks (higher = later)
 --   drive = 1           ; how strongly damage changes the driving: 0 off ... 1 normal ... 2 brutal
 --   ffb = 1             ; the steering wheel part of it: 0 off ... 1 normal ... 1.5
 --   intensity = 1.25    ; 0.3 mild ... 1.25 intense ... 2 absurd
-local BUILD = '2026-12-24.4'
+local BUILD = '2026-12-25.1'
 
 local CFG = { testKeys = 1, intensity = 1.25, drive = 1, ffb = 1, debris = 1, sparks = 1, sparkOffset = 2 }
 pcall(function ()
@@ -2149,7 +2149,7 @@ end
 ---------------------------------------------------------------------------------------------------
 -- Every frame
 ---------------------------------------------------------------------------------------------------
-local started, connected, smokeT, keyWas, showStatus = 0, {}, 0, {}, CFG.testKeys ~= 0
+local started, connected, smokeT, keyWas, showStatus = 0, {}, 0, {}, false
 
 local function pressed(k)      -- Ctrl + Shift + number
   local down = ac.isKeyDown(0x11) and ac.isKeyDown(0x10) and ac.isKeyDown(k)
@@ -2276,6 +2276,7 @@ end) end)
 note('build ' .. BUILD)
 if type(__MKDMG_TEST) == 'table' then
   local H = __MKDMG_TEST
+  H.showInfo = function (v) showStatus = v end
   H.D, H.state, H.jobs, H.ME, H.outbox, H.onMessage, H.pack, H.unpackHit, H.connected = D, state, jobs, ME, outbox, onMessage, pack, unpackHit, connected
   H.idle = function () return job == nil and #jobs == 0 end
 end
