@@ -90,7 +90,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-25.7'
+local BUILD = '2026-12-25.8'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -1764,9 +1764,9 @@ local C_AMBER, C_GREEN, C_RED = rgbm(1, 0.62, 0.25, 1), rgbm(0.36, 0.95, 0.65, 1
 D.PINK, D.PEACH, D.VIOLET = rgbm(1, 0.24, 0.6, 1), rgbm(1, 0.6, 0.27, 1), rgbm(0.56, 0.33, 1, 1)
 D.k, D.W, D.a, D.mx, D.my, D.hover = 1, 1920, 1, 0, 0, {}
 pcall(function ()
-  local W, S, Y = ui.DWriteFont.Weight, ui.DWriteFont.Stretch, ui.DWriteFont.Style
+  local W, Y = ui.DWriteFont.Weight, ui.DWriteFont.Style
   local function f(w, italic)
-    local o = ui.DWriteFont('Bahnschrift'):weight(w):stretch(S.Condensed)
+    local o = ui.DWriteFont('Segoe UI'):weight(w)          -- on every Windows
     return italic and o:style(Y.Italic) or o
   end
   D.fonts = { title = f(W.Bold, true), num = f(W.Bold, false), label = f(W.SemiBold, false) }
@@ -1833,9 +1833,18 @@ function D.wide(s, size, font)
   ui.popDWriteFont()
   return w
 end
--- align: 0 = x is the left end, 0.5 = the middle, 1 = the right end; to: colour at the other end (gradient)
-function D.put(s, size, x, y, col, font, align, to)
+function D.fit(s, size, max, font)                    -- the size at which it is no wider than max
+  local w = D.wide(s, size, font)
+  return w > max and size * max / w or size
+end
+-- align: 0 = x is the left end, 0.5 = the middle, 1 = the right end; to: colour at the other end (gradient);
+-- max: the room there is, longer texts get smaller
+function D.put(s, size, x, y, col, font, align, to, max)
   s = tostring(s)
+  if max and (D.fonts or D.font) then
+    local n = D.fit(s, size, max, font)
+    y, size = y + (size - n) * 0.7, n
+  end
   if not (D.fonts or D.font) then ui.drawText(s, D.p(x, y), D.c(col)) return 0 end
   ui.pushDWriteFont(D.fonts and D.fonts[font or 'label'] or D.font)
   local w = (align and align > 0 or to) and ui.measureDWriteText(s, size * D.k).x / D.k or 0
@@ -1882,9 +1891,11 @@ function D.press(id, x1, y1, x2, y2, label, key, main, off)
     D.box(x1, y1 - h, x2, y2 - h, rgbm(1, 1, 1, off and 0.04 or 0.08 + 0.09 * h), 12)
     ui.drawRect(D.p(x1, y1 - h), D.p(x2, y2 - h), D.c(rgbm(1, 1, 1, off and 0.06 or 0.16 + 0.2 * h)), 12 * D.k, nil, math.max(1, D.k))
   end
-  local w, kw = D.wide(label, 22, 'num'), key and 34 or 0
+  local kw = key and 34 or 0
+  local size = D.fit(label, y2 - y1 < 40 and 17 or 22, x2 - x1 - kw - 24, 'num')
+  local w = D.wide(label, size, 'num')
   local x, y = (x1 + x2 - w - kw) * 0.5, (y1 + y2) * 0.5 - 14 - h
-  D.put(label, 22, x, y, off and rgbm(1, 1, 1, 0.35) or C_WHITE, 'num')
+  D.put(label, size, x, (y1 + y2) * 0.5 - size * 0.68 - h, off and rgbm(1, 1, 1, 0.35) or C_WHITE, 'num')
   if key then
     D.box(x + w + 10, y + 1, x + w + 34, y + 25, rgbm(0, 0, 0, main and 0.28 or 0.35), 6)
     D.put(key, 16, x + w + 22, y + 3, C_WHITE, 'num', 0.5)
@@ -1894,13 +1905,14 @@ function D.press(id, x1, y1, x2, y2, label, key, main, off)
   return hit
 end
 function D.pill(s, x, y, col)                         -- one line with a light in front
-  local w = D.wide(s, 21) + 62
+  local size = D.fit(s, 21, D.W - 82)
+  local w = D.wide(s, size) + 62
   local x1 = x - w * 0.5
   D.card(x1, y, x1 + w, y + 44, 14)
   local beat = 0.75 + 0.25 * math.sin(R.clock * 4)
   D.glow(x1 + 24, y + 22, 13, col, 0.6 * beat)
   D.dot(x1 + 24, y + 22, 4.5, col)
-  D.put(s, 21, x1 + 42, y + 8, C_WHITE)
+  D.put(s, size, x1 + 42, y + 8, C_WHITE)
 end
 function D.ring(x, y, r, part, thick, c1)             -- what is left of the time
   ui.pathClear()
@@ -2230,11 +2242,11 @@ function CASH.drawBoard()
     if CASH.url then
       if D.press('tab', x + w - 164, y + 98, x + w - 24, y + 128, test and 'SHOW REAL' or 'SHOW TEST') then CASH.tab, CASH.boardAt = test and 'real' or 'test', 0 end
     end
-    if test then D.chip('TEST CASH', x + 200, y + 62, D.PEACH) end
+    if test then D.chip('TEST CASH', x + 40 + D.wide('STREET RACE  1/4 MILE', 16), y + 63, D.PEACH) end
   end
   local cM, cW, cS = x + 392, x + 462, x + w - 26
   local ty = y + 146
-  D.put('DRIVER', 14, x + 82, ty, C_DIM) D.put('MONEY', 14, cM, ty, C_DIM, 'label', 1) D.put('WINS', 14, cW, ty, C_DIM, 'label', 1) D.put('BEST STREAK', 14, cS, ty, C_DIM, 'label', 1)
+  D.put('DRIVER', 14, x + 82, ty, C_DIM) D.put('MONEY', 14, cM, ty, C_DIM, 'label', 1) D.put('WINS', 14, cW, ty, C_DIM, 'label', 1) D.put('BEST STREAK', 14, cS, ty, C_DIM, 'label', 1, nil, 78)
   for i, r in ipairs(rows) do
     local ry = ty + 22 + (i - 1) * rh
     if r.you then
@@ -2245,17 +2257,18 @@ function CASH.drawBoard()
     local medal = ({ rgbm(1, 0.8, 0.3, 1), rgbm(0.82, 0.86, 0.95, 1), rgbm(0.93, 0.58, 0.36, 1) })[i]
     if medal then D.dot(x + 44, ry + 17, 12.5, medal) end
     D.put(tostring(r.rank), 19, x + 44, ry + 5, medal and rgbm(0.1, 0.05, 0.12, 1) or C_DIM, 'num', 0.5)
-    D.put(name, 21, x + 82, ry + 4, C_WHITE, r.you and 'num' or 'label')
-    D.put(CASH.fmt(r.money or 0), 22, cM, ry + 3, C_GREEN, 'num', 1)
+    local mw = D.put(CASH.fmt(r.money or 0), 22, cM, ry + 3, C_GREEN, 'num', 1, nil, 170)
+    D.put(name, 21, x + 82, ry + 4, C_WHITE, r.you and 'num' or 'label', 0, nil, cM - mw - 14 - x - 82)
     D.put(tostring(r.wins or 0), 20, cW, ry + 4, C_WHITE, 'num', 1) D.put(tostring(r.best or 0), 20, cS, ry + 4, C_WHITE, 'num', 1)
   end
   local fy = y + h - 58
   D.box(x + 20, fy - 10, x + w - 20, fy - 9, rgbm(1, 1, 1, 0.1))
   local me = test and CASH.test or CASH.me
-  if not test and CASH.status ~= '' then D.put(CASH.status, 17, x + 26, fy + 8, C_RED)
+  if not test and CASH.status ~= '' then D.put(CASH.status, 17, x + 26, fy + 8, C_RED, 'label', 0, nil, w - 52)
   elseif me and me.rank then
     D.put(string.format('YOU  #%s of %s', tostring(me.rank), tostring(me.total)), 19, x + 26, fy + 6, C_WHITE, 'num')
-    D.put(CASH.fmt(me.money) .. '   ' .. me.wins .. ' wins   streak ' .. me.streak, 18, x + 170, fy + 7, C_DIM)
+    local you = D.wide(string.format('YOU  #%s of %s', tostring(me.rank), tostring(me.total)), 19, 'num')
+    D.put(CASH.fmt(me.money) .. '   ' .. me.wins .. ' wins   streak ' .. me.streak, 18, x + 46 + you, fy + 7, C_DIM, 'label', 0, nil, w - 72 - you - (test and 160 or 0))
   else D.put('Loading...', 17, x + 26, fy + 8, C_DIM) end
   if test then
     if D.press('reset', x + w - 164, fy - 1, x + w - 24, fy + 35, 'START OVER') then CASH.test = { money = CASH.TEST_START, wins = 0, best = 0, streak = 0 } end
@@ -2272,7 +2285,7 @@ function CASH.drawStake(x1, x2, y)
   D.box(x1, y, x2, y + 138, rgbm(0, 0, 0, 0.28), 14)
   D.put('STAKE', 16, x1 + 18, y + 12, C_DIM)
   if CASH.testing() then D.chip('TEST CASH', x1 + 66, y + 9, D.PEACH) end
-  D.put(have and 'YOU HAVE ' .. CASH.fmt(have) or CASH.status ~= '' and CASH.status or 'asking for your cash...', 17, x2 - 18, y + 11, poor and C_RED or C_GREEN, 'num', 1)
+  D.put(have and 'YOU HAVE ' .. CASH.fmt(have) or CASH.status ~= '' and CASH.status or 'asking for your cash...', 17, x2 - 18, y + 11, poor and C_RED or C_GREEN, 'num', 1, nil, 300)
   local shake = R.poor and R.clock - R.poor < 0.4 and math.sin(R.clock * 60) * 6 * (1 - (R.clock - R.poor) / 0.4) or 0
   local shown = D.ease('stake', R.stake, 16)
   if math.abs(shown - R.stake) < math.max(1, R.stake * 0.004) then shown = R.stake end
@@ -2342,14 +2355,14 @@ function CASH.drawSettings(x, y, w)
     local ry, off = y + (i - 1) * 104, server <= 0
     D.box(x + 20, ry, x + w - 20, ry + 94, rgbm(0, 0, 0, 0.28), 14)
     D.put(title, 21, x + 38, ry + 10, C_WHITE, 'num')
-    D.put(off and 'Turned off on this server' or text, 16, x + 38, ry + 36, off and C_RED or C_DIM)
+    D.put(off and 'Turned off on this server' or text, 16, x + 38, ry + 36, off and C_RED or C_DIM, 'label', 0, nil, w - 150)
     local on = o[key] ~= false
     if D.switch(key, x + w - 90, ry + 14, on, off) then
       o[key] = not on
       if not on then play() end
     end
     local vol = U.clamp(tonumber(o[key .. 'Vol']) or 1, 0, 1)
-    local v, done = D.slider(key, x + 116, x + w - 190, ry + 73, vol, off or not on)
+    local v, done = D.slider(key, x + 124, x + w - 206, ry + 73, vol, off or not on)
     if v ~= vol then o[key .. 'Vol'] = v end
     if done then play() end                           -- so he hears how loud it is
     D.put('VOLUME', 15, x + 38, ry + 64, C_DIM)
@@ -2368,7 +2381,7 @@ function CASH.drawSettings(x, y, w)
     local ry = y + 208
     D.box(x + 20, ry, x + w - 20, ry + 64, rgbm(0, 0, 0, 0.28), 14)
     D.put('CASH WITHOUT A CHALLENGE', 21, x + 38, ry + 10, C_WHITE, 'num')
-    D.put(CASH.off and 'Two cars that just roll up race for free' or 'Two cars that just roll up race for ' .. CASH.fmt(CASH.START), 16, x + 38, ry + 36, C_DIM)
+    D.put(CASH.off and 'Two cars that just roll up race for free' or 'Two cars that just roll up race for ' .. CASH.fmt(CASH.START), 16, x + 38, ry + 36, C_DIM, 'label', 0, nil, w - 150)
     if D.switch('rollup', x + w - 90, ry + 18, not CASH.off) then
       CASH.off = not CASH.off
       if CASH.saved then CASH.saved.off = CASH.off end
@@ -2408,14 +2421,14 @@ local function drawOffer()
   elseif R.again and not R.iAccepted then text, tc = U.nameOf(R.by) .. (R.stake == 0 and ' wants a free race now. Still in?' or ' changed it to ' .. CASH.fmt(R.stake) .. '. Still in?'), D.PEACH
   elseif R.by >= 0 and R.by ~= me and cash then text = U.nameOf(R.by) .. ' set the stake to ' .. (R.stake == 0 and 'free' or CASH.fmt(R.stake))
   elseif #R.accepts > (place > 0 and 1 or 0) then text, tc = U.nameOf(R.accepts[1] == me and R.accepts[2] or R.accepts[1]) .. ' is in', C_GREEN end
-  D.put(text, 19, x1 + 28, y + 88, tc)
+  D.put(text, 19, x1 + 28, y + 88, tc, 'label', 0, nil, w - 56)
   local by = y + (cash and 272 or 134)
   if cash then CASH.drawStake(x1 + 20, x2 - 20, y + 120) end
   local poor = cash and R.stake > (CASH.purse() or 1e9)
   if R.iAccepted then
     D.grad(x1 + 20, by, x2 - 20, by + 48, rgbm(0.36, 0.95, 0.65, 0.22), rgbm(0.36, 0.95, 0.65, 0.07), 12)
     D.put("YOU'RE IN", 22, x1 + 40, by + 10, C_GREEN, 'num')
-    D.put(left <= 0 and 'Setting up the races...' or opp and 'Starting in ' .. math.ceil(left) .. 's' or 'Waiting for an opponent' .. ('.'):rep(1 + math.floor(R.clock * 2) % 3), 19, x2 - 40, by + 11, C_WHITE, 'label', 1)
+    D.put(left <= 0 and 'Setting up the races...' or opp and 'Starting in ' .. math.ceil(left) .. 's' or 'Waiting for an opponent' .. ('.'):rep(1 + math.floor(R.clock * 2) % 3), 19, x2 - 40, by + 11, C_WHITE, 'label', 1, nil, 330)
   else
     if D.press('yes', x1 + 20, by, mid + 60, by + 48, poor and 'NOT ENOUGH CASH' or 'ACCEPT', not poor and 'Y', true, poor) then acceptOffer() end
     if D.press('no', mid + 72, by, x2 - 20, by + 48, 'NO THANKS', 'N') then declineOffer() end
@@ -2431,7 +2444,7 @@ local function drawTree()
   local stake, stakeCol = CASH.stakeText()
   D.card(x - 210, y, x + 210, y + (stake and 184 or 150), 18)
   if stake then D.chip(stake, x, y + 148, stakeCol, 0.5) end
-  D.put(opp < 0 and 'SOLO TEST' or 'vs ' .. tostring(R.names[opp] or '?'), 23, x, y + 10, C_WHITE, 'title', 0.5)
+  D.put(opp < 0 and 'SOLO TEST' or 'vs ' .. tostring(R.names[opp] or '?'), 23, x, y + 10, C_WHITE, 'title', 0.5, nil, 372)
   D.box(x - 122, y + 44, x + 122, y + 82, rgbm(0, 0, 0, 0.4), 19)
   local function lamp(cx, on, col)
     if on then D.glow(cx, y + 63, 24, col, 0.75) end
@@ -2462,7 +2475,7 @@ local function drawTree()
     end
     if done < 0 then msg, col = 'Wrong way!', C_RED end
   end
-  D.put(msg, msg == 'GO!' and 42 or 30, x, y + (msg == 'GO!' and 86 or 93), col, 'title', 0.5)
+  D.put(msg, msg == 'GO!' and 42 or 30, x, y + (msg == 'GO!' and 86 or 93), col, 'title', 0.5, nil, 372)
 end
 
 local function drawSpectator()
@@ -2507,24 +2520,31 @@ local function drawResults(R0)                       -- the kept result (keepRes
       local ry, r, won = y + 116 + n * 42, L.res[sid], sid == L.winner
       n = n + 1
       if won then D.grad(x1 + 16, ry, x2 - 16, ry + 38, rgbm(1, 0.24, 0.6, 0.34), rgbm(1, 0.6, 0.27, 0.10), 10) else D.box(x1 + 16, ry, x2 - 16, ry + 38, rgbm(1, 1, 1, 0.04), 10) end
-      D.put(L.names[sid] or '?', 23, x1 + 32, ry + 5, C_WHITE, 'num')
+      D.put(L.names[sid] or '?', 23, x1 + 32, ry + 5, C_WHITE, 'num', 0, nil, 264)
       if not r then D.put('no result', 21, c3, ry + 6, C_RED, 'label', 1)
       else
         D.put(r.launched and fmt(r.rt) or '-', 23, c2, ry + 5, r.foul and C_RED or C_WHITE, 'num', 1)
         local et = r.stall and 'STOPPED' or r.dnf and 'DNF' or fmt(r.et)
         if r.foul then et = 'JUMP   ' .. et end
-        D.put(et, 24, c3, ry + 4, (r.dnf or r.foul) and C_RED or won and C_GREEN or C_WHITE, 'num', 1)
+        D.put(et, 24, c3, ry + 4, (r.dnf or r.foul) and C_RED or won and C_GREEN or C_WHITE, 'num', 1, nil, 180)
       end
     end
   end
   local fy = y + 212
   if mine then
-    if mine.note and mine.note ~= '' then D.put('No cash moved: ' .. mine.note, 18, x1 + 32, fy + 12, C_DIM)
+    if mine.note and mine.note ~= '' then D.put('No cash moved: ' .. mine.note, 18, x1 + 32, fy + 12, C_DIM, 'label', 0, nil, streak >= 2 and 400 or 570)
     else
       local roll = 1 - (1 - U.clamp((since - 1.2) / 0.9, 0, 1)) ^ 3
-      local wide = D.put((mine.delta >= 0 and '+' or '') .. CASH.fmt(mine.delta), 38, x1 + 32, fy, mine.delta < 0 and C_RED or C_GREEN, 'title', 0, mine.delta < 0 and C_RED or C_GREEN)
-      D.put('YOU HAVE ' .. CASH.fmt(mine.money - mine.delta * (1 - roll)), 20, x1 + 50 + wide, fy + 14, C_WHITE, 'num')
-      if mine.test then D.chip('TEST CASH', x1 + 66 + wide + D.wide('YOU HAVE ' .. CASH.fmt(mine.money), 20, 'num'), fy + 12, D.PEACH) end
+      local tail = streak >= 2 and D.wide('WIN STREAK  x' .. streak, 15) + 32 or 0
+      if mine.test then tail = tail + D.wide('TEST CASH', 15) + 32 end
+      local room = w - 64 - tail                      -- the amount, then what he has now, then the labels
+      local amount, now = (mine.delta >= 0 and '+' or '') .. CASH.fmt(mine.delta), 'YOU HAVE ' .. CASH.fmt(mine.money - mine.delta * (1 - roll))
+      local full = D.wide(amount, 38, 'title') + 18 + D.wide('YOU HAVE ' .. CASH.fmt(mine.money), 20, 'num')
+      local k = math.min(1, room / full)
+      local money = mine.delta < 0 and C_RED or C_GREEN
+      local wide = D.put(amount, 38 * k, x1 + 32, fy + (1 - k) * 26, money, 'title', 0, money)
+      D.put(now, 20 * k, x1 + 32 + wide + 18 * k, fy + 14 + (1 - k) * 13, C_WHITE, 'num')
+      if mine.test then D.chip('TEST CASH', x2 - 28 - (tail - D.wide('TEST CASH', 15) - 32), fy + 12, D.PEACH, 1) end
     end
   end
   if streak >= 2 then D.chip('WIN STREAK  x' .. streak, x2 - 28, fy + 12, C_AMBER, 1) end
