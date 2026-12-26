@@ -27,7 +27,7 @@
     STREETRACE_CURVE_M  = 0           ; optional: the finish lies this many metres to the right (+) or left (-) of straight ahead
     STREETRACE_CURVE_START_M = 0      ; optional: metres that stay straight before the bend begins
     ; optional, the race starters. Everyone sees the same one, and it never changes during a race:
-    STREETRACE_STARTERS = 'trey, orlando, victor'   ; who takes turns; 'racegirl' = the girl
+    STREETRACE_STARTERS = 'jelena, trey, vivian, orlando, victor'   ; who takes turns; 'racegirl' = the girl
     STREETRACE_STARTER_HOURS = 6      ; hours until the next one (0 = always the first)
     ; a model of your own instead (STREETRACE_STARTER_KN5 and STREETRACE_STARTER_KSANIM) is always the only one
     STREETRACE_ANIM_LENGTH_MS = 82200 ; length of the .ksanim clip
@@ -91,7 +91,7 @@
   a ZIP (CSP's loaders only take ZIPs). Web URLs or files inside the track folder both work (online scripts can't read other folders).
 ]]
 
-local BUILD = '2026-12-26.2'
+local BUILD = '2026-12-26.3'
 
 local CFG = {
   CENTER_X = 0, CENTER_Y = 0, CENTER_Z = 0,   -- all zero = race spot not set: no offers, F7 still works
@@ -103,7 +103,7 @@ local CFG = {
   CURVE_M = 0,               -- the finish lies this far to the right (+) or left (-) of straight ahead
   CURVE_START_M = 0,         -- metres that stay straight before the bend begins
   ROLLOUT_M = 0.3,           -- how far a car moves before its run counts as started (RT / jump start)
-  STARTERS = 'trey, orlando, victor',   -- the race starters, one after the other; 'racegirl' = the girl
+  STARTERS = 'jelena, trey, vivian, orlando, victor',   -- the race starters, one after the other; 'racegirl' = the girl
   STARTER_HOURS = 6,         -- hours until the next one takes over (0 = always the first)
   STARTER_KN5 = '',          -- a model of your own instead: always this one
   STARTER_KSANIM = '',
